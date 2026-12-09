@@ -38,6 +38,24 @@ static int script_entry(const struct dirent *entry)
     return is_test_script(entry->d_name);
 }
 
+/* The release image stores these nested scripts without an execute bit. */
+static int enable_helper_script(const char *group)
+{
+    const char *path;
+    struct stat st;
+
+    if (!strcmp(group, "basic_testcode.sh"))
+        path = "/basic/run-all.sh";
+    else if (!strcmp(group, "unixbench_testcode.sh"))
+        path = "/multi.sh";
+    else
+        return 0;
+
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && !(st.st_mode & S_IXUSR))
+        return chmod(path, (st.st_mode & 07777) | S_IXUSR);
+    return 0;
+}
+
 static int run_in_namespace(void *data)
 {
     const struct group *group = data;
@@ -50,19 +68,9 @@ static int run_in_namespace(void *data)
     if (!strcmp(group->script, "ltp_testcode.sh") &&
         access("/ltp/testcases/bin", X_OK) == 0)
         return run_ltp(group->scope, group->deadline_ms);
-    /*
-     * pre-20250615 stores this nested shebang script with mode 0644.
-     * The outer script invokes it by pathname, so restore owner execute.
-     */
-    if (!strcmp(group->script, "basic_testcode.sh")) {
-        struct stat st;
-
-        if (stat("/basic/run-all.sh", &st) == 0 && S_ISREG(st.st_mode) &&
-            !(st.st_mode & S_IXUSR) &&
-            chmod("/basic/run-all.sh", (st.st_mode & 07777) | S_IXUSR) < 0) {
-            perror("CSCC: enable execution of basic/run-all.sh");
-            return 125;
-        }
+    if (enable_helper_script(group->script) < 0) {
+        perror("CSCC: enable execution of a test helper");
+        return 125;
     }
     if (!strcmp(group->script, "lmbench_testcode.sh") && setup_lmbench() < 0) {
         perror("CSCC: prepare lmbench helpers");
