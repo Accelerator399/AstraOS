@@ -39,3 +39,10 @@ Exit status: 0
 $ sha256sum kernel-rv kernel-la
 b19ec319f11053f707d5f986bb16896abcb758b5e9c276d52dd4a106d5a05aa9  kernel-rv
 328cbd3f169fe242483b5b0d39a58d1217119c1efaa8b1f6723cbb7e718be0c1  kernel-la
+
+应用 LTP 内存参数恢复、cgroup 清理和可配置组限时后，在同一断网环境构建。
+$ make -j4 all
+Exit status: 0
+$ sha256sum kernel-rv kernel-la
+507b28c443a8f8ff5d19de35b9a268d9fb9cc2ece294c868962e6519196fae09  kernel-rv
+5a3237f9e3d0469d9409c9803653d0a2324bd8960c3ea7187b97c576c52d669e  kernel-la

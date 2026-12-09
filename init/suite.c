@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 
 static const char script_suffix[] = "_testcode.sh";
 static const char *const scopes[] = { "root", "musl", "glibc" };
+static const int ltp_default_timeout_ms = 3600000;
 
 struct group {
     const char *root;
@@ -114,24 +116,43 @@ static int run_group(struct group *group, int timeout_ms)
     return status;
 }
 
-static const char *group_filter(void)
+struct run_options {
+    const char *groups;
+    int ltp_timeout_ms;
+};
+
+static struct run_options read_run_options(void)
 {
+    static const char groups_key[] = "cscc.groups=";
+    static const char ltp_key[] = "cscc.ltp_group_seconds=";
     static char line[4096];
+    struct run_options options = { .ltp_timeout_ms = ltp_default_timeout_ms };
     FILE *file = fopen("/proc/cmdline", "r");
     char *word;
     char *save;
     char *read_line;
 
     if (!file)
-        return NULL;
+        return options;
     read_line = fgets(line, sizeof(line), file);
     fclose(file);
     if (!read_line)
-        return NULL;
-    for (word = strtok_r(line, " \n", &save); word; word = strtok_r(NULL, " \n", &save))
-        if (!strncmp(word, "cscc.groups=", sizeof("cscc.groups=") - 1))
-            return word + sizeof("cscc.groups=") - 1;
-    return NULL;
+        return options;
+    for (word = strtok_r(line, " \n", &save); word; word = strtok_r(NULL, " \n", &save)) {
+        if (!options.groups && !strncmp(word, groups_key, sizeof(groups_key) - 1))
+            options.groups = word + sizeof(groups_key) - 1;
+        if (!strncmp(word, ltp_key, sizeof(ltp_key) - 1)) {
+            const char *value = word + sizeof(ltp_key) - 1;
+            char *end;
+            long seconds = strtol(value, &end, 10);
+
+            if (end != value && !*end && seconds > 0 && seconds <= INT_MAX / 1000)
+                options.ltp_timeout_ms = (int)seconds * 1000;
+            else
+                fprintf(stderr, "CSCC: invalid LTP group limit %s\n", value);
+        }
+    }
+    return options;
 }
 
 static int selected(const char *script, const char *filter)
@@ -173,12 +194,14 @@ static enum stage stage_of(const char *script)
 
 int run_suites(void)
 {
-    const char *filter = group_filter();
+    const struct run_options options = read_run_options();
     unsigned completed = 0;
     unsigned failed = 0;
 
-    if (filter)
-        printf("CSCC: selected groups %s\n", filter);
+    if (options.groups)
+        printf("CSCC: selected groups %s\n", options.groups);
+    if (options.ltp_timeout_ms != ltp_default_timeout_ms)
+        printf("CSCC: LTP group limit %d seconds\n", options.ltp_timeout_ms / 1000);
 
     /* Keep the standard groups for both libcs ahead of the long benchmarks. */
     for (enum stage stage = STANDARD; stage < STAGE_COUNT; ++stage) {
@@ -204,9 +227,9 @@ int run_suites(void)
                 const char *name = scripts[j]->d_name;
 
                 if (stage == stage_of(name) && (scripts[j]->d_type == DT_REG ||
-                    scripts[j]->d_type == DT_UNKNOWN) && selected(name, filter)) {
+                    scripts[j]->d_type == DT_UNKNOWN) && selected(name, options.groups)) {
                     struct group group = { .root = root, .script = name, .scope = scopes[i] };
-                    int timeout_ms = stage == LTP ? 3600000 : 1200000;
+                    int timeout_ms = stage == LTP ? options.ltp_timeout_ms : 1200000;
 
                     ++completed;
                     if (run_group(&group, timeout_ms) != 0)

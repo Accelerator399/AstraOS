@@ -34,6 +34,8 @@ scripts/audit-run.py images/sdcard-la.img logs/la.serial.log
 
 可为运行脚本追加 `basic,busybox,lua` 等逗号分隔的组名做快速验证。审计相同日志时传入 `--groups basic,busybox,lua`。完整运行不传组名。可以用 `CSCC_MEM` 和 `CSCC_SMP` 调整虚拟机资源，用 `CSCC_DISK_MODE=raw` 对一次性镜像副本测量原始块设备性能。两套 LTP 共约 5,600 个文件，完整运行需要预留较长时间。
 
+每套 ABI 的 LTP 组默认限时 3600 秒。完整复测时可用 `CSCC_LTP_GROUP_SECONDS=7200 scripts/run-qemu.sh rv images/sdcard-rv.img ltp` 为每套 ABI 各预留两小时。
+
 要调用公开评分脚本，可检出配套仓库指定提交，再把 `judge` 目录传给 `audit-run.py --judges`。
 
 ```sh

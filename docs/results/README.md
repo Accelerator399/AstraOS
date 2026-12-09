@@ -56,6 +56,10 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 单项限时回归使用 32 MiB 的 EXT4 盘。首项占用 16 MiB 并保持 loop 设备打开，30 秒后记录为超时。两架构的下一项均成功写入新的 16 MiB 文件并挂载辅助 FAT 卷，QEMU 随后主动关机。[RISC-V64](ltp-timeout-cleanup-rv.json) · [LoongArch64](ltp-timeout-cleanup-la.json)
 
+强制超时回归中，首个用例改写 `vm.min_free_kbytes` 和 `vm.overcommit_memory` 后等待回收。旧版 LoongArch64 的后续用例读到被改过的值。修复后，两架构均记录超时状态 124，下一项读到原始值并以状态 0 结束。[修复前串口](ltp-vm-settings-before-la.log.gz) · [RISC-V64](ltp-vm-settings-rv.json) · [LoongArch64](ltp-vm-settings-la.json)
+
+另一个复测先留下 LTP 使用的 cgroup 子目录，再运行同一镜像的原始 `memcontrol02`。修复前复现清理阶段的 `EBUSY`。修复后两架构均完成 27 项检查、退出状态为 0，并主动关机。[修复前串口](ltp-cgroup-before-la.log.gz) · [RISC-V64](ltp-cgroup-rv.json) · [LoongArch64](ltp-cgroup-la.json)
+
 应用空间回收修复后，两架构使用题面评测镜像生成的内核，在原始测试盘的独立可写副本上运行 LTP。每台 QEMU 使用 2 vCPU 和 1024 MiB 内存，每套 ABI 的组限时为 60 分钟。两台虚拟机均执行了 musl 和 glibc 组，结束后主动关机，测试盘分别还剩 901 MiB 和 633 MiB 可用块。[RISC-V64 串口](ltp-rv.log.gz) · [LoongArch64 串口](ltp-la.log.gz)
 
 | 架构 | ABI | 镜像条目 | 已记录退出 | 退出码 0 | 单项超时 | 明确跳过 | 无退出记录 |

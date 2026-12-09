@@ -56,12 +56,27 @@ mkdir /tmp/retained || exit 1
 dd if=/dev/zero of=/tmp/retained/payload bs=1M count=16 || exit 1
 ln -s /ltp /tmp/retained/suite || exit 1
 losetup -f /tmp/retained/payload || exit 1
+mkdir /tmp/cgroups || exit 1
+mount -t cgroup2 none /tmp/cgroups || exit 1
+mkdir -p "/tmp/cgroups/ltp/test-$$/retained" || exit 1
+umount /tmp/cgroups || exit 1
+cat /proc/sys/vm/min_free_kbytes /proc/sys/vm/overcommit_memory > /vm-before || exit 1
+vm_min=$(cat /proc/sys/vm/min_free_kbytes) || exit 1
+vm_overcommit=$(cat /proc/sys/vm/overcommit_memory) || exit 1
+printf '%s\n' "$((vm_min + 1024))" > /proc/sys/vm/min_free_kbytes || exit 1
+printf '%s\n' "$((vm_overcommit == 0))" > /proc/sys/vm/overcommit_memory || exit 1
 (sleep 1; echo "PROBE: background leaked") &
 exit 0
 SCRIPT
     cat > "$root/ltp/testcases/bin/02-status" <<'SCRIPT'
 #!/bin/sh
 test ! -e /tmp/retained || exit 1
+mkdir /tmp/cgroups || exit 1
+mount -t cgroup2 none /tmp/cgroups || exit 1
+test ! -e /tmp/cgroups/ltp || exit 1
+umount /tmp/cgroups || exit 1
+cat /proc/sys/vm/min_free_kbytes /proc/sys/vm/overcommit_memory > /vm-after || exit 1
+cmp /vm-before /vm-after || exit 1
 dd if=/dev/zero of=/tmp/new-payload bs=1M count=16 || exit 1
 mount -t vfat /dev/vda2 /aux || exit 1
 umount /aux || exit 1

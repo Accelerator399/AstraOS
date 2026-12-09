@@ -2,20 +2,20 @@
   "groups": {
     "root/alpha": {
       "code": 0,
-      "milliseconds": 320
+      "milliseconds": 187
     },
     "root/beta": {
       "code": 0,
-      "milliseconds": 2049
+      "milliseconds": 2032
     },
     "root/unixbench": {
       "code": 0,
-      "milliseconds": 32,
+      "milliseconds": 27,
       "indicators": {}
     },
     "root/ltp": {
       "code": 0,
-      "milliseconds": 2491,
+      "milliseconds": 2433,
       "indicators": {
         "expected": 3,
         "started": 2,

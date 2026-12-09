@@ -33,12 +33,22 @@ esac
 kernel="$repo/kernel-$arch"
 [[ -r $kernel && -f $image ]] || { echo "need $kernel and $image" >&2; exit 2; }
 
-extra=()
+cmdline=
 if (( $# == 3 )); then
     [[ $3 =~ ^[a-zA-Z0-9_-]+(,[a-zA-Z0-9_-]+)*$ ]] ||
         { echo "invalid group selection: $3" >&2; exit 2; }
-    extra=(-append "cscc.groups=$3")
+    cmdline="cscc.groups=$3"
 fi
+if [[ -n ${CSCC_LTP_GROUP_SECONDS:-} ]]; then
+    if ! [[ $CSCC_LTP_GROUP_SECONDS =~ ^[1-9][0-9]{0,6}$ ]] ||
+        (( CSCC_LTP_GROUP_SECONDS > 2147483 )); then
+        echo "CSCC_LTP_GROUP_SECONDS must be between 1 and 2147483" >&2
+        exit 2
+    fi
+    cmdline="${cmdline:+$cmdline }cscc.ltp_group_seconds=$CSCC_LTP_GROUP_SECONDS"
+fi
+extra=()
+if [[ -n $cmdline ]]; then extra=(-append "$cmdline"); fi
 
 exec "$qemu" -machine virt -kernel "$kernel" -m "${CSCC_MEM:-1024}" \
     -smp "${CSCC_SMP:-2}" -nographic -monitor none -no-reboot -rtc base=utc \
