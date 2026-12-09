@@ -124,9 +124,9 @@ static int setup_files(void)
     return 0;
 }
 
-static int install_runtime_library(int input, const char *target)
+static int install_runtime_file(int input, const char *target)
 {
-    char staging[] = "/lib/.cscc-lib-XXXXXX";
+    char staging[] = "/tmp/.cscc-file-XXXXXX";
     struct stat st;
     int output, result = -1;
 
@@ -172,7 +172,7 @@ static int copy_runtime_library(int lib_dir, const char *name)
     if (input < 0)
         return errno == ENOENT ? 0 : -1;
     snprintf(target, sizeof(target), "/lib/%s", name);
-    int result = install_runtime_library(input, target);
+    int result = install_runtime_file(input, target);
     close(input);
     return result;
 }
@@ -254,10 +254,11 @@ int setup_ipv4_service_address(void)
     return result;
 }
 
-int setup_test_root(const char *root)
+int setup_test_root(const char *root, const char *group)
 {
     int glibc_dir = -1;
     int scheduler_compat = -1;
+    int unixbench_data = -1;
     int preload = 0;
     int error;
 
@@ -265,16 +266,29 @@ int setup_test_root(const char *root)
     scheduler_compat = open("/libcscc-scheduler.so", O_RDONLY | O_CLOEXEC);
     if (scheduler_compat < 0)
         return -1;
-#endif
 
+#endif
+    if (!strcmp(group, "unixbench_testcode.sh")) {
+        unixbench_data = open("/unixbench-sort.src", O_RDONLY | O_CLOEXEC);
+        if (unixbench_data < 0) {
+            if (scheduler_compat >= 0)
+                close(scheduler_compat);
+            return -1;
+        }
+    }
     if (!strcmp(root, SUITE_MOUNT "/musl"))
         glibc_dir = open(SUITE_MOUNT "/glibc/lib", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     error = chdir(root) < 0 || chroot(".") < 0 || chdir("/") < 0 ||
             mount_test_fs() < 0 || setup_files() < 0;
+    if (unixbench_data >= 0) {
+        if (!error)
+            error = install_runtime_file(unixbench_data, "/sort.src") < 0;
+        close(unixbench_data);
+    }
     if (!error && scheduler_compat >= 0 && access("/lib/libc.so", F_OK) == 0 &&
         (glibc_dir >= 0 || access("/lib/libc.so.6", F_OK) != 0)) {
         preload = 1;
-        error = install_runtime_library(scheduler_compat, "/lib/libcscc-scheduler.so") < 0;
+        error = install_runtime_file(scheduler_compat, "/lib/libcscc-scheduler.so") < 0;
     }
     if (scheduler_compat >= 0)
         close(scheduler_compat);

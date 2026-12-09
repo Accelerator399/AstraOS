@@ -36,6 +36,7 @@ RISC-V Linux 的链接地址用于内核运行期虚拟地址；评测载入的�
 | LoongArch 直接加载 ELF 时跳过固件，虚拟 LS7A RTC 计数器未启动 | 内核驱动识别 QEMU virt 的 FDT，注册 RTC 前启用计数器，读取虚拟机的真实壁钟。虚拟板 FDT 只映射 RTC，驱动对该虚拟板关闭需要访问外围 PM 寄存器的闹钟能力 |
 | `/musl/basic` 的预编译 ELF 请求 glibc 解释器，同时其他文件请求 musl 解释器 | 为 musl libc 建立其 PT_INTERP 链接，从同一测盘的 glibc 区复制所需加载器和版本化库。各测试 ELF 保持原有链接关系 |
 | 测盘内的 `basic/run-all.sh` 缺执行位，libctest 的下层脚本缺 shebang，Lua 请求 `/bin/busybox` | 保留原脚本内容，在工作盘恢复执行位并建立 BusyBox 路径，内核 `binfmt_misc` 提供 `.sh` 文本的解释器回退 |
+| UnixBench 的两个嵌套脚本是 0644，公开镜像遗漏 sort.src | 恢复工作盘上 multi.sh 和 tst.sh 的执行位。在缺少数据时复制 UnixBench 5.1.3 的原始排序输入，并保持官方参数 |
 | basic 的 mount、umount 请求 `/dev/vda2` 上的 FAT，主盘是整盘 EXT4 | 附加实际 FAT12 数据卷，通过 Linux loop 暴露设备路径。用例执行真实挂载、文件系统探测和卸载 |
 | LoongArch 测盘的 musl 调度函数返回 ENOSYS | 仅在 LoongArch musl 环境载入调度兼容库。函数调用 Linux 原生 sched 系统调用，保留实际参数和 errno |
 | LMbench 原脚本的辅助程序使用构建机绝对路径，多个子命令各自校准 | 在测试根映射该路径到镜像自带的程序。以同一程序的 enough、timing_o 和 loop_o 子命令实测计时常量，再交给原脚本使用 |

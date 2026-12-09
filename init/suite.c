@@ -39,20 +39,24 @@ static int script_entry(const struct dirent *entry)
 }
 
 /* The release image stores these nested scripts without an execute bit. */
-static int enable_helper_script(const char *group)
+static int enable_script(const char *path)
 {
-    const char *path;
     struct stat st;
-
-    if (!strcmp(group, "basic_testcode.sh"))
-        path = "/basic/run-all.sh";
-    else if (!strcmp(group, "unixbench_testcode.sh"))
-        path = "/multi.sh";
-    else
-        return 0;
 
     if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && !(st.st_mode & S_IXUSR))
         return chmod(path, (st.st_mode & 07777) | S_IXUSR);
+    return 0;
+}
+
+static int enable_helper_scripts(const char *group)
+{
+    if (!strcmp(group, "basic_testcode.sh"))
+        return enable_script("/basic/run-all.sh");
+    if (!strcmp(group, "unixbench_testcode.sh")) {
+        if (enable_script("/multi.sh") < 0)
+            return -1;
+        return enable_script("/tst.sh");
+    }
     return 0;
 }
 
@@ -61,14 +65,14 @@ static int run_in_namespace(void *data)
     const struct group *group = data;
     pid_t child;
 
-    if (setup_test_root(group->root) < 0) {
+    if (setup_test_root(group->root, group->script) < 0) {
         perror("CSCC: prepare test root");
         return 125;
     }
     if (!strcmp(group->script, "ltp_testcode.sh") &&
         access("/ltp/testcases/bin", X_OK) == 0)
         return run_ltp(group->scope, group->deadline_ms);
-    if (enable_helper_script(group->script) < 0) {
+    if (enable_helper_scripts(group->script) < 0) {
         perror("CSCC: enable execution of a test helper");
         return 125;
     }

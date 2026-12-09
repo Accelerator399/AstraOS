@@ -8,6 +8,7 @@ BUILD := $(abspath build)
 VENDOR := $(abspath third_party/linux)
 LINUX := $(BUILD)/linux
 ADAPTATIONS := $(abspath kernel)
+UNIXBENCH_DATA := $(abspath third_party/unixbench/sort.src)
 INIT_SOURCES := $(filter-out init/scheduler-compat.c,$(wildcard init/*.c))
 INIT_HEADERS := $(wildcard init/*.h)
 
@@ -46,7 +47,8 @@ $(BUILD)/$(1)/initramfs.list: Makefile
 		'dir /sys 0755 0 0' 'dir /suite 0755 0 0' \
 		'nod /dev/console 0600 0 0 c 5 1' 'nod /dev/null 0666 0 0 c 1 3' \
 		'file /init $(BUILD)/$(1)/init 0755 0 0' \
-		'file /basic-fat.img $(BUILD)/basic-fat.img 0644 0 0' $(5) > "$$@"
+		'file /basic-fat.img $(BUILD)/basic-fat.img 0644 0 0' \
+		'file /unixbench-sort.src $(UNIXBENCH_DATA) 0644 0 0' $(5) > "$$@"
 
 $(BUILD)/$(1)/config.seed: config/common.config config/$(1).config Makefile
 	mkdir -p "$$(@D)"
@@ -58,7 +60,7 @@ $(BUILD)/$(1)/kernel/.config: $(BUILD)/$(1)/config.seed $(LINUX)/.cscc-source
 	+$$(MAKE) -C "$(LINUX)" O="$$(@D)" ARCH=$(2) CROSS_COMPILE=$(3) \
 		KCONFIG_ALLCONFIG="$$<" allnoconfig
 
-$(1)-ready: $(BUILD)/$(1)/kernel/.config $(BUILD)/$(1)/initramfs.list $(BUILD)/$(1)/init $(BUILD)/basic-fat.img $(6)
+$(1)-ready: $(BUILD)/$(1)/kernel/.config $(BUILD)/$(1)/initramfs.list $(BUILD)/$(1)/init $(BUILD)/basic-fat.img $(UNIXBENCH_DATA) $(6)
 	+$$(MAKE) -C "$(LINUX)" O="$(BUILD)/$(1)/kernel" ARCH=$(2) CROSS_COMPILE=$(3) $(4)
 
 endef

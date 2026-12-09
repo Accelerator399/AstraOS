@@ -4,3 +4,4 @@ third_party/linux/*.tar.xz.* binary -delta
 third_party/linux/Linux-syscall-note whitespace=-blank-at-eof
 kernel/*.tar.xz binary -delta
 kernel/patches/*.patch -whitespace
+third_party/unixbench/sort.src -whitespace

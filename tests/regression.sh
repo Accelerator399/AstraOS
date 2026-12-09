@@ -43,10 +43,12 @@ SCRIPT
     printf '%s\n' 'echo "PROBE: executed executable text without a shebang"' > "$root/nested.sh"
     cat > "$root/unixbench_testcode.sh" <<'SCRIPT'
 echo "#### OS COMP TEST GROUP START unixbench ####"
+test -s ./sort.src || exit 1
 ./multi.sh || exit 1
 echo "#### OS COMP TEST GROUP END unixbench ####"
 SCRIPT
-    printf '%s\\n' '#!/bin/sh' 'echo "PROBE: launcher restored the helper execute bit"' > "$root/multi.sh"
+    printf '%s\n' '#!/bin/sh' './tst.sh' > "$root/multi.sh"
+    printf '%s\n' '#!/bin/sh' 'echo "PROBE: launcher restored the helper execute bit"' > "$root/tst.sh"
     : > "$root/ltp_testcode.sh"
     cat > "$root/ltp/testcases/bin/01-background" <<'SCRIPT'
 #!/bin/sh
@@ -62,7 +64,7 @@ exit 32
 SCRIPT
     printf '%s\n' '#!/bin/sh' 'exit 99' > "$root/ltp/testcases/bin/crash01"
     chmod 0755 "$root/"*.sh "$root/ltp/testcases/bin/"*
-    chmod 0644 "$root/multi.sh"
+    chmod 0644 "$root/multi.sh" "$root/tst.sh"
     truncate -s 32M "$stage/$arch.img"
     mkfs.ext4 -q -F -d "$root" "$stage/$arch.img"
 

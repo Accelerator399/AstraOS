@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 int is_test_script(const char *name);
-int setup_test_root(const char *root);
+int setup_test_root(const char *root, const char *group);
 int run_suites(void);
 int setup_lmbench(void);
 int run_ltp(const char *scope, int64_t deadline_ms);
