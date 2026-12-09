@@ -38,6 +38,7 @@
 
 ## 原始数据
 
+- 双架构串口前缀含两个 ABI 的常规组及 musl 的 LMbench。第一个 glibc LMbench 开始前结束采样，Netperf 使用下方修正后的专门复测。[RISC-V64](matrix-prefix-rv.log.gz) · [LoongArch64](matrix-prefix-la.log.gz)
 - [演示记录](demo.md)对应视频中选择的快速功能组。
 - Netperf 串口记录 [RISC-V64](netperf-rv.log.gz) · [LoongArch64](netperf-la.log.gz)。
 - 回归串口记录 [RISC-V64](regression-rv.log.gz) · [LoongArch64](regression-la.log.gz)。

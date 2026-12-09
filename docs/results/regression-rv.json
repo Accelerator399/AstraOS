@@ -2,15 +2,15 @@
   "groups": {
     "root/alpha": {
       "code": 0,
-      "milliseconds": 1554
+      "milliseconds": 882
     },
     "root/beta": {
       "code": 0,
-      "milliseconds": 2275
+      "milliseconds": 2119
     },
     "root/ltp": {
       "code": 0,
-      "milliseconds": 2292,
+      "milliseconds": 2208,
       "indicators": {
         "expected": 2,
         "started": 2,
