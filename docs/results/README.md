@@ -8,7 +8,7 @@
 
 ## 功能自测与公开评分
 
-项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、跨组及 LTP 用例的子进程清理。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
+项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
 
 | 架构 | ABI | basic | BusyBox | Lua | libctest |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -27,7 +27,7 @@
 
 ## 性能样本
 
-以下数据直接取自官方脚本和 ELF，样本来自 musl 组。CSV 同时记录 glibc 组数据。耗时和带宽受 TCG、宿主负载和虚拟磁盘模式影响。[性能 CSV](performance.csv)
+以下数据直接取自官方脚本和 ELF，表中样本来自 musl 组。CSV 同时记录 glibc、LMbench 和 UnixBench Dhrystone 数据。耗时和带宽受 TCG、宿主负载和虚拟磁盘模式影响。[性能 CSV](performance.csv)
 
 | 指标 | RISC-V64 | LoongArch64 |
 | --- | ---: | ---: |
@@ -36,9 +36,15 @@
 | iperf 单流 TCP 发送 | 349 Mbit/s | 440 Mbit/s |
 | cyclictest 单线程无压力平均延迟 | 439 μs | 163 μs |
 
+## 串行测试覆盖
+
+每个架构完成 22 个 LTP 之外的脚本，涵盖 musl 和 glibc 各 11 组。Linux 运行器顺序执行并原样记录组内结果。归档在进入 LTP 前截断，保留当时镜像缺件导致的 Netperf 和 UnixBench 子项输出。修复后的场景均有单独的 QEMU 正常退出及审计记录。[RISC-V64](matrix-rv.log.gz) · [LoongArch64](matrix-la.log.gz)
+
+UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方的 20 秒、1/8/16 并发参数。两架构、两套 ABI 共 12 个 Shell 场景均产生正数 COUNT。原始排序输入来自 UnixBench 5.1.3。[RISC-V64](unix-shell-rv.json) · [LoongArch64](unix-shell-la.json) · [输入来源](../../third_party/unixbench/README.md)
+
 ## 原始数据
 
-- 双架构串口前缀含两个 ABI 的常规组及 musl 的 LMbench。第一个 glibc LMbench 开始前结束采样，Netperf 使用下方修正后的专门复测。[RISC-V64](matrix-prefix-rv.log.gz) · [LoongArch64](matrix-prefix-la.log.gz)
+- UnixBench Shell 复测 [RISC-V64](unix-shell-rv.log.gz) · [LoongArch64](unix-shell-la.log.gz)。
 - [演示记录](demo.md)对应视频中选择的快速功能组。
 - Netperf 串口记录 [RISC-V64](netperf-rv.log.gz) · [LoongArch64](netperf-la.log.gz)。
 - 回归串口记录 [RISC-V64](regression-rv.log.gz) · [LoongArch64](regression-la.log.gz)。

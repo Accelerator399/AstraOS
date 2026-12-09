@@ -2,19 +2,27 @@
   "groups": {
     "root/alpha": {
       "code": 0,
-      "milliseconds": 1005
+      "milliseconds": 1550
     },
     "root/beta": {
       "code": 0,
-      "milliseconds": 2087
+      "milliseconds": 2185
+    },
+    "root/unixbench": {
+      "code": 0,
+      "milliseconds": 293,
+      "indicators": {}
     },
     "root/ltp": {
       "code": 0,
-      "milliseconds": 2162,
+      "milliseconds": 2395,
       "indicators": {
-        "expected": 2,
+        "expected": 3,
         "started": 2,
         "finished": 2,
+        "skipped": [
+          "crash01"
+        ],
         "missing": [],
         "exit_codes": {
           "0": 1,

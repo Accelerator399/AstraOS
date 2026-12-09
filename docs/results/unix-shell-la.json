@@ -1,0 +1,15 @@
+{
+  "groups": {
+    "musl/unixbench": {
+      "code": 0,
+      "milliseconds": 63404,
+      "indicators": {}
+    },
+    "glibc/unixbench": {
+      "code": 0,
+      "milliseconds": 62506,
+      "indicators": {}
+    }
+  },
+  "errors": []
+}
