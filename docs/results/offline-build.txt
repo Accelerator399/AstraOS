@@ -14,5 +14,5 @@ $ readelf -h kernel-la
   Entry point address:               0x90000000007ac000
 
 $ sha256sum kernel-rv kernel-la
-0655ae59411fffec8b17f9c49ddb3aa34dd52b564e52fda7b3ac2b6bd72ffc3c  kernel-rv
-8d66a96931c9d61e94a522195981d4adffcde5765aa54f2fc078d9cefdde7fd0  kernel-la
+20ce874ff18381387baea0085ed631556cbe9a05b28135aca99234f43a47cd28  kernel-rv
+7817087f06f885707d509ddc25bce384eff5e48b491f542643109420472049cd  kernel-la

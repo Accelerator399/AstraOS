@@ -25,6 +25,8 @@
 
 修正 glibc 的 `AI_ADDRCONFIG` 运行前提后，两个架构的 Netperf 在 musl 和 glibc 各 5 个场景全部成功，QEMU 均正常退出。[RISC-V64](netperf-rv.json) · [LoongArch64](netperf-la.json)
 
+最新构建在两份官方原镜像各串行运行 10 组，覆盖 basic、BusyBox、Lua、cyclictest 与 Netperf 的两套 ABI。两台 QEMU 正常退出，串口协议审计均通过。[RISC-V64](release-rv.json) · [LoongArch64](release-la.json)
+
 ## 性能样本
 
 以下数据直接取自官方脚本和 ELF，表中样本来自 musl 组。CSV 同时记录 glibc、LMbench 和 UnixBench Dhrystone 数据。耗时和带宽受 TCG、宿主负载和虚拟磁盘模式影响。[性能 CSV](performance.csv)
@@ -44,6 +46,7 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 ## 原始数据
 
+- 最新构建的 10 组验收串口 [RISC-V64](release-rv.log.gz) · [LoongArch64](release-la.log.gz)。
 - UnixBench Shell 复测 [RISC-V64](unix-shell-rv.log.gz) · [LoongArch64](unix-shell-la.log.gz)。
 - [演示记录](demo.md)对应视频中选择的快速功能组。
 - Netperf 串口记录 [RISC-V64](netperf-rv.log.gz) · [LoongArch64](netperf-la.log.gz)。
