@@ -19,7 +19,7 @@ for arch in rv la; do
     grep -q 'Class:.*ELF64' "$stage/elf"
     grep -q "Machine:.*$machine" "$stage/elf"
     root="$stage/root-$arch"
-    mkdir -p "$root/aux"
+    mkdir -p "$root/aux" "$root/ltp/testcases/bin"
     debugfs -R "dump /musl/busybox $root/busybox" "$images/sdcard-$arch.img" 2>/dev/null
     chmod 0755 "$root/busybox"
     "${cross}gcc" -std=c11 -O2 -Wall -Wextra -Werror -static "$repo/tests/probe.c" -o "$root/probe"
@@ -41,7 +41,18 @@ sleep 2 || exit 1
 echo "#### OS COMP TEST GROUP END beta ####"
 SCRIPT
     printf '%s\n' 'echo "PROBE: executed executable text without a shebang"' > "$root/nested.sh"
-    chmod 0755 "$root/"*.sh
+    : > "$root/ltp_testcode.sh"
+    cat > "$root/ltp/testcases/bin/01-background" <<'SCRIPT'
+#!/bin/sh
+(sleep 1; echo "PROBE: background leaked") &
+exit 0
+SCRIPT
+    cat > "$root/ltp/testcases/bin/02-status" <<'SCRIPT'
+#!/bin/sh
+sleep 2 || exit 1
+exit 32
+SCRIPT
+    chmod 0755 "$root/"*.sh "$root/ltp/testcases/bin/"*
     truncate -s 32M "$stage/$arch.img"
     mkfs.ext4 -q -F -d "$root" "$stage/$arch.img"
 
@@ -51,6 +62,8 @@ SCRIPT
     tr -d '\r' < "$log" > "$stage/serial.txt"
     grep -Fx "PROBE: syscall, ELF, namespaces, EXT4 and FAT passed on $name" "$stage/serial.txt"
     grep -Fx 'PROBE: executed executable text without a shebang' "$stage/serial.txt"
+    grep -Fx 'FAIL LTP CASE 01-background : 0' "$stage/serial.txt"
+    grep -Fx 'FAIL LTP CASE 02-status : 32' "$stage/serial.txt"
     if grep -Fq 'PROBE: background leaked' "$stage/serial.txt"; then
         echo "$arch left a descendant from the previous group" >&2
         exit 1
