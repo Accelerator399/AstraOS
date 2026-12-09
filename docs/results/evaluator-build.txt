@@ -46,3 +46,11 @@ Exit status: 0
 $ sha256sum kernel-rv kernel-la
 507b28c443a8f8ff5d19de35b9a268d9fb9cc2ece294c868962e6519196fae09  kernel-rv
 5a3237f9e3d0469d9409c9803653d0a2324bd8960c3ea7187b97c576c52d669e  kernel-la
+
+使用同一断网评测容器构建，initramfs 从交叉工具链收录目标 glibc 运行库。
+$ make -j4 all
+Exit status: 0
+build/rv/initramfs.list:file /libgcc_s.so.1 /usr/lib/gcc-cross/riscv64-linux-gnu/11/../../../../riscv64-linux-gnu/lib/libgcc_s.so.1 0644 0 0
+build/la/initramfs.list:file /libgcc_s.so.1 /opt/gcc-13.2.0-loongarch64-linux-gnu/bin/../lib/gcc/loongarch64-linux-gnu/13.2.0/../../../../loongarch64-linux-gnu/lib/../lib64/libgcc_s.so.1 0644 0 0
+8823d40a817de3ad8ee3045fb9a8b02e1d99cbba6e92274b3203e3194a15ba82  kernel-rv
+253a780e889e817fabcf2af067cf49e2a568879b67e28a0723161be61c1b1885  kernel-la

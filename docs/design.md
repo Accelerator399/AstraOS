@@ -38,6 +38,7 @@ RISC-V Linux 的链接地址用于内核运行期虚拟地址；评测载入的�
 | Linux Kconfig 和设备树源码构建依赖 Flex、Bison，时间常量依赖 bc | 用同版本语法生成的解析器源码随仓库携带，增加通用 Python 时间常量生成器。四个 HZ 值与上游 bc 输出逐字节对比 |
 | LoongArch 直接加载 ELF 时跳过固件，虚拟 LS7A RTC 计数器未启动 | 内核驱动识别 QEMU virt 的 FDT，注册 RTC 前启用计数器，读取虚拟机的真实壁钟。虚拟板 FDT 只映射 RTC，驱动对该虚拟板关闭需要访问外围 PM 寄存器的闹钟能力 |
 | `/musl/basic` 的预编译 ELF 请求 glibc 解释器，同时其他文件请求 musl 解释器 | 为 musl libc 建立其 PT_INTERP 链接，从同一测盘的 glibc 区复制所需加载器和版本化库。各测试 ELF 保持原有链接关系 |
+| glibc 动态线程取消在加载 `libgcc_s.so.1` 时终止 | 构建器从交叉 GCC 定位目标架构的 glibc 版 `libgcc_s.so.1`，运行器为缺失该库的 glibc 测试根安装它 |
 | 测盘内的 `basic/run-all.sh` 缺执行位，libctest 的下层脚本缺 shebang，Lua 请求 `/bin/busybox` | 保留原脚本内容，在工作盘恢复执行位并建立 BusyBox 路径，内核 `binfmt_misc` 提供 `.sh` 文本的解释器回退 |
 | UnixBench 的两个嵌套脚本是 0644，公开镜像遗漏 sort.src | 恢复工作盘上 multi.sh 和 tst.sh 的执行位。在缺少数据时复制 UnixBench 5.1.3 的原始排序输入，并保持官方参数 |
 | basic 的 mount、umount 请求 `/dev/vda2` 上的 FAT，主盘是整盘 EXT4 | 附加实际 FAT12 数据卷，通过 Linux loop 暴露设备路径。用例执行真实挂载、文件系统探测和卸载 |
@@ -48,6 +49,8 @@ RISC-V Linux 的链接地址用于内核运行期虚拟地址；评测载入的�
 
 源代码、构建脚本、配置、运行器、串口审计、回归测试和展示材料均在同一仓库维护。官方测试输入取自公开发布的独立镜像，项目将串口输出交给公开评测仓库的程序解析。[内核差异](../kernel/README.md) · [评测源码](https://github.com/oscomp/testsuits-for-oskernel/tree/pre-2025) · [公开评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
 
+目标架构的 `libgcc_s.so.1` 来自构建时选择的 GNU Compiler Collection 工具链，使用范围是 glibc 用户程序的异常展开与线程取消。评测镜像的 RISC-V64 GCC 11.4.0 指向 Ubuntu 的 `libgcc-s1-riscv64-cross` 12.3.0，LoongArch64 由 GCC 13.2.0 工具链提供运行库。GCC 运行时文件随 GPLv3 或后续版本及 GCC Runtime Library Exception 3.1 分发。[GCC 源码](https://gcc.gnu.org/git.html) · [运行时库说明](https://gcc.gnu.org/onlinedocs/gccint/Libgcc.html) · [许可例外](https://www.gnu.org/licenses/gcc-exception-3.1.html)
+
 ## 回归覆盖
 
-回归测试在两份新生成的 EXT4 镜像上分别启动内核，验证用户 ELF 的写入、取进程号、管道、fork、exec 和 wait，验证文件映射、EXT4、FAT 挂载卸载与环回接口。第二组检查前一组的后台任务和临时挂载已清理，并执行无 shebang 的脚本。测试要求 QEMU 在超时前自行退出。[回归脚本](../tests/regression.sh) · [系统调用探针](../tests/probe.c)
+回归测试在两份新生成的 EXT4 镜像上分别启动内核，验证用户 ELF 的写入、取进程号、管道、fork、exec 和 wait，验证 `SYS_brk` 扩展与恢复程序断点、文件映射、EXT4、FAT 挂载卸载与环回接口。第二组检查前一组的后台任务和临时挂载已清理，并执行无 shebang 的脚本。测试要求 QEMU 在超时前自行退出。[回归脚本](../tests/regression.sh) · [系统调用探针](../tests/probe.c)

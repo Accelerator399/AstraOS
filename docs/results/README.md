@@ -19,11 +19,14 @@
 | LoongArch64 | musl | 58/102 | 54/55 | 9/9 | 215/220 |
 | LoongArch64 | glibc | 58/102 | 54/55 | 9/9 | 180/220 |
 
-表内分数来自首轮串口记录，由固定提交的公开判分脚本直接解析。在评测工具镜像的完整非 LTP 复跑中，两架构的 basic、BusyBox 和 Lua 得分相同，libctest 的 musl 和 glibc 分别为 217/220 和 179/220。[首轮判分](report.json) · [评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
+表内分数来自首轮串口记录，由固定提交的公开判分脚本直接解析。在评测工具镜像的完整非 LTP 复跑中，basic 为 57–58/102，BusyBox 为 54/55，Lua 为 9/9。该轮 libctest 的 musl 和 glibc 分别为 217/220 和 179/220。[首轮判分](report.json) · [评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
 
 - basic 挂载测试实际返回 `mount return: 0`、`umount return: 0`，公开脚本用带换行的读入行与无换行字符串做精确比较。公开分数保留这一失分。取进程号、写入、进程和映射由项目回归独立验证。
+- basic 的 `brk` 用例通过 `brk(0)` 读取断点，串口未显示预期的两次增长。项目回归直接调用 Linux `SYS_brk`，验证扩展 64 字节、写入新增空间和恢复原断点。管道用例中的两个进程可能交错打印 `cpid`，管道传输由项目回归独立验证。
 - BusyBox 分项还要求固定字符串 `kill 10`，镜像脚本用 `$!` 终止当次实际后台进程。分数表保留该差异。
 - libctest 表保留 C locale、正则、取消点等源码测试的实际失分和缺项，具体条目在 JSON 的 `missed` 数组中。
+
+构建时携带目标架构的 `libgcc_s.so.1` 后，两台 QEMU 从原版测盘完成 libctest 复测。动态 `pthread_cancel` 在两架构上通过，另一个动态 `pthread_cancel_points` 用例仍报告取消状态断言失败。公开脚本给出的两架构 musl、glibc 得分分别为 217/220 和 181/220。[RISC-V64 审计](libctest-unwind-rv.json) · [LoongArch64 审计](libctest-unwind-la.json)
 
 修正 glibc 的 `AI_ADDRCONFIG` 运行前提后，两个架构的 Netperf 在 musl 和 glibc 各 5 个场景全部成功，QEMU 均正常退出。[RISC-V64](netperf-rv.json) · [LoongArch64](netperf-la.json)
 
@@ -84,3 +87,4 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 - Netperf 串口记录 [RISC-V64](netperf-rv.log.gz) · [LoongArch64](netperf-la.log.gz)。
 - 回归串口记录 [RISC-V64](regression-rv.log.gz) · [LoongArch64](regression-la.log.gz)。
 - LTP 单项限时触发后的清理回归串口 [RISC-V64](ltp-timeout-cleanup-rv.log.gz) · [LoongArch64](ltp-timeout-cleanup-la.log.gz)。
+- 补齐 GCC 运行时后的 libctest 串口 [RISC-V64](libctest-unwind-rv.log.gz) · [LoongArch64](libctest-unwind-la.log.gz)。

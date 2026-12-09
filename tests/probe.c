@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <net/if.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -12,9 +13,22 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static void check_program_break(void)
+{
+    long current = syscall(SYS_brk, 0);
+    long grown = current + 64;
+
+    assert(current > 0 && syscall(SYS_brk, grown) == grown);
+    volatile unsigned char *last = (void *)(uintptr_t)(grown - 1);
+    *last = 0x5a;
+    assert(*last == 0x5a);
+    assert(syscall(SYS_brk, current) == current);
+}
 
 static void check_process(void)
 {
@@ -77,6 +91,7 @@ int main(int argc, char **argv)
     struct utsname system;
 
     if (argc == 2 && !strcmp(argv[1], "child")) {
+        check_program_break();
         puts("child");
         return 17;
     }

@@ -177,7 +177,7 @@ static int copy_runtime_library(int lib_dir, const char *name)
     return result;
 }
 
-static int setup_libc(int glibc_dir)
+static int setup_libc(int glibc_dir, int gcc_runtime)
 {
 #if defined(__loongarch__)
     const char *musl_loader = "ld-musl-loongarch-lp64d.so.1";
@@ -208,6 +208,12 @@ static int setup_libc(int glibc_dir)
         (copy_runtime_library(glibc_dir, glibc_loader) < 0 ||
          copy_runtime_library(glibc_dir, "libc.so.6") < 0 ||
          copy_runtime_library(glibc_dir, "libm.so.6") < 0))
+        return -1;
+    if (gcc_runtime >= 0 && access("/lib/libc.so.6", F_OK) == 0 &&
+        access("/lib64/libgcc_s.so.1", F_OK) != 0 &&
+        access("/usr/lib/libgcc_s.so.1", F_OK) != 0 &&
+        access("/usr/lib64/libgcc_s.so.1", F_OK) != 0 &&
+        install_runtime_file(gcc_runtime, "/lib/libgcc_s.so.1") < 0)
         return -1;
     return 0;
 }
@@ -257,6 +263,7 @@ int setup_ipv4_service_address(void)
 int setup_test_root(const char *root, const char *group)
 {
     int glibc_dir = -1;
+    int gcc_runtime = -1;
     int scheduler_compat = -1;
     int unixbench_data = -1;
     int preload = 0;
@@ -278,6 +285,8 @@ int setup_test_root(const char *root, const char *group)
     }
     if (!strcmp(root, SUITE_MOUNT "/musl"))
         glibc_dir = open(SUITE_MOUNT "/glibc/lib", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    else
+        gcc_runtime = open("/libgcc_s.so.1", O_RDONLY | O_CLOEXEC);
     error = chdir(root) < 0 || chroot(".") < 0 || chdir("/") < 0 ||
             mount_test_fs() < 0 || setup_files() < 0;
     if (unixbench_data >= 0) {
@@ -293,7 +302,9 @@ int setup_test_root(const char *root, const char *group)
     if (scheduler_compat >= 0)
         close(scheduler_compat);
     if (!error)
-        error = setup_libc(glibc_dir) < 0;
+        error = setup_libc(glibc_dir, gcc_runtime) < 0;
+    if (gcc_runtime >= 0)
+        close(gcc_runtime);
     if (glibc_dir >= 0)
         close(glibc_dir);
     if (error || install_busybox() < 0 || sethostname("cscc", 4) < 0 ||

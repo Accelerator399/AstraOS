@@ -49,6 +49,10 @@ $(BUILD)/$(1)/initramfs.list: Makefile
 		'file /init $(BUILD)/$(1)/init 0755 0 0' \
 		'file /basic-fat.img $(BUILD)/basic-fat.img 0644 0 0' \
 		'file /unixbench-sort.src $(UNIXBENCH_DATA) 0644 0 0' $(5) > "$$@"
+	libgcc="$$$$($(3)gcc -print-file-name=libgcc_s.so.1)"; \
+	if [ -f "$$$$libgcc" ] && $(3)readelf -d "$$$$libgcc" | grep -Fq '[libc.so.6]'; then \
+		printf 'file /libgcc_s.so.1 %s 0644 0 0\n' "$$$$libgcc" >> "$$@"; \
+	fi
 
 $(BUILD)/$(1)/config.seed: config/common.config config/$(1).config Makefile
 	mkdir -p "$$(@D)"
