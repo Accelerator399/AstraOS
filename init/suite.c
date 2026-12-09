@@ -84,9 +84,9 @@ static int run_group(struct group *group, int timeout_ms)
     int flags = CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
     int64_t start = monotonic_ms();
 
-    printf("CSCC: BEGIN %s/%s\\n", group->scope, group->script);
+    printf("CSCC: BEGIN %s/%s\n", group->scope, group->script);
     int status = run_isolated(run_in_namespace, group, flags, timeout_ms);
-    printf("CSCC: END %s/%s code=%d ms=%lld\\n", group->scope, group->script,
+    printf("CSCC: END %s/%s code=%d ms=%lld\n", group->scope, group->script,
            status, (long long)(monotonic_ms() - start));
     return status;
 }
