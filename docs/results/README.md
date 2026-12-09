@@ -6,6 +6,8 @@
 
 独立 Ubuntu 24.04 容器从仓库源码运行 `make -j4 all`。容器网络模式为 `none`，环境没有 Flex、Bison 和 bc。命令正常退出，`readelf` 识别出两架构的 ELF64 文件。[构建核验](offline-build.txt)
 
+题面指定的 `docker.educg.net/cg/os-contest:20250624` 也在网络模式 `none` 下完成双架构构建。归档记录了工具镜像摘要、GitLab 提交、交叉编译器版本和两个内核的 ELF 头。[评测工具镜像构建](evaluator-build.txt)
+
 ## 功能自测与公开评分
 
 项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理，以及 LTP shell 计时器使用的局部变量。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
@@ -17,7 +19,7 @@
 | LoongArch64 | musl | 58/102 | 54/55 | 9/9 | 215/220 |
 | LoongArch64 | glibc | 58/102 | 54/55 | 9/9 | 180/220 |
 
-表内分数是固定提交的公开判分脚本直接读原始输出所得。[判分详细结果](report.json) · [评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
+表内分数来自首轮串口记录，由固定提交的公开判分脚本直接解析。在评测工具镜像的完整非 LTP 复跑中，两架构的 basic、BusyBox 和 Lua 得分相同，libctest 的 musl 和 glibc 分别为 217/220 和 179/220。[首轮判分](report.json) · [评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
 
 - basic 挂载测试实际返回 `mount return: 0`、`umount return: 0`，公开脚本用带换行的读入行与无换行字符串做精确比较。公开分数保留这一失分。取进程号、写入、进程和映射由项目回归独立验证。
 - BusyBox 分项还要求固定字符串 `kill 10`，镜像脚本用 `$!` 终止当次实际后台进程。分数表保留该差异。
@@ -40,7 +42,9 @@
 
 ## 串行测试覆盖
 
-每个架构完成 22 个 LTP 之外的脚本，涵盖 musl 和 glibc 各 11 组。Linux 运行器顺序执行并原样记录组内结果。归档在进入 LTP 前截断，保留当时镜像缺件导致的 Netperf 和 UnixBench 子项输出。修复后的场景均有单独的 QEMU 正常退出及审计记录。[RISC-V64](matrix-rv.log.gz) · [LoongArch64](matrix-la.log.gz)
+在题面指定的评测工具镜像中，每个架构完成全部 22 个非 LTP 组，涵盖 musl 和 glibc 各 11 组。各组退出状态均为 0，两台 QEMU 主动关机，串口审计均通过。每套 ABI 的 cyclictest、iperf 和 Netperf 分别完成 4、6 和 5 个场景，UnixBench 的三个 Shell 并发度均产生正数 COUNT。[RISC-V64 审计](evaluator-rv.json) · [LoongArch64 审计](evaluator-la.json)
+
+首轮串口在进入 LTP 前截断，保留当时镜像缺件导致的 Netperf 和 UnixBench 子项输出。[RISC-V64](matrix-rv.log.gz) · [LoongArch64](matrix-la.log.gz)
 
 UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方的 20 秒、1/8/16 并发参数。两架构、两套 ABI 共 12 个 Shell 场景均产生正数 COUNT。原始排序输入来自 UnixBench 5.1.3。[RISC-V64](unix-shell-rv.json) · [LoongArch64](unix-shell-la.json) · [输入来源](../../third_party/unixbench/README.md)
 
@@ -50,6 +54,7 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 ## 原始数据
 
+- 评测工具镜像的 22 组完整串口 [RISC-V64](evaluator-rv.log.gz) · [LoongArch64](evaluator-la.log.gz)。
 - 10 组验收串口 [RISC-V64](release-rv.log.gz) · [LoongArch64](release-la.log.gz)。
 - UnixBench Shell 复测 [RISC-V64](unix-shell-rv.log.gz) · [LoongArch64](unix-shell-la.log.gz)。
 - [演示记录](demo.md)对应视频中选择的快速功能组。

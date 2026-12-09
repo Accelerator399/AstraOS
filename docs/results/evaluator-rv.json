@@ -1,0 +1,547 @@
+{
+  "groups": {
+    "musl/basic": {
+      "code": 0,
+      "milliseconds": 2590,
+      "judge": {
+        "passed": 58,
+        "total": 102,
+        "missed": [
+          "test_brk",
+          "test_dup2",
+          "test_execve",
+          "test_exit",
+          "test_getdents",
+          "test_getpid",
+          "test_gettimeofday",
+          "test_mmap",
+          "test_mount",
+          "test_munmap",
+          "test_open",
+          "test_openat",
+          "test_pipe",
+          "test_read",
+          "test_sleep",
+          "test_times",
+          "test_umount",
+          "test_unlink",
+          "test_wait",
+          "test_waitpid",
+          "test_write"
+        ]
+      }
+    },
+    "musl/busybox": {
+      "code": 0,
+      "milliseconds": 6353,
+      "judge": {
+        "passed": 54,
+        "total": 55,
+        "missed": [
+          "busybox kill 10"
+        ]
+      }
+    },
+    "musl/cyclictest": {
+      "code": 0,
+      "milliseconds": 21433,
+      "indicators": {
+        "success": 4
+      }
+    },
+    "musl/iozone": {
+      "code": 0,
+      "milliseconds": 89898,
+      "judge": [
+        {
+          "name": "iozone write/read 4 initial writers (kb/sec)",
+          "result": 10307.63,
+          "baseline": 3524.04,
+          "score": 1.6581134557604416
+        },
+        {
+          "name": "iozone write/read 4 rewriters (kb/sec)",
+          "result": 17678.94,
+          "baseline": 7471.07,
+          "score": 1.577402830712701
+        },
+        {
+          "name": "iozone write/read 4 readers (kb/sec)",
+          "result": 21796.04,
+          "baseline": 13135.64,
+          "score": 1.3973382320825252
+        },
+        {
+          "name": "iozone write/read 4 re-readers (kb/sec)",
+          "result": 66540.52,
+          "baseline": 13064.75,
+          "score": 1.8036572302110052
+        },
+        {
+          "name": "iozone random-read 4 initial writers (kb/sec)",
+          "result": 48423.13,
+          "baseline": 3401.72,
+          "score": 1.9297501008299134
+        },
+        {
+          "name": "iozone random-read 4 rewriters (kb/sec)",
+          "result": 49762.33,
+          "baseline": 7196.32,
+          "score": 1.8553861927285158
+        },
+        {
+          "name": "iozone random-read 4 random readers (kb/sec)",
+          "result": 34640.29,
+          "baseline": 11082.03,
+          "score": 1.6800826436499232
+        },
+        {
+          "name": "iozone random-read 4 random writers (kb/sec)",
+          "result": 29497.27,
+          "baseline": 7140.81,
+          "score": 1.7579162410623084
+        },
+        {
+          "name": "iozone read-backwards 4 initial writers (kb/sec)",
+          "result": 48799.45,
+          "baseline": 3331.39,
+          "score": 1.9317330420732202
+        },
+        {
+          "name": "iozone read-backwards 4 rewriters (kb/sec)",
+          "result": 75294.02,
+          "baseline": 4906.05,
+          "score": 1.934841438934991
+        },
+        {
+          "name": "iozone read-backwards 4 reverse readers (kb/sec)",
+          "result": 42218.38,
+          "baseline": 10743.42,
+          "score": 1.7455274219427652
+        },
+        {
+          "name": "iozone stride-read 4 initial writers (kb/sec)",
+          "result": 40589.62,
+          "baseline": 3468.09,
+          "score": 1.914557219308779
+        },
+        {
+          "name": "iozone stride-read 4 rewriters (kb/sec)",
+          "result": 56180.51,
+          "baseline": 7004.64,
+          "score": 1.8753190385776135
+        },
+        {
+          "name": "iozone stride-read 4 stride readers (kb/sec)",
+          "result": 31876.11,
+          "baseline": 11848.11,
+          "score": 1.6283075318788898
+        },
+        {
+          "name": "iozone fwrite/fread 4 fwriters (kb/sec)",
+          "result": 10599.33,
+          "baseline": 3204.25,
+          "score": 1.6976931560768462
+        },
+        {
+          "name": "iozone fwrite/fread 4 freaders (kb/sec)",
+          "result": 37765.12,
+          "baseline": 7123.18,
+          "score": 1.8113820371813991
+        },
+        {
+          "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
+          "result": 15790.03,
+          "baseline": 3724.0,
+          "score": 1.7641549762730027
+        },
+        {
+          "name": "iozone pwrite/pread 4 pread readers (kb/sec)",
+          "result": 37139.23,
+          "baseline": 14183.61,
+          "score": 1.6180962825562082
+        },
+        {
+          "name": "iozone pwritev/preadv 4 initial writers (kb/sec)",
+          "result": 34653.21,
+          "baseline": 3609.25,
+          "score": 1.8958465896810137
+        },
+        {
+          "name": "iozone pwritev/preadv 4 rewriters (kb/sec)",
+          "result": 47696.2,
+          "baseline": 8305.9,
+          "score": 1.825858244472306
+        }
+      ]
+    },
+    "musl/iperf": {
+      "code": 0,
+      "milliseconds": 12648,
+      "indicators": {
+        "success": 6
+      }
+    },
+    "musl/libcbench": {
+      "code": 0,
+      "milliseconds": 23996
+    },
+    "musl/libctest": {
+      "code": 0,
+      "milliseconds": 16040,
+      "judge": {
+        "passed": 217,
+        "total": 220,
+        "missed": [
+          "libctest static crypt",
+          "libctest static pleval",
+          "libctest dynamic crypt"
+        ]
+      }
+    },
+    "musl/lua": {
+      "code": 0,
+      "milliseconds": 500,
+      "judge": {
+        "passed": 9,
+        "total": 9,
+        "missed": []
+      }
+    },
+    "musl/netperf": {
+      "code": 0,
+      "milliseconds": 9507,
+      "indicators": {
+        "success": 5
+      }
+    },
+    "glibc/basic": {
+      "code": 0,
+      "milliseconds": 2211,
+      "judge": {
+        "passed": 58,
+        "total": 102,
+        "missed": [
+          "test_brk",
+          "test_dup2",
+          "test_execve",
+          "test_exit",
+          "test_getdents",
+          "test_getpid",
+          "test_gettimeofday",
+          "test_mmap",
+          "test_mount",
+          "test_munmap",
+          "test_open",
+          "test_openat",
+          "test_pipe",
+          "test_read",
+          "test_sleep",
+          "test_times",
+          "test_umount",
+          "test_unlink",
+          "test_wait",
+          "test_waitpid",
+          "test_write"
+        ]
+      }
+    },
+    "glibc/busybox": {
+      "code": 0,
+      "milliseconds": 8079,
+      "judge": {
+        "passed": 54,
+        "total": 55,
+        "missed": [
+          "busybox kill 10"
+        ]
+      }
+    },
+    "glibc/cyclictest": {
+      "code": 0,
+      "milliseconds": 23517,
+      "indicators": {
+        "success": 4
+      }
+    },
+    "glibc/iozone": {
+      "code": 0,
+      "milliseconds": 103788,
+      "judge": [
+        {
+          "name": "iozone write/read 4 initial writers (kb/sec)",
+          "result": 30063.79,
+          "baseline": 3524.04,
+          "score": 1.8827812461436166
+        },
+        {
+          "name": "iozone write/read 4 rewriters (kb/sec)",
+          "result": 39887.58,
+          "baseline": 7471.07,
+          "score": 1.8126968344532308
+        },
+        {
+          "name": "iozone write/read 4 readers (kb/sec)",
+          "result": 58440.65,
+          "baseline": 13135.64,
+          "score": 1.7752311105369294
+        },
+        {
+          "name": "iozone write/read 4 re-readers (kb/sec)",
+          "result": 58537.03,
+          "baseline": 13064.75,
+          "score": 1.7768122161305415
+        },
+        {
+          "name": "iozone random-read 4 initial writers (kb/sec)",
+          "result": 26580.92,
+          "baseline": 3401.72,
+          "score": 1.8720239931499738
+        },
+        {
+          "name": "iozone random-read 4 rewriters (kb/sec)",
+          "result": 41220.55,
+          "baseline": 7196.32,
+          "score": 1.8254191174062453
+        },
+        {
+          "name": "iozone random-read 4 random readers (kb/sec)",
+          "result": 26160.63,
+          "baseline": 11082.03,
+          "score": 1.576385201732527
+        },
+        {
+          "name": "iozone random-read 4 random writers (kb/sec)",
+          "result": 22816.35,
+          "baseline": 7140.81,
+          "score": 1.6870310106568316
+        },
+        {
+          "name": "iozone read-backwards 4 initial writers (kb/sec)",
+          "result": 23207.91,
+          "baseline": 3331.39,
+          "score": 1.8564545450236578
+        },
+        {
+          "name": "iozone read-backwards 4 rewriters (kb/sec)",
+          "result": 38054.09,
+          "baseline": 4906.05,
+          "score": 1.8710769328605676
+        },
+        {
+          "name": "iozone read-backwards 4 reverse readers (kb/sec)",
+          "result": 24626.57,
+          "baseline": 10743.42,
+          "score": 1.5637467986812617
+        },
+        {
+          "name": "iozone stride-read 4 initial writers (kb/sec)",
+          "result": 24617.68,
+          "baseline": 3468.09,
+          "score": 1.8591219806253068
+        },
+        {
+          "name": "iozone stride-read 4 rewriters (kb/sec)",
+          "result": 52416.13,
+          "baseline": 7004.64,
+          "score": 1.866364800300976
+        },
+        {
+          "name": "iozone stride-read 4 stride readers (kb/sec)",
+          "result": 40902.97,
+          "baseline": 11848.11,
+          "score": 1.7103361931908612
+        },
+        {
+          "name": "iozone fwrite/fread 4 fwriters (kb/sec)",
+          "result": 28841.77,
+          "baseline": 3204.25,
+          "score": 1.8889024494682538
+        },
+        {
+          "name": "iozone fwrite/fread 4 freaders (kb/sec)",
+          "result": 66282.6,
+          "baseline": 7123.18,
+          "score": 1.8925331836711294
+        },
+        {
+          "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
+          "result": 14794.02,
+          "baseline": 3724.0,
+          "score": 1.7482766685458042
+        },
+        {
+          "name": "iozone pwrite/pread 4 pread readers (kb/sec)",
+          "result": 30144.39,
+          "baseline": 14183.61,
+          "score": 1.5294776241947508
+        },
+        {
+          "name": "iozone pwritev/preadv 4 initial writers (kb/sec)",
+          "result": 30589.02,
+          "baseline": 3609.25,
+          "score": 1.8820083154020626
+        },
+        {
+          "name": "iozone pwritev/preadv 4 rewriters (kb/sec)",
+          "result": 42204.43,
+          "baseline": 8305.9,
+          "score": 1.8031983846245525
+        }
+      ]
+    },
+    "glibc/iperf": {
+      "code": 0,
+      "milliseconds": 12552,
+      "indicators": {
+        "success": 6
+      }
+    },
+    "glibc/libcbench": {
+      "code": 0,
+      "milliseconds": 16279
+    },
+    "glibc/libctest": {
+      "code": 0,
+      "milliseconds": 31396,
+      "judge": {
+        "passed": 179,
+        "total": 220,
+        "missed": [
+          "libctest static clocale_mbfuncs",
+          "libctest static crypt",
+          "libctest static fnmatch",
+          "libctest static fscanf",
+          "libctest static fwscanf",
+          "libctest static mbc",
+          "libctest static pthread_cancel_points",
+          "libctest static sscanf",
+          "libctest static strftime",
+          "libctest static strtol",
+          "libctest static swprintf",
+          "libctest static wcstol",
+          "libctest static pleval",
+          "libctest static daemon_failure",
+          "libctest static dn_expand_empty",
+          "libctest static dn_expand_ptr_0",
+          "libctest static fgetwc_buffering",
+          "libctest static regex_ere_backref",
+          "libctest static regex_escaped_high_byte",
+          "libctest static setvbuf_unget",
+          "libctest dynamic clocale_mbfuncs",
+          "libctest dynamic crypt",
+          "libctest dynamic fnmatch",
+          "libctest dynamic fscanf",
+          "libctest dynamic fwscanf",
+          "libctest dynamic mbc",
+          "libctest dynamic pthread_cancel_points",
+          "libctest dynamic pthread_cancel",
+          "libctest dynamic sscanf",
+          "libctest dynamic strftime",
+          "libctest dynamic strtol",
+          "libctest dynamic swprintf",
+          "libctest dynamic wcstol",
+          "libctest dynamic daemon_failure",
+          "libctest dynamic dn_expand_empty",
+          "libctest dynamic dn_expand_ptr_0",
+          "libctest dynamic fgetwc_buffering",
+          "libctest dynamic pthread_exit_cancel",
+          "libctest dynamic regex_ere_backref",
+          "libctest dynamic regex_escaped_high_byte",
+          "libctest dynamic setvbuf_unget"
+        ]
+      }
+    },
+    "glibc/lua": {
+      "code": 0,
+      "milliseconds": 700,
+      "judge": {
+        "passed": 9,
+        "total": 9,
+        "missed": []
+      }
+    },
+    "glibc/netperf": {
+      "code": 0,
+      "milliseconds": 9579,
+      "indicators": {
+        "success": 5
+      }
+    },
+    "musl/lmbench": {
+      "code": 0,
+      "milliseconds": 716052
+    },
+    "glibc/lmbench": {
+      "code": 0,
+      "milliseconds": 80009
+    },
+    "musl/unixbench": {
+      "code": 0,
+      "milliseconds": 482443,
+      "indicators": {
+        "DHRY2": 10357310.0,
+        "WHETSTONE": 236.632,
+        "SYSCALL": 428710.0,
+        "CONTEXT": 26166.0,
+        "PIPE": 461665.0,
+        "SPAWN": 1638.0,
+        "EXECL": 1194.0,
+        "FS_WRITE_SMALL": 10969.0,
+        "FS_READ_SMALL": 16935.0,
+        "FS_COPY_SMALL": 5960.0,
+        "FS_WRITE_MIDDLE": 42109.0,
+        "FS_READ_MIDDLE": 77253.0,
+        "FS_COPY_MIDDLE": 24093.0,
+        "FS_WRITE_BIG": 232777.0,
+        "FS_READ_BIG": 206965.0,
+        "FS_COPY_BIG": 91570.0,
+        "SHELL1": 124.0,
+        "SHELL8": 19.0,
+        "SHELL16": 12.0,
+        "ARITHOH": 1206137372.0,
+        "SHORT": 27127709.0,
+        "INT": 28477028.0,
+        "LONG": 28910692.0,
+        "FLOAT": 30216605.0,
+        "DOUBLE": 31911148.0,
+        "HANOI": 113442.0,
+        "EXEC": 840.0
+      }
+    },
+    "glibc/unixbench": {
+      "code": 0,
+      "milliseconds": 483816,
+      "indicators": {
+        "DHRY2": 7471662.0,
+        "WHETSTONE": 146.585,
+        "SYSCALL": 335886.0,
+        "CONTEXT": 15460.0,
+        "PIPE": 402325.0,
+        "SPAWN": 1238.0,
+        "EXECL": 714.0,
+        "FS_WRITE_SMALL": 15304.0,
+        "FS_READ_SMALL": 21779.0,
+        "FS_COPY_SMALL": 6423.0,
+        "FS_WRITE_MIDDLE": 44509.0,
+        "FS_READ_MIDDLE": 71434.0,
+        "FS_COPY_MIDDLE": 23399.0,
+        "FS_WRITE_BIG": 134833.0,
+        "FS_READ_BIG": 242160.0,
+        "FS_COPY_BIG": 74423.0,
+        "SHELL1": 83.0,
+        "SHELL8": 17.0,
+        "SHELL16": 9.0,
+        "ARITHOH": 1783393380.0,
+        "SHORT": 29230747.0,
+        "INT": 26581522.0,
+        "LONG": 27171508.0,
+        "FLOAT": 31136121.0,
+        "DOUBLE": 27680830.0,
+        "HANOI": 181794.0,
+        "EXEC": 465.0
+      }
+    }
+  },
+  "errors": []
+}
