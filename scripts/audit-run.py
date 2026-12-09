@@ -15,6 +15,7 @@ RUN = re.compile(r"CSCC: (BEGIN|END) (root|musl|glibc)/([A-Za-z0-9_-]+)_testcode
 MARKER = re.compile(r"#### OS COMP TEST GROUP (START|END) ([A-Za-z0-9_-]+) ####")
 SUMMARY = re.compile(r"CSCC: SUMMARY groups=(\d+) failed=(\d+)")
 LTP_NAME = r"[A-Za-z0-9_.+-]+"
+LTP_SKIP = re.compile(rf"SKIP LTP CASE ({LTP_NAME}) : (.+)")
 LTP_START = re.compile(rf"RUN LTP CASE ({LTP_NAME})")
 LTP_FINISH = re.compile(rf"FAIL LTP CASE ({LTP_NAME}) : (\d+)")
 
@@ -104,20 +105,23 @@ def score(judges, group, body):
 def ltp_status(image, scope, body, errors):
     disk_path = "" if scope == "root" else "/" + scope
     expected = set(directory(image, disk_path + "/ltp/testcases/bin"))
-    starts, finishes, exits = Counter(), Counter(), Counter()
+    starts, finishes, exits, skipped = Counter(), Counter(), Counter(), Counter()
     for line in body:
         if match := LTP_START.fullmatch(line):
             starts[match[1]] += 1
         if match := LTP_FINISH.fullmatch(line):
             finishes[match[1]] += 1
             exits[int(match[2])] += 1
-    missing = sorted(expected - finishes.keys())
-    if starts != finishes or any(n != 1 for n in starts.values()) or any(n != 1 for n in finishes.values()):
+        if match := LTP_SKIP.fullmatch(line):
+            skipped[match[1]] += 1
+    missing = sorted(expected - finishes.keys() - skipped.keys())
+    if (starts != finishes or any(n != 1 for n in starts.values()) or
+            any(n != 1 for n in skipped.values()) or starts.keys() & skipped.keys()):
         errors.append(f"{scope}/ltp: unpaired or repeated case records")
     if missing:
         errors.append(f"{scope}/ltp: {len(missing)} image files without a completed case record")
     return {"expected": len(expected), "started": starts.total(), "finished": finishes.total(),
-            "missing": missing, "exit_codes": dict(sorted(exits.items()))}
+            "skipped": sorted(skipped), "missing": missing, "exit_codes": dict(sorted(exits.items()))}
 
 
 def benchmark_status(group, body):

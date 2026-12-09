@@ -54,6 +54,7 @@ test -r /proc/config.gz || exit 1
 printf 'PROBE: prompt without newline'
 exit 32
 SCRIPT
+    printf '%s\n' '#!/bin/sh' 'exit 99' > "$root/ltp/testcases/bin/crash01"
     chmod 0755 "$root/"*.sh "$root/ltp/testcases/bin/"*
     truncate -s 32M "$stage/$arch.img"
     mkfs.ext4 -q -F -d "$root" "$stage/$arch.img"
@@ -66,6 +67,7 @@ SCRIPT
     grep -Fx 'PROBE: executed executable text without a shebang' "$stage/serial.txt"
     grep -Fx 'FAIL LTP CASE 01-background : 0' "$stage/serial.txt"
     grep -Fx 'FAIL LTP CASE 02-status : 32' "$stage/serial.txt"
+    grep -Fx 'SKIP LTP CASE crash01 : whole-VM crash stress' "$stage/serial.txt"
     if grep -Fq 'PROBE: background leaked' "$stage/serial.txt"; then
         echo "$arch left a descendant from the previous group" >&2
         exit 1

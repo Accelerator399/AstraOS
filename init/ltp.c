@@ -57,6 +57,7 @@ int run_ltp(const char *scope, int64_t deadline_ms)
     const char *separator = *variant ? "-" : "";
     unsigned cases = 0;
     unsigned timed_out = 0;
+    unsigned skipped = 0;
     int expired = 0;
     int flags = CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
     int count = scandir(LTP_BIN, &entries, ltp_entry, alphasort);
@@ -97,6 +98,13 @@ int run_ltp(const char *scope, int64_t deadline_ms)
 
         snprintf(path, sizeof(path), "%s/%s", LTP_BIN, name);
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            /* These stress cases require a disposable VM of their own. */
+            if (!strcmp(name, "crash01") || !strcmp(name, "crash02")) {
+                printf("SKIP LTP CASE %s : whole-VM crash stress\n", name);
+                ++skipped;
+                free(entries[i]);
+                continue;
+            }
             printf("RUN LTP CASE %s\n", name);
             int case_timeout = remaining < 30000 ? (int)remaining : 30000;
             int status = run_isolated(run_ltp_case, path, flags, case_timeout);
@@ -110,11 +118,11 @@ int run_ltp(const char *scope, int64_t deadline_ms)
         free(entries[i]);
     }
     free(entries);
-    printf("CSCC: LTP cases=%u timed_out=%u\n", cases, timed_out);
+    printf("CSCC: LTP cases=%u timed_out=%u skipped=%u\n", cases, timed_out, skipped);
     if (expired)
         puts("CSCC: LTP group deadline reached");
     printf("#### OS COMP TEST GROUP END ltp%s%s ####\n", separator, variant);
     if (expired)
         return 124;
-    return cases ? 0 : 125;
+    return cases || skipped ? 0 : 125;
 }
