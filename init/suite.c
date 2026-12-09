@@ -72,6 +72,20 @@ static int run_in_namespace(void *data)
         perror("CSCC: prepare test root");
         return 125;
     }
+    /*
+     * pre-20250615 stores this nested shebang script with mode 0644.
+     * The outer script invokes it by pathname, so restore owner execute.
+     */
+    if (!strcmp(group->script, "basic_testcode.sh")) {
+        struct stat st;
+
+        if (stat("/basic/run-all.sh", &st) == 0 && S_ISREG(st.st_mode) &&
+            !(st.st_mode & S_IXUSR) &&
+            chmod("/basic/run-all.sh", (st.st_mode & 07777) | S_IXUSR) < 0) {
+            perror("CSCC: enable execution of basic/run-all.sh");
+            return 125;
+        }
+    }
     child = fork();
     if (child < 0) {
         perror("CSCC: fork test script");

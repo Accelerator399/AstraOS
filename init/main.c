@@ -14,6 +14,8 @@ int main(void)
     if (uname(&machine) == 0)
         printf("CSCC: Linux %s on %s\n", machine.release, machine.machine);
     if (mount_system() == 0 && mount_suite() == 0) {
+        if (setup_basic_volume() < 0)
+            perror("CSCC: attach auxiliary FAT volume");
         run_suites();
         if (umount(SUITE_MOUNT) < 0)
             perror("CSCC: unmount test disk");

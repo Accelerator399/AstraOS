@@ -6,6 +6,7 @@
 
 int mount_system(void);
 int mount_suite(void);
+int setup_basic_volume(void);
 void poweroff(void) __attribute__((noreturn));
 
 #endif

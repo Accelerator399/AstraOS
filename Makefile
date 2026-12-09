@@ -19,6 +19,10 @@ export SOURCE_DATE_EPOCH := 0
 .PHONY: all clean rv-ready la-ready
 all: kernel-rv kernel-la
 
+$(BUILD)/basic-fat.img: scripts/mkfat.py
+	mkdir -p "$(@D)"
+	python3 "$<" "$@"
+
 $(LINUX)/.cscc-source: scripts/prepare-linux.sh $(wildcard $(VENDOR)/linux-*.tar.xz.*) $(VENDOR)/SHA256SUMS
 	scripts/prepare-linux.sh "$(VENDOR)" "$(LINUX)"
 
@@ -34,7 +38,8 @@ $(BUILD)/$(1)/initramfs.list: Makefile
 	printf '%s\n' 'dir /dev 0755 0 0' 'dir /proc 0755 0 0' \
 		'dir /sys 0755 0 0' 'dir /suite 0755 0 0' \
 		'nod /dev/console 0600 0 0 c 5 1' 'nod /dev/null 0666 0 0 c 1 3' \
-		'file /init $(BUILD)/$(1)/init 0755 0 0' > "$$@"
+		'file /init $(BUILD)/$(1)/init 0755 0 0' \
+		'file /basic-fat.img $(BUILD)/basic-fat.img 0644 0 0' > "$$@"
 
 $(BUILD)/$(1)/config.seed: config/common.config config/$(1).config Makefile
 	mkdir -p "$$(@D)"
@@ -46,7 +51,7 @@ $(BUILD)/$(1)/kernel/.config: $(BUILD)/$(1)/config.seed $(LINUX)/.cscc-source
 	+$$(MAKE) -C "$(LINUX)" O="$$(@D)" ARCH=$(2) CROSS_COMPILE=$(3) \
 		KCONFIG_ALLCONFIG="$$<" allnoconfig
 
-$(1)-ready: $(BUILD)/$(1)/kernel/.config $(BUILD)/$(1)/initramfs.list $(BUILD)/$(1)/init
+$(1)-ready: $(BUILD)/$(1)/kernel/.config $(BUILD)/$(1)/initramfs.list $(BUILD)/$(1)/init $(BUILD)/basic-fat.img
 	+$$(MAKE) -C "$(LINUX)" O="$(BUILD)/$(1)/kernel" ARCH=$(2) CROSS_COMPILE=$(3) $(4)
 
 $(BUILD)/$(1)/kernel/$(5): | $(1)-ready
