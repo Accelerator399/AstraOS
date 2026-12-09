@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: GPL-2.0-only
+.DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
+
+RV_CROSS ?= riscv64-linux-gnu-
+LA_CROSS ?= loongarch64-linux-gnu-
+BUILD := $(abspath build)
+VENDOR := $(abspath third_party/linux)
+LINUX := $(BUILD)/linux
+INIT_SOURCES := $(wildcard init/*.c)
+INIT_HEADERS := $(wildcard init/*.h)
+
+export KBUILD_BUILD_TIMESTAMP := Thu Jan  1 00:00:00 UTC 1970
+export KBUILD_BUILD_USER := cscc
+export KBUILD_BUILD_HOST := build
+export KBUILD_BUILD_VERSION := 1
+export SOURCE_DATE_EPOCH := 0
+
+.PHONY: all clean rv-ready la-ready
+all: kernel-rv kernel-la
+
+$(LINUX)/.cscc-source: scripts/prepare-linux.sh $(wildcard $(VENDOR)/linux-*.tar.xz.*) $(VENDOR)/SHA256SUMS
+	scripts/prepare-linux.sh "$(VENDOR)" "$(LINUX)"
+
+# The recursive make owns kernel dependencies. The top-level make owns the
+# initramfs and architecture-specific ELF packaging.
+define target_rules
+$(BUILD)/$(1)/init: $$(INIT_SOURCES) $$(INIT_HEADERS) Makefile
+	mkdir -p "$$(@D)"
+	$(3)gcc -std=c11 -Os -Wall -Wextra -Werror -static -s -o "$$@" $$(INIT_SOURCES)
+
+$(BUILD)/$(1)/initramfs.list: Makefile
+	mkdir -p "$$(@D)"
+	printf '%s\n' 'dir /dev 0755 0 0' 'dir /proc 0755 0 0' \
+		'dir /sys 0755 0 0' 'dir /suite 0755 0 0' \
+		'nod /dev/console 0600 0 0 c 5 1' 'nod /dev/null 0666 0 0 c 1 3' \
+		'file /init $(BUILD)/$(1)/init 0755 0 0' > "$$@"
+
+$(BUILD)/$(1)/config.seed: config/common.config config/$(1).config Makefile
+	mkdir -p "$$(@D)"
+	cat config/common.config config/$(1).config > "$$@"
+	printf '%s\n' 'CONFIG_INITRAMFS_SOURCE="$(BUILD)/$(1)/initramfs.list"' >> "$$@"
+
+$(BUILD)/$(1)/kernel/.config: $(BUILD)/$(1)/config.seed $(LINUX)/.cscc-source
+	mkdir -p "$$(@D)"
+	+$$(MAKE) -C "$(LINUX)" O="$$(@D)" ARCH=$(2) CROSS_COMPILE=$(3) \
+		KCONFIG_ALLCONFIG="$$<" allnoconfig
+
+$(1)-ready: $(BUILD)/$(1)/kernel/.config $(BUILD)/$(1)/initramfs.list $(BUILD)/$(1)/init
+	+$$(MAKE) -C "$(LINUX)" O="$(BUILD)/$(1)/kernel" ARCH=$(2) CROSS_COMPILE=$(3) $(4)
+
+$(BUILD)/$(1)/kernel/$(5): | $(1)-ready
+	test -s "$$@"
+endef
+
+$(eval $(call target_rules,rv,riscv,$(RV_CROSS),Image,arch/riscv/boot/Image))
+$(eval $(call target_rules,la,loongarch,$(LA_CROSS),vmlinux,vmlinux))
+
+$(BUILD)/rv/boot.o: $(BUILD)/rv/kernel/arch/riscv/boot/Image boot/riscv-image.S
+	$(RV_CROSS)gcc -c -x assembler-with-cpp -DCSCC_IMAGE='"$<"' -o "$@" boot/riscv-image.S
+
+kernel-rv: $(BUILD)/rv/boot.o boot/riscv-image.ld
+	$(RV_CROSS)ld -T boot/riscv-image.ld -o "$@" "$<"
+
+kernel-la: $(BUILD)/la/kernel/vmlinux
+	$(LA_CROSS)objcopy --strip-debug "$<" "$@"
+
+clean:
+	rm -rf "$(BUILD)" kernel-rv kernel-la
