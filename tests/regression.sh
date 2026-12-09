@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+images=${1:-"$repo/images"}
+out=${2:-"$repo/logs"}
+mkdir -p "$out"
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+
+for arch in rv la; do
+    case $arch in
+        rv) name=riscv64; machine='RISC-V'; cross=${RV_CROSS:-riscv64-linux-gnu-} ;;
+        la) name=loongarch64; machine='LoongArch'; cross=${LA_CROSS:-loongarch64-linux-gnu-} ;;
+    esac
+
+    readelf -h "$repo/kernel-$arch" > "$stage/elf"
+    grep -q 'Class:.*ELF64' "$stage/elf"
+    grep -q "Machine:.*$machine" "$stage/elf"
+    root="$stage/root-$arch"
+    mkdir -p "$root/aux"
+    debugfs -R "dump /musl/busybox $root/busybox" "$images/sdcard-$arch.img" 2>/dev/null
+    chmod 0755 "$root/busybox"
+    "${cross}gcc" -std=c11 -O2 -Wall -Wextra -Werror -static "$repo/tests/probe.c" -o "$root/probe"
+    cat > "$root/alpha_testcode.sh" <<'SCRIPT'
+#!/bin/sh
+set -eu
+echo "#### OS COMP TEST GROUP START alpha ####"
+./probe
+mount -t tmpfs none /aux
+touch /aux/alpha-only
+(sleep 1; echo "PROBE: background leaked") &
+echo "#### OS COMP TEST GROUP END alpha ####"
+SCRIPT
+    cat > "$root/beta_testcode.sh" <<'SCRIPT'
+#!/bin/sh
+set -eu
+echo "#### OS COMP TEST GROUP START beta ####"
+test ! -e /aux/alpha-only
+./nested.sh
+sleep 2
+echo "#### OS COMP TEST GROUP END beta ####"
+SCRIPT
+    printf '%s\n' 'echo "PROBE: executed executable text without a shebang"' > "$root/nested.sh"
+    chmod 0755 "$root/"*.sh
+    truncate -s 32M "$stage/$arch.img"
+    mkfs.ext4 -q -F -d "$root" "$stage/$arch.img"
+
+    log="$out/regression-$arch.log"
+    # QEMU has to exit on its own. timeout reports a failed self-test.
+    timeout 45s "$repo/scripts/run-qemu.sh" "$arch" "$stage/$arch.img" > "$log" 2>&1
+    tr -d '\r' < "$log" > "$stage/serial.txt"
+    grep -Fx "PROBE: syscall, ELF, namespaces, EXT4 and FAT passed on $name" "$stage/serial.txt"
+    grep -Fx 'PROBE: executed executable text without a shebang' "$stage/serial.txt"
+    if grep -Fq 'PROBE: background leaked' "$stage/serial.txt"; then
+        echo "$arch left a descendant from the previous group" >&2
+        exit 1
+    fi
+    "$repo/scripts/audit-run.py" "$stage/$arch.img" "$log" > "$out/regression-$arch.json"
+done
