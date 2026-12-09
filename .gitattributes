@@ -2,3 +2,5 @@ third_party/linux/*.tar.xz.* binary -delta
 *.pptx binary -delta
 *.mp4 binary -delta
 third_party/linux/Linux-syscall-note whitespace=-blank-at-eof
+kernel/*.tar.xz binary -delta
+kernel/patches/*.patch -whitespace

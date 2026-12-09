@@ -7,6 +7,7 @@ LA_CROSS ?= loongarch64-linux-gnu-
 BUILD := $(abspath build)
 VENDOR := $(abspath third_party/linux)
 LINUX := $(BUILD)/linux
+ADAPTATIONS := $(abspath kernel)
 INIT_SOURCES := $(wildcard init/*.c)
 INIT_HEADERS := $(wildcard init/*.h)
 
@@ -23,8 +24,9 @@ $(BUILD)/basic-fat.img: scripts/mkfat.py
 	mkdir -p "$(@D)"
 	python3 "$<" "$@"
 
-$(LINUX)/.cscc-source: scripts/prepare-linux.sh $(wildcard $(VENDOR)/linux-*.tar.xz.*) $(VENDOR)/SHA256SUMS
-	scripts/prepare-linux.sh "$(VENDOR)" "$(LINUX)"
+$(LINUX)/.cscc-source: scripts/prepare-linux.sh $(wildcard $(VENDOR)/linux-*.tar.xz.*) $(VENDOR)/SHA256SUMS \
+        $(ADAPTATIONS)/kbuild-parsers.tar.xz $(ADAPTATIONS)/timeconst.py $(wildcard $(ADAPTATIONS)/patches/*.patch)
+	scripts/prepare-linux.sh "$(VENDOR)" "$(LINUX)" "$(ADAPTATIONS)"
 
 # The recursive make owns kernel dependencies. The top-level make owns the
 # initramfs and architecture-specific ELF packaging.
