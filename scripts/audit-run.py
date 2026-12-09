@@ -14,10 +14,12 @@ RUN = re.compile(r"CSCC: (BEGIN|END) (root|musl|glibc)/([A-Za-z0-9_-]+)_testcode
                  r"(?: code=(\d+) ms=(\d+))?")
 MARKER = re.compile(r"#### OS COMP TEST GROUP (START|END) ([A-Za-z0-9_-]+) ####")
 SUMMARY = re.compile(r"CSCC: SUMMARY groups=(\d+) failed=(\d+)")
+LTP_NAME = r"[A-Za-z0-9_.+-]+"
+LTP_START = re.compile(rf"RUN LTP CASE ({LTP_NAME})")
+LTP_FINISH = re.compile(rf"FAIL LTP CASE ({LTP_NAME}) : (\d+)")
 
 
-def directory(image, scope):
-    path = "/" if scope == "root" else "/" + scope
+def directory(image, path):
     output = subprocess.check_output(["debugfs", "-R", f"ls -p {path}", str(image)],
                                      stderr=subprocess.DEVNULL, text=True)
     return [parts[5] for row in output.splitlines()
@@ -27,7 +29,8 @@ def directory(image, scope):
 def expected_cases(image, selection):
     groups = {(scope, match[1])
               for scope in ("root", "musl", "glibc")
-              for name in directory(image, scope) if (match := SCRIPT.fullmatch(name))}
+              for name in directory(image, "/" if scope == "root" else "/" + scope)
+              if (match := SCRIPT.fullmatch(name))}
     if selection:
         unknown = selection - {group for _, group in groups}
         if unknown:
@@ -98,17 +101,26 @@ def score(judges, group, body):
     return rows
 
 
+def ltp_status(image, scope, body, errors):
+    disk_path = "" if scope == "root" else "/" + scope
+    expected = set(directory(image, disk_path + "/ltp/testcases/bin"))
+    starts, finishes, exits = Counter(), Counter(), Counter()
+    for line in body:
+        if match := LTP_START.fullmatch(line):
+            starts[match[1]] += 1
+        if match := LTP_FINISH.fullmatch(line):
+            finishes[match[1]] += 1
+            exits[int(match[2])] += 1
+    missing = sorted(expected - finishes.keys())
+    if starts != finishes or any(n != 1 for n in starts.values()) or any(n != 1 for n in finishes.values()):
+        errors.append(f"{scope}/ltp: unpaired or repeated case records")
+    if missing:
+        errors.append(f"{scope}/ltp: {len(missing)} image files without a completed case record")
+    return {"expected": len(expected), "started": starts.total(), "finished": finishes.total(),
+            "missing": missing, "exit_codes": dict(sorted(exits.items()))}
+
+
 def benchmark_status(group, body):
-    if group == "ltp":
-        exits = Counter()
-        started = finished = 0
-        for line in body:
-            if line.startswith("RUN LTP CASE "):
-                started += 1
-            if match := re.fullmatch(r"FAIL LTP CASE .+ : (\d+)", line):
-                exits[int(match[1])] += 1
-                finished += 1
-        return {"started": started, "finished": finished, "exit_codes": dict(exits)}
     if group in ("cyclictest", "iperf", "netperf"):
         status = Counter()
         for line in body:
@@ -160,7 +172,10 @@ def main():
                     errors.append(f"{key}: {len(judged['missed'])} missed items in public judge")
             except (subprocess.SubprocessError, ValueError, OSError) as exc:
                 errors.append(f"{key}: judge error: {exc}")
-        indicators = benchmark_status(group, run["body"])
+        if group == "ltp":
+            indicators = ltp_status(args.image, scope, run["body"], errors)
+        else:
+            indicators = benchmark_status(group, run["body"])
         if indicators is not None:
             result["indicators"] = indicators
         output[key] = result
