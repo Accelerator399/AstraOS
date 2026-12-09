@@ -5,6 +5,7 @@
 int is_test_script(const char *name);
 int setup_test_root(const char *root);
 int run_suites(void);
+int setup_lmbench(void);
 int run_ltp(const char *scope);
 int enable_loopback(void);
 

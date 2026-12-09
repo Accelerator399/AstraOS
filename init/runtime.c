@@ -16,21 +16,30 @@
 #include "runtime.h"
 #include "suite.h"
 
-static int register_shell_fallback(void)
+static int register_interpreter(const char *rule)
 {
-    const char rule[] = ":cscc-shell:E::sh::/bin/sh:\n";
-    const char mount_dir[] = "/proc/sys/fs/binfmt_misc";
-    int fd;
-    ssize_t written;
+    size_t length = strlen(rule);
+    int fd = open("/proc/sys/fs/binfmt_misc/register", O_WRONLY | O_CLOEXEC);
 
-    if (mount("binfmt_misc", mount_dir, "binfmt_misc", 0, NULL) < 0)
-        return -1;
-    fd = open("/proc/sys/fs/binfmt_misc/register", O_WRONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
-    written = write(fd, rule, sizeof(rule) - 1);
+    ssize_t written = write(fd, rule, length);
+    int error = written < 0 ? errno : EIO;
+
     close(fd);
-    return written == sizeof(rule) - 1 ? 0 : -1;
+    if (written == (ssize_t)length)
+        return 0;
+    errno = error;
+    return -1;
+}
+
+static int register_shell_fallback(void)
+{
+    if (mount("binfmt_misc", "/proc/sys/fs/binfmt_misc", "binfmt_misc", 0, NULL) < 0 ||
+        register_interpreter(":cscc-shell:E::sh::/bin/sh:\n") < 0 ||
+        register_interpreter(":cscc-lmbench:M::/code/lmbench_src/::/bin/sh:\n") < 0)
+        return -1;
+    return 0;
 }
 
 int mount_system(void)
@@ -43,7 +52,7 @@ int mount_system(void)
         return -1;
     }
     if (register_shell_fallback() < 0) {
-        perror("CSCC: register .sh interpreter");
+        perror("CSCC: register shell interpreters");
         return -1;
     }
     return 0;

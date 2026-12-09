@@ -63,6 +63,10 @@ static int run_in_namespace(void *data)
             return 125;
         }
     }
+    if (!strcmp(group->script, "lmbench_testcode.sh") && setup_lmbench() < 0) {
+        perror("CSCC: prepare lmbench helpers");
+        return 125;
+    }
     child = fork();
     if (child < 0) {
         perror("CSCC: fork test script");
@@ -129,6 +133,25 @@ static int selected(const char *script, const char *filter)
     return 0;
 }
 
+enum stage {
+    STANDARD,
+    LMBENCH,
+    UNIXBENCH,
+    LTP,
+    STAGE_COUNT
+};
+
+static enum stage stage_of(const char *script)
+{
+    if (!strcmp(script, "lmbench_testcode.sh"))
+        return LMBENCH;
+    if (!strcmp(script, "unixbench_testcode.sh"))
+        return UNIXBENCH;
+    if (!strcmp(script, "ltp_testcode.sh"))
+        return LTP;
+    return STANDARD;
+}
+
 int run_suites(void)
 {
     const char *filter = group_filter();
@@ -138,8 +161,8 @@ int run_suites(void)
     if (filter)
         printf("CSCC: selected groups %s\n", filter);
 
-    /* Run the short/standard groups for both libcs before the long LTP sets. */
-    for (int run_ltp = 0; run_ltp <= 1; ++run_ltp) {
+    /* Keep the standard groups for both libcs ahead of the long benchmarks. */
+    for (enum stage stage = STANDARD; stage < STAGE_COUNT; ++stage) {
         for (size_t i = 0; i < sizeof(scopes) / sizeof(scopes[0]); ++i) {
             char root[sizeof(SUITE_MOUNT) + sizeof("/glibc")];
             struct dirent **scripts;
@@ -160,12 +183,11 @@ int run_suites(void)
             }
             for (int j = 0; j < count; ++j) {
                 const char *name = scripts[j]->d_name;
-                int is_ltp = !strcmp(name, "ltp_testcode.sh");
 
-                if (run_ltp == is_ltp && (scripts[j]->d_type == DT_REG ||
+                if (stage == stage_of(name) && (scripts[j]->d_type == DT_REG ||
                     scripts[j]->d_type == DT_UNKNOWN) && selected(name, filter)) {
                     struct group group = { .root = root, .script = name, .scope = scopes[i] };
-                    int timeout_ms = is_ltp ? 3600000 : 1200000;
+                    int timeout_ms = stage == LTP ? 3600000 : 1200000;
 
                     ++completed;
                     if (run_group(&group, timeout_ms) != 0)

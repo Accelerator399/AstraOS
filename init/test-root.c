@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -267,5 +268,48 @@ int setup_test_root(const char *root)
         return -1;
     if (preload && setenv("LD_PRELOAD", "/lib/libcscc-scheduler.so", 1) < 0)
         return -1;
+    return 0;
+}
+
+static int lmbench_calibrate(const char *command, const char *variable)
+{
+    char value[72], *end;
+    FILE *stream = popen(command, "r");
+    int read_value;
+    double parsed;
+
+    if (!stream)
+        return -1;
+    read_value = fgets(value, sizeof(value), stream) != NULL;
+    if (pclose(stream) != 0 || !read_value)
+        return -1;
+
+    value[strcspn(value, "\n")] = '\0';
+    parsed = strtod(value, &end);
+    if (end == value || *end || !isfinite(parsed) || parsed < 0)
+        return -1;
+    if (setenv(variable, value, 1) < 0)
+        return -1;
+    printf("CSCC: lmbench %s=%s\n", variable, value);
+    return 0;
+}
+
+int setup_lmbench(void)
+{
+    if (access("/lmbench_all", X_OK) != 0)
+        return 0;
+
+    /* The official executables' helper scripts embed the build directory. */
+    if (directory("/code", 0755) < 0 || directory("/code/lmbench_src", 0755) < 0 ||
+        directory("/code/lmbench_src/bin", 0755) < 0 ||
+        directory("/code/lmbench_src/bin/build", 0755) < 0 ||
+        link_missing("/lmbench_all", "/code/lmbench_src/bin/build/lmbench_all") < 0)
+        return -1;
+
+    /* Reuse measurements from the benchmark's own calibration programs. */
+    if (lmbench_calibrate("./lmbench_all enough", "ENOUGH") < 0 ||
+        lmbench_calibrate("./lmbench_all timing_o", "TIMING_O") < 0 ||
+        lmbench_calibrate("./lmbench_all loop_o", "LOOP_O") < 0)
+        fputs("CSCC: lmbench will calibrate remaining constants internally\n", stderr);
     return 0;
 }
