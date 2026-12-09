@@ -39,6 +39,7 @@ RISC-V Linux 的链接地址用于内核运行期虚拟地址；评测载入的�
 | basic 的 mount、umount 请求 `/dev/vda2` 上的 FAT，主盘是整盘 EXT4 | 附加实际 FAT12 数据卷，通过 Linux loop 暴露设备路径。用例执行真实挂载、文件系统探测和卸载 |
 | LoongArch 测盘的 musl 调度函数返回 ENOSYS | 仅在 LoongArch musl 环境载入调度兼容库。函数调用 Linux 原生 sched 系统调用，保留实际参数和 errno |
 | LMbench 原脚本的辅助程序使用构建机绝对路径，多个子命令各自校准 | 在测试根映射该路径到镜像自带的程序。以同一程序的 enough、timing_o 和 loop_o 子命令实测计时常量，再交给原脚本使用 |
+| Netperf 的 glibc 查询使用 AI_ADDRCONFIG，只有回环默认地址时返回 EAI_NONAME | 给测试组网络命名空间配置附加本地地址 `192.0.2.1/32`。测试脚本继续连接原来的 `127.0.0.1` |
 | 长测例启动守护进程，脚本退出后仍可能持有端口 | 每个测试组和 LTP 用例都有独立进程树，由内核清理后再运行下一组 |
 
 源代码、构建脚本、配置、运行器、串口审计、回归测试和展示材料均在同一仓库维护。官方测试输入取自公开发布的独立镜像，项目将串口输出交给公开评测仓库的程序解析。[内核差异](../kernel/README.md) · [评测源码](https://github.com/oscomp/testsuits-for-oskernel/tree/pre-2025) · [公开评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)

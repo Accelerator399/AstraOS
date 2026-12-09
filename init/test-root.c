@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -222,6 +223,32 @@ int enable_loopback(void)
     if (ioctl(fd, SIOCGIFFLAGS, &lo) == 0) {
         lo.ifr_flags |= IFF_UP;
         result = ioctl(fd, SIOCSIFFLAGS, &lo);
+    }
+    close(fd);
+    return result;
+}
+
+int setup_ipv4_service_address(void)
+{
+    struct ifreq request = { .ifr_name = "lo:cscc" };
+    struct sockaddr_in address = { .sin_family = AF_INET };
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+    if (fd < 0)
+        return -1;
+    /*
+     * getaddrinfo(AI_ADDRCONFIG) in glibc ignores 127.0.0.1 when looking
+     * for a configured IPv4 address. Assign a local documentation address
+     * inside this private namespace, without changing the benchmark peer.
+     */
+    address.sin_addr.s_addr = htonl(0xc0000201);
+    memcpy(&request.ifr_addr, &address, sizeof(address));
+    int result = ioctl(fd, SIOCSIFADDR, &request);
+
+    if (result == 0) {
+        address.sin_addr.s_addr = htonl(0xffffffff);
+        memcpy(&request.ifr_netmask, &address, sizeof(address));
+        result = ioctl(fd, SIOCSIFNETMASK, &request);
     }
     close(fd);
     return result;

@@ -67,6 +67,11 @@ static int run_in_namespace(void *data)
         perror("CSCC: prepare lmbench helpers");
         return 125;
     }
+    if (!strcmp(group->script, "netperf_testcode.sh") &&
+        setup_ipv4_service_address() < 0) {
+        perror("CSCC: prepare netperf IPv4 address");
+        return 125;
+    }
     child = fork();
     if (child < 0) {
         perror("CSCC: fork test script");
