@@ -1,6 +1,6 @@
 # 双架构自测记录
 
-环境为 Intel Core i7-10510U 宿主机、QEMU 9.2.1 TCG、每台虚拟机 1024 MiB 和 2 vCPU。运行题面引用的官方 `pre-20250615` 整盘 EXT4 镜像。两架构并行测试，使用一次性磁盘快照。GitLab 自动评测以平台实际任务输出为准。[镜像版本](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)
+环境为 Intel Core i7-10510U 宿主机、QEMU 9.2.1 TCG、每台虚拟机 1024 MiB 和 2 vCPU。使用题面引用的 `pre-20250615` 整盘 EXT4 镜像。常规组复测使用一次性磁盘快照，LTP 长测使用原镜像的独立可写副本。正式自动评测结果以赛事平台为准。[镜像版本](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)
 
 ## 离线构建
 
@@ -10,16 +10,18 @@
 
 ## 功能自测与公开评分
 
-项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理，以及 LTP shell 计时器使用的局部变量。32 MiB 回归盘上，第一个 LTP 用例留下 16 MiB 的 loop 文件，下一项成功重新写入 16 MiB 并挂载辅助 FAT 卷。QEMU 均主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
+在评测工具镜像中从空目录构建 GitLab 提交 `98cb770c1245e89eb23312ccb16c0fa66c14e3e1` 后，两架构的项目回归均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理，以及 LTP shell 计时器使用的局部变量。32 MiB 回归盘上，第一个 LTP 用例留下 16 MiB 的 loop 文件，下一项成功重新写入 16 MiB 并挂载辅助 FAT 卷。QEMU 均主动关机。[构建和回归记录](evaluator-build.txt) · [RISC-V64 回归样本](regression-rv.json) · [LoongArch64 回归样本](regression-la.json)
+
+同一份干净构建的两个 ELF 分别在原版测盘上串行运行全部 22 个非 LTP 组，每套 ABI 11 组。组脚本均以状态 0 退出，两台 QEMU 主动关机，串口审计通过。每套 ABI 的 cyclictest、iperf 和 Netperf 分别完成 4、6 和 5 个场景，UnixBench 的三种 Shell 并发度均产生正数 COUNT。[RISC-V64 审计](evaluator-fresh-rv.json) · [LoongArch64 审计](evaluator-fresh-la.json)
+
+以下是固定提交的公开判分脚本对该轮串口给出的功能分项。`missed` 数组记录未通过的评分项。[公开评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
 
 | 架构 | ABI | basic | BusyBox | Lua | libctest |
 | --- | --- | ---: | ---: | ---: | ---: |
-| RISC-V64 | musl | 58/102 | 54/55 | 9/9 | 215/220 |
-| RISC-V64 | glibc | 58/102 | 54/55 | 9/9 | 180/220 |
-| LoongArch64 | musl | 58/102 | 54/55 | 9/9 | 215/220 |
-| LoongArch64 | glibc | 58/102 | 54/55 | 9/9 | 180/220 |
-
-表内分数来自首轮串口记录，由固定提交的公开判分脚本直接解析。在评测工具镜像的完整非 LTP 复跑中，basic 为 57–58/102，BusyBox 为 54/55，Lua 为 9/9。该轮 libctest 的 musl 和 glibc 分别为 217/220 和 179/220。[首轮判分](report.json) · [评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
+| RISC-V64 | musl | 58/102 | 54/55 | 9/9 | 217/220 |
+| RISC-V64 | glibc | 57/102 | 54/55 | 9/9 | 181/220 |
+| LoongArch64 | musl | 58/102 | 54/55 | 9/9 | 217/220 |
+| LoongArch64 | glibc | 57/102 | 54/55 | 9/9 | 182/220 |
 
 - basic 挂载测试实际返回 `mount return: 0`、`umount return: 0`，公开脚本用带换行的读入行与无换行字符串做精确比较。公开分数保留这一失分。取进程号、写入、进程和映射由项目回归独立验证。
 - basic 的 `brk` 用例通过 `brk(0)` 读取断点，串口未显示预期的两次增长。项目回归直接调用 Linux `SYS_brk`，验证扩展 64 字节、写入新增空间和恢复原断点。管道用例中的两个进程可能交错打印 `cpid`，管道传输由项目回归独立验证。
@@ -34,7 +36,7 @@
 
 ## 性能样本
 
-以下数据直接取自官方脚本和 ELF，表中样本来自 musl 组。CSV 同时记录 glibc、LMbench 和 UnixBench Dhrystone 数据。耗时和带宽受 TCG、宿主负载和虚拟磁盘模式影响。[性能 CSV](performance.csv)
+下表取自前期性能测试的 musl 组串口。CSV 同时记录 glibc、LMbench 和 UnixBench Dhrystone 数据。耗时和带宽受 TCG、宿主负载和虚拟磁盘模式影响。[性能 CSV](performance.csv)
 
 | 指标 | RISC-V64 | LoongArch64 |
 | --- | ---: | ---: |
@@ -43,9 +45,9 @@
 | iperf 单流 TCP 发送 | 349 Mbit/s | 440 Mbit/s |
 | cyclictest 单线程无压力平均延迟 | 439 μs | 163 μs |
 
-## 串行测试覆盖
+## 前期常规组记录
 
-在题面指定的评测工具镜像中，每个架构完成全部 22 个非 LTP 组，涵盖 musl 和 glibc 各 11 组。各组退出状态均为 0，两台 QEMU 主动关机，串口审计均通过。每套 ABI 的 cyclictest、iperf 和 Netperf 分别完成 4、6 和 5 个场景，UnixBench 的三个 Shell 并发度均产生正数 COUNT。[RISC-V64 审计](evaluator-rv.json) · [LoongArch64 审计](evaluator-la.json)
+补齐 glibc 的 GCC 运行库前，评测工具镜像已在每个架构完成 22 个非 LTP 组，两架构的 libctest 为 musl 217/220、glibc 179/220。[RISC-V64 审计](evaluator-rv.json) · [LoongArch64 审计](evaluator-la.json) · [首轮判分](report.json)
 
 首轮串口在进入 LTP 前截断，保留当时镜像缺件导致的 Netperf 和 UnixBench 子项输出。[RISC-V64](matrix-rv.log.gz) · [LoongArch64](matrix-la.log.gz)
 
@@ -57,11 +59,26 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 ## LTP 长测
 
+使用 GitLab 提交 `4e435e764ac425f35fdff3c8762d9db492210887` 的冻结内核单独启动 LTP 组。两架构并行运行，每套 ABI 限时 7200 秒。两台 QEMU 主动关机，审计覆盖完整，明确跳过的 `crash01` 和 `crash02` 需要独占虚拟机。后续常规组验证使用的提交加入了 glibc 所需的 GCC 运行库。[内核构建记录](evaluator-build.txt)
+
+| 架构 | ABI | 镜像条目 | 已记录退出 | 退出码 0 | 单项超时 | 明确跳过 | 无退出记录 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RISC-V64 | musl | 2820 | 2818 | 1428 | 59 | 2 | 0 |
+| RISC-V64 | glibc | 2840 | 2838 | 1455 | 62 | 2 | 0 |
+| LoongArch64 | musl | 2820 | 2818 | 1413 | 62 | 2 | 0 |
+| LoongArch64 | glibc | 2840 | 2838 | 1429 | 59 | 2 | 0 |
+
+退出码分布、跳过项和缺项保存在审计的 `indicators` 中。LoongArch64 musl 组耗时约 65 分钟，超过原先使用的 60 分钟组限时。LoongArch64 在内存压力期间仍出现 RCU 停滞告警，之后继续执行并正常关机。两架构的 `memcontrol01` 和 `memcontrol02` 均在长测序列中以状态 0 退出。[RISC-V64 审计](ltp-extended-rv.json) · [LoongArch64 审计](ltp-extended-la.json)
+
+### 清理回归
+
 单项限时回归使用 32 MiB 的 EXT4 盘。首项占用 16 MiB 并保持 loop 设备打开，30 秒后记录为超时。两架构的下一项均成功写入新的 16 MiB 文件并挂载辅助 FAT 卷，QEMU 随后主动关机。[RISC-V64](ltp-timeout-cleanup-rv.json) · [LoongArch64](ltp-timeout-cleanup-la.json)
 
 强制超时回归中，首个用例改写 `vm.min_free_kbytes` 和 `vm.overcommit_memory` 后等待回收。旧版 LoongArch64 的后续用例读到被改过的值。修复后，两架构均记录超时状态 124，下一项读到原始值并以状态 0 结束。[修复前串口](ltp-vm-settings-before-la.log.gz) · [RISC-V64](ltp-vm-settings-rv.json) · [LoongArch64](ltp-vm-settings-la.json)
 
 另一个复测先留下 LTP 使用的 cgroup 子目录，再运行同一镜像的原始 `memcontrol02`。修复前复现清理阶段的 `EBUSY`。修复后两架构均完成 27 项检查、退出状态为 0，并主动关机。[修复前串口](ltp-cgroup-before-la.log.gz) · [RISC-V64](ltp-cgroup-rv.json) · [LoongArch64](ltp-cgroup-la.json)
+
+### 前期长测
 
 应用空间回收修复后，两架构使用题面评测镜像生成的内核，在原始测试盘的独立可写副本上运行 LTP。每台 QEMU 使用 2 vCPU 和 1024 MiB 内存，每套 ABI 的组限时为 60 分钟。两台虚拟机均执行了 musl 和 glibc 组，结束后主动关机，测试盘分别还剩 901 MiB 和 633 MiB 可用块。[RISC-V64 串口](ltp-rv.log.gz) · [LoongArch64 串口](ltp-la.log.gz)
 
@@ -80,7 +97,9 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 ## 原始数据
 
-- 评测工具镜像的 22 组完整串口 [RISC-V64](evaluator-rv.log.gz) · [LoongArch64](evaluator-la.log.gz)。
+- 干净构建的 22 个非 LTP 组串口。[RISC-V64](evaluator-fresh-rv.log.gz) · [LoongArch64](evaluator-fresh-la.log.gz)
+- 每套 ABI 预留两小时的 LTP 串口。[RISC-V64](ltp-extended-rv.log.gz) · [LoongArch64](ltp-extended-la.log.gz)
+- 补齐 GCC 运行库前的 22 个非 LTP 组串口。[RISC-V64](evaluator-rv.log.gz) · [LoongArch64](evaluator-la.log.gz)
 - 10 组验收串口 [RISC-V64](release-rv.log.gz) · [LoongArch64](release-la.log.gz)。
 - UnixBench Shell 复测 [RISC-V64](unix-shell-rv.log.gz) · [LoongArch64](unix-shell-la.log.gz)。
 - [演示记录](demo.md)对应视频中选择的快速功能组。

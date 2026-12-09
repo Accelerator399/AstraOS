@@ -24,8 +24,8 @@ readelf -h kernel-la
 scripts/fetch-tests.sh
 mkdir -p logs
 tests/regression.sh images logs
-scripts/run-qemu.sh rv images/sdcard-rv.img > logs/rv.serial.log 2>&1
-scripts/run-qemu.sh la images/sdcard-la.img > logs/la.serial.log 2>&1
+CSCC_LTP_GROUP_SECONDS=7200 scripts/run-qemu.sh rv images/sdcard-rv.img > logs/rv.serial.log 2>&1
+CSCC_LTP_GROUP_SECONDS=7200 scripts/run-qemu.sh la images/sdcard-la.img > logs/la.serial.log 2>&1
 scripts/audit-run.py images/sdcard-rv.img logs/rv.serial.log
 scripts/audit-run.py images/sdcard-la.img logs/la.serial.log
 ```
@@ -34,7 +34,7 @@ scripts/audit-run.py images/sdcard-la.img logs/la.serial.log
 
 可为运行脚本追加 `basic,busybox,lua` 等逗号分隔的组名做快速验证。审计相同日志时传入 `--groups basic,busybox,lua`。完整运行不传组名。可以用 `CSCC_MEM` 和 `CSCC_SMP` 调整虚拟机资源，用 `CSCC_DISK_MODE=raw` 对一次性镜像副本测量原始块设备性能。两套 LTP 共约 5,600 个文件，完整运行需要预留较长时间。
 
-每套 ABI 的 LTP 组默认限时 3600 秒。完整复测时可用 `CSCC_LTP_GROUP_SECONDS=7200 scripts/run-qemu.sh rv images/sdcard-rv.img ltp` 为每套 ABI 各预留两小时。
+每套 ABI 的 LTP 组默认限时 3600 秒。上面的完整自测命令为每套 ABI 预留两小时，覆盖本机 LoongArch64 musl 组约 65 分钟的 LTP 耗时。只复测 LTP 时可在运行命令末尾加 `ltp`，并为审计追加 `--groups ltp`。[长测记录](docs/results/README.md#ltp-长测)
 
 要调用公开评分脚本，可检出配套仓库指定提交，再把 `judge` 目录传给 `audit-run.py --judges`。
 

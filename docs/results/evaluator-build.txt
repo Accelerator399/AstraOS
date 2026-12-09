@@ -41,6 +41,7 @@ b19ec319f11053f707d5f986bb16896abcb758b5e9c276d52dd4a106d5a05aa9  kernel-rv
 328cbd3f169fe242483b5b0d39a58d1217119c1efaa8b1f6723cbb7e718be0c1  kernel-la
 
 应用 LTP 内存参数恢复、cgroup 清理和可配置组限时后，在同一断网环境构建。
+GitLab source 4e435e764ac425f35fdff3c8762d9db492210887
 $ make -j4 all
 Exit status: 0
 $ sha256sum kernel-rv kernel-la
