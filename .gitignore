@@ -1,0 +1,6 @@
+/build/
+/kernel-rv
+/kernel-la
+/images/
+/logs/
+__pycache__/
