@@ -50,13 +50,14 @@ static int run_ltp_case(void *data)
     return wait_status(child);
 }
 
-int run_ltp(const char *scope)
+int run_ltp(const char *scope, int64_t deadline_ms)
 {
     struct dirent **entries;
     const char *variant = strcmp(scope, "root") ? scope : "";
     const char *separator = *variant ? "-" : "";
     unsigned cases = 0;
     unsigned timed_out = 0;
+    int expired = 0;
     int flags = CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
     int count = scandir(LTP_BIN, &entries, ltp_entry, alphasort);
 
@@ -85,11 +86,20 @@ int run_ltp(const char *scope)
         char path[sizeof(LTP_BIN) + sizeof(entries[i]->d_name) + 1];
         const char *name = entries[i]->d_name;
         struct stat st;
+        /* Leave room for namespace teardown and the official end marker. */
+        int64_t remaining = deadline_ms - monotonic_ms() - 1000;
+
+        if (remaining <= 0) {
+            expired = 1;
+            free(entries[i]);
+            continue;
+        }
 
         snprintf(path, sizeof(path), "%s/%s", LTP_BIN, name);
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
             printf("RUN LTP CASE %s\n", name);
-            int status = run_isolated(run_ltp_case, path, flags, 30000);
+            int case_timeout = remaining < 30000 ? (int)remaining : 30000;
+            int status = run_isolated(run_ltp_case, path, flags, case_timeout);
 
             /* A case can end after printing a prompt without a newline. */
             printf("\nFAIL LTP CASE %s : %d\n", name, status);
@@ -101,6 +111,10 @@ int run_ltp(const char *scope)
     }
     free(entries);
     printf("CSCC: LTP cases=%u timed_out=%u\n", cases, timed_out);
+    if (expired)
+        puts("CSCC: LTP group deadline reached");
     printf("#### OS COMP TEST GROUP END ltp%s%s ####\n", separator, variant);
+    if (expired)
+        return 124;
     return cases ? 0 : 125;
 }

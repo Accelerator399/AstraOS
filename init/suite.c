@@ -20,6 +20,7 @@ struct group {
     const char *root;
     const char *script;
     const char *scope;
+    int64_t deadline_ms;
 };
 
 int is_test_script(const char *name)
@@ -48,7 +49,7 @@ static int run_in_namespace(void *data)
     }
     if (!strcmp(group->script, "ltp_testcode.sh") &&
         access("/ltp/testcases/bin", X_OK) == 0)
-        return run_ltp(group->scope);
+        return run_ltp(group->scope, group->deadline_ms);
     /*
      * pre-20250615 stores this nested shebang script with mode 0644.
      * The outer script invokes it by pathname, so restore owner execute.
@@ -93,6 +94,7 @@ static int run_group(struct group *group, int timeout_ms)
     int flags = CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
     int64_t start = monotonic_ms();
 
+    group->deadline_ms = start + timeout_ms;
     printf("CSCC: BEGIN %s/%s\n", group->scope, group->script);
     int status = run_isolated(run_in_namespace, group, flags, timeout_ms);
     printf("CSCC: END %s/%s code=%d ms=%lld\n", group->scope, group->script,
