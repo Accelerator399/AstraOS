@@ -2,6 +2,10 @@
 
 环境为 Intel Core i7-10510U 宿主机、QEMU 9.2.1 TCG、每台虚拟机 1024 MiB 和 2 vCPU。运行题面引用的官方 `pre-20250615` 整盘 EXT4 镜像。两架构并行测试，使用一次性磁盘快照。GitLab 自动评测以平台实际任务输出为准。[镜像版本](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)
 
+## 离线构建
+
+独立 Ubuntu 24.04 容器从仓库源码运行 `make -j4 all`。容器网络模式为 `none`，环境没有 Flex、Bison 和 bc。命令正常退出，`readelf` 识别出两架构的 ELF64 文件。[构建核验](offline-build.txt)
+
 ## 功能自测与公开评分
 
 项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、跨组及 LTP 用例的子进程清理。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)

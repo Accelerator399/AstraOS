@@ -1,0 +1,18 @@
+$ make -j4 all  # Ubuntu 24.04, Docker network disabled, flex/bison/bc absent
+Exit status: 0
+
+$ readelf -h kernel-rv
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Machine:                           RISC-V
+  Entry point address:               0x80200000
+
+$ readelf -h kernel-la
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Machine:                           LoongArch
+  Entry point address:               0x90000000007ac000
+
+$ sha256sum kernel-rv kernel-la
+0655ae59411fffec8b17f9c49ddb3aa34dd52b564e52fda7b3ac2b6bd72ffc3c  kernel-rv
+8d66a96931c9d61e94a522195981d4adffcde5765aa54f2fc078d9cefdde7fd0  kernel-la
