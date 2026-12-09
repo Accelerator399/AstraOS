@@ -54,6 +54,19 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 ## LTP 长测
 
+单项限时回归使用 32 MiB 的 EXT4 盘。首项占用 16 MiB 并保持 loop 设备打开，30 秒后记录为超时。两架构的下一项均成功写入新的 16 MiB 文件并挂载辅助 FAT 卷，QEMU 随后主动关机。[RISC-V64](ltp-timeout-cleanup-rv.json) · [LoongArch64](ltp-timeout-cleanup-la.json)
+
+应用空间回收修复后，两架构使用题面评测镜像生成的内核，在原始测试盘的独立可写副本上运行 LTP。每台 QEMU 使用 2 vCPU 和 1024 MiB 内存，每套 ABI 的组限时为 60 分钟。两台虚拟机均执行了 musl 和 glibc 组，结束后主动关机，测试盘分别还剩 901 MiB 和 633 MiB 可用块。[RISC-V64 串口](ltp-rv.log.gz) · [LoongArch64 串口](ltp-la.log.gz)
+
+| 架构 | ABI | 镜像条目 | 已记录退出 | 退出码 0 | 单项超时 | 明确跳过 | 无退出记录 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RISC-V64 | musl | 2820 | 2818 | 1423 | 63 | 2 | 0 |
+| RISC-V64 | glibc | 2840 | 2235 | 1324 | 70 | 2 | 603 |
+| LoongArch64 | musl | 2820 | 1634 | 970 | 48 | 2 | 1184 |
+| LoongArch64 | glibc | 2840 | 2623 | 1344 | 68 | 2 | 215 |
+
+三个组达到 60 分钟上限，审计将缺项列在 `missing` 里。LoongArch64 双核运行出现 RCU 停滞，使用相同内核和 1 vCPU 的对照也复现了停滞，对照留存第一组结果后在第二组人工结束。[RISC-V64 审计](ltp-rv.json) · [LoongArch64 审计](ltp-la.json) · [单核对照串口](ltp-la-one-cpu.log.gz)
+
 清理临时目录与 loop 设备的修复前，RISC-V64 两套 ABI 的全部 5,660 个条目均有记录。5,656 项执行并记录退出码，其中 2,676 项为 0、124 项超时。4 项需要独占虚拟机的测试明确跳过，QEMU 正常关机。[串口](ltp-before-cleanup-rv.log.gz) · [审计](ltp-before-cleanup-rv.json)
 
 同阶段 LoongArch64 musl 组达到组内限时，1,802 项记录了退出码。测试盘当时已耗尽，导致 glibc 组准备阶段失败。虚拟机仍主动关机。[串口](ltp-before-cleanup-la.log.gz) · [审计](ltp-before-cleanup-la.json)
@@ -66,3 +79,4 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 - [演示记录](demo.md)对应视频中选择的快速功能组。
 - Netperf 串口记录 [RISC-V64](netperf-rv.log.gz) · [LoongArch64](netperf-la.log.gz)。
 - 回归串口记录 [RISC-V64](regression-rv.log.gz) · [LoongArch64](regression-la.log.gz)。
+- LTP 单项限时触发后的清理回归串口 [RISC-V64](ltp-timeout-cleanup-rv.log.gz) · [LoongArch64](ltp-timeout-cleanup-la.log.gz)。

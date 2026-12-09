@@ -1,0 +1,20 @@
+{
+  "groups": {
+    "root/ltp": {
+      "code": 0,
+      "milliseconds": 31090,
+      "indicators": {
+        "expected": 2,
+        "started": 2,
+        "finished": 2,
+        "skipped": [],
+        "missing": [],
+        "exit_codes": {
+          "0": 1,
+          "124": 1
+        }
+      }
+    }
+  },
+  "errors": []
+}

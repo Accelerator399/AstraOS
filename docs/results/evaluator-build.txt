@@ -31,3 +31,11 @@ $ readelf -h kernel-la
 $ sha256sum kernel-rv kernel-la
 171caf7943c28bc081dfd5577d3606f94bfa69f8d952260c7241d7118c049972  kernel-rv
 914c2083bcf493e9853f218f360dc9d7128d88f04f67a5cc70addd1257d4c0e6  kernel-la
+
+应用 LTP 临时目录和 loop 清理修复后，用同一断网容器重新构建。
+GitLab source 396ec46212ca61e3f44bf46bcac18825b0a181ed
+$ make -j4 all
+Exit status: 0
+$ sha256sum kernel-rv kernel-la
+b19ec319f11053f707d5f986bb16896abcb758b5e9c276d52dd4a106d5a05aa9  kernel-rv
+328cbd3f169fe242483b5b0d39a58d1217119c1efaa8b1f6723cbb7e718be0c1  kernel-la
