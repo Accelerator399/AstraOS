@@ -59,6 +59,18 @@ SCRIPT
 #!/bin/sh
 sleep 2 || exit 1
 test -r /proc/config.gz || exit 1
+scale_timeout()
+{
+    eval "local timeout=\$$1"
+    test "$timeout" -eq 300 || return 1
+    eval "$1='$((timeout * 2))'"
+}
+check_timeout()
+{
+    local seconds=300
+    scale_timeout seconds && test "$seconds" -eq 600
+}
+check_timeout || exit 1
 printf 'PROBE: prompt without newline'
 exit 32
 SCRIPT

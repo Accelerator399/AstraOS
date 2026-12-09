@@ -23,6 +23,36 @@ static int ltp_entry(const struct dirent *entry)
            name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-")] == '\0';
 }
 
+static int select_ltp_shell(void)
+{
+    static const char busybox[] = "/busybox";
+    static const char script[] = "#!/bin/ash\nexec /bin/ash \"$@\"\n";
+    const ssize_t length = sizeof(script) - 1;
+    char target[sizeof(busybox)];
+    char temporary[] = "/bin/.cscc-sh-XXXXXX";
+
+    /* Hush cannot read the caller-local variables used by LTP's timer. */
+    if (readlink("/bin/sh", target, sizeof(target)) != sizeof(busybox) - 1 ||
+        memcmp(target, busybox, sizeof(busybox) - 1) != 0 ||
+        access("/bin/ash", X_OK) < 0)
+        return 0;
+
+    int fd = mkstemp(temporary);
+    if (fd < 0)
+        return -1;
+    ssize_t written = write(fd, script, length);
+    int status = -1;
+    if (written == length && fchmod(fd, 0755) == 0)
+        status = rename(temporary, "/bin/sh");
+    int error = written >= 0 && written != length ? EIO : errno;
+    close(fd);
+    if (status < 0) {
+        unlink(temporary);
+        errno = error;
+    }
+    return status;
+}
+
 static int run_ltp_case(void *data)
 {
     const char *program = data;
@@ -60,8 +90,12 @@ int run_ltp(const char *scope, int64_t deadline_ms)
     unsigned skipped = 0;
     int expired = 0;
     int flags = CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
-    int count = scandir(LTP_BIN, &entries, ltp_entry, alphasort);
 
+    if (select_ltp_shell() < 0) {
+        perror("CSCC: prepare LTP shell");
+        return 125;
+    }
+    int count = scandir(LTP_BIN, &entries, ltp_entry, alphasort);
     if (count < 0) {
         perror("CSCC: enumerate LTP cases");
         return 125;

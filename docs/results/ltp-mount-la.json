@@ -1,0 +1,33 @@
+{
+  "groups": {
+    "musl/ltp": {
+      "code": 0,
+      "milliseconds": 12398,
+      "indicators": {
+        "expected": 3,
+        "started": 3,
+        "finished": 3,
+        "skipped": [],
+        "missing": [],
+        "exit_codes": {
+          "0": 3
+        }
+      }
+    },
+    "glibc/ltp": {
+      "code": 0,
+      "milliseconds": 14916,
+      "indicators": {
+        "expected": 3,
+        "started": 3,
+        "finished": 3,
+        "skipped": [],
+        "missing": [],
+        "exit_codes": {
+          "0": 3
+        }
+      }
+    }
+  },
+  "errors": []
+}

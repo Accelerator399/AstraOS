@@ -8,7 +8,7 @@
 
 ## 功能自测与公开评分
 
-项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
+项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理，以及 LTP shell 计时器使用的局部变量。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
 
 | 架构 | ABI | basic | BusyBox | Lua | libctest |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -25,7 +25,7 @@
 
 修正 glibc 的 `AI_ADDRCONFIG` 运行前提后，两个架构的 Netperf 在 musl 和 glibc 各 5 个场景全部成功，QEMU 均正常退出。[RISC-V64](netperf-rv.json) · [LoongArch64](netperf-la.json)
 
-最新构建在两份官方原镜像各串行运行 10 组，覆盖 basic、BusyBox、Lua、cyclictest 与 Netperf 的两套 ABI。两台 QEMU 正常退出，串口协议审计均通过。[RISC-V64](release-rv.json) · [LoongArch64](release-la.json)
+两份官方原镜像各完成 10 组验收，覆盖 basic、BusyBox、Lua、cyclictest 与 Netperf 的两套 ABI。两台 QEMU 正常退出，串口协议审计均通过。[RISC-V64](release-rv.json) · [LoongArch64](release-la.json)
 
 ## 性能样本
 
@@ -44,9 +44,13 @@
 
 UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方的 20 秒、1/8/16 并发参数。两架构、两套 ABI 共 12 个 Shell 场景均产生正数 COUNT。原始排序输入来自 UnixBench 5.1.3。[RISC-V64](unix-shell-rv.json) · [LoongArch64](unix-shell-la.json) · [输入来源](../../third_party/unixbench/README.md)
 
+## LTP 挂载复测
+
+从 LoongArch64 原镜像提取 fs_bind01.sh、fs_bind02.sh、fs_bind_move01.sh 和同套 ABI 的原始辅助程序，构建用于定向复测的 EXT4 镜像。修正 shell 后，musl 与 glibc 共 6 项均以状态 0 退出，LTP 计时器报告 5 分钟的内置默认值，QEMU 正常关机。[串口](ltp-mount-la.log.gz) · [审计](ltp-mount-la.json)
+
 ## 原始数据
 
-- 最新构建的 10 组验收串口 [RISC-V64](release-rv.log.gz) · [LoongArch64](release-la.log.gz)。
+- 10 组验收串口 [RISC-V64](release-rv.log.gz) · [LoongArch64](release-la.log.gz)。
 - UnixBench Shell 复测 [RISC-V64](unix-shell-rv.log.gz) · [LoongArch64](unix-shell-la.log.gz)。
 - [演示记录](demo.md)对应视频中选择的快速功能组。
 - Netperf 串口记录 [RISC-V64](netperf-rv.log.gz) · [LoongArch64](netperf-la.log.gz)。
