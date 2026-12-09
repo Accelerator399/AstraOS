@@ -52,11 +52,19 @@ SCRIPT
     : > "$root/ltp_testcode.sh"
     cat > "$root/ltp/testcases/bin/01-background" <<'SCRIPT'
 #!/bin/sh
+mkdir /tmp/retained || exit 1
+dd if=/dev/zero of=/tmp/retained/payload bs=1M count=16 || exit 1
+ln -s /ltp /tmp/retained/suite || exit 1
+losetup -f /tmp/retained/payload || exit 1
 (sleep 1; echo "PROBE: background leaked") &
 exit 0
 SCRIPT
     cat > "$root/ltp/testcases/bin/02-status" <<'SCRIPT'
 #!/bin/sh
+test ! -e /tmp/retained || exit 1
+dd if=/dev/zero of=/tmp/new-payload bs=1M count=16 || exit 1
+mount -t vfat /dev/vda2 /aux || exit 1
+umount /aux || exit 1
 sleep 2 || exit 1
 test -r /proc/config.gz || exit 1
 scale_timeout()

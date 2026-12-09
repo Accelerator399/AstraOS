@@ -2,7 +2,7 @@
   "groups": {
     "musl/ltp": {
       "code": 0,
-      "milliseconds": 12398,
+      "milliseconds": 3369,
       "indicators": {
         "expected": 3,
         "started": 3,
@@ -16,7 +16,7 @@
     },
     "glibc/ltp": {
       "code": 0,
-      "milliseconds": 14916,
+      "milliseconds": 4221,
       "indicators": {
         "expected": 3,
         "started": 3,

@@ -10,7 +10,7 @@
 
 ## 功能自测与公开评分
 
-项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理，以及 LTP shell 计时器使用的局部变量。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
+项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理，以及 LTP shell 计时器使用的局部变量。32 MiB 回归盘上，第一个 LTP 用例留下 16 MiB 的 loop 文件，下一项成功重新写入 16 MiB 并挂载辅助 FAT 卷。QEMU 均主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
 
 | 架构 | ABI | basic | BusyBox | Lua | libctest |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -51,6 +51,12 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 ## LTP 挂载复测
 
 从 LoongArch64 原镜像提取 fs_bind01.sh、fs_bind02.sh、fs_bind_move01.sh 和同套 ABI 的原始辅助程序，构建用于定向复测的 EXT4 镜像。修正 shell 后，musl 与 glibc 共 6 项均以状态 0 退出，LTP 计时器报告 5 分钟的内置默认值，QEMU 正常关机。[串口](ltp-mount-la.log.gz) · [审计](ltp-mount-la.json)
+
+## LTP 长测
+
+清理临时目录与 loop 设备的修复前，RISC-V64 两套 ABI 的全部 5,660 个条目均有记录。5,656 项执行并记录退出码，其中 2,676 项为 0、124 项超时。4 项需要独占虚拟机的测试明确跳过，QEMU 正常关机。[串口](ltp-before-cleanup-rv.log.gz) · [审计](ltp-before-cleanup-rv.json)
+
+同阶段 LoongArch64 musl 组达到组内限时，1,802 项记录了退出码。测试盘当时已耗尽，导致 glibc 组准备阶段失败。虚拟机仍主动关机。[串口](ltp-before-cleanup-la.log.gz) · [审计](ltp-before-cleanup-la.json)
 
 ## 原始数据
 

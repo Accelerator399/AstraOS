@@ -2,10 +2,14 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <linux/loop.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -14,6 +18,11 @@
 #include "supervise.h"
 
 #define LTP_BIN "/ltp/testcases/bin"
+
+struct ltp_case {
+    const char *program;
+    const char *scratch;
+};
 
 static int ltp_entry(const struct dirent *entry)
 {
@@ -55,10 +64,13 @@ static int select_ltp_shell(void)
 
 static int run_ltp_case(void *data)
 {
-    const char *program = data;
+    const struct ltp_case *test = data;
+    const char *program = test->program;
     pid_t child;
 
-    if (mount("proc", "/proc", "proc", 0, NULL) < 0 || enable_loopback() < 0) {
+    if (mount("proc", "/proc", "proc", 0, NULL) < 0 ||
+        mount(test->scratch, "/tmp", NULL, MS_BIND, NULL) < 0 ||
+        enable_loopback() < 0) {
         perror("CSCC: prepare LTP namespace");
         return 125;
     }
@@ -80,6 +92,77 @@ static int run_ltp_case(void *data)
     return wait_status(child);
 }
 
+static int release_test_loops(dev_t disk)
+{
+    DIR *devices = opendir("/dev");
+    struct dirent *entry;
+    int failed = 0;
+
+    if (!devices) {
+        perror("CSCC: scan LTP loop devices");
+        return -1;
+    }
+    /* The launcher FAT volume is backed by the initramfs. */
+    while ((entry = readdir(devices)) != NULL) {
+        const char *name = entry->d_name;
+        char path[sizeof(entry->d_name) + sizeof("/dev/")];
+        struct loop_info64 info;
+
+        if (strncmp(name, "loop", 4) || !name[4] ||
+            name[4 + strspn(name + 4, "0123456789")])
+            continue;
+        snprintf(path, sizeof(path), "/dev/%s", name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+        if (fd < 0)
+            continue;
+        if (ioctl(fd, LOOP_GET_STATUS64, &info) == 0 && info.lo_device == disk &&
+            ioctl(fd, LOOP_CLR_FD, 0) < 0 && errno != ENXIO) {
+            perror(path);
+            failed = 1;
+        }
+        close(fd);
+    }
+    closedir(devices);
+    return failed ? -1 : 0;
+}
+
+static int remove_scratch_entry(const char *path, const struct stat *st, int type,
+                                struct FTW *position)
+{
+    (void)st;
+    (void)type;
+    (void)position;
+    return remove(path);
+}
+
+static int run_with_scratch(const char *program, dev_t disk, int flags, int timeout,
+                            int *environment_failed)
+{
+    char scratch[] = "/tmp/.cscc-ltp-XXXXXX";
+    struct ltp_case test = { .program = program, .scratch = scratch };
+    int status = 125;
+
+    if (!mkdtemp(scratch)) {
+        perror("CSCC: create LTP scratch");
+        *environment_failed = 1;
+        return status;
+    }
+    if (chmod(scratch, 01777) < 0) {
+        perror("CSCC: set LTP scratch permissions");
+        *environment_failed = 1;
+    } else {
+        status = run_isolated(run_ltp_case, &test, flags, timeout);
+    }
+    if (release_test_loops(disk) < 0)
+        *environment_failed = 1;
+    if (nftw(scratch, remove_scratch_entry, 16, FTW_DEPTH | FTW_PHYS | FTW_MOUNT) != 0) {
+        perror("CSCC: remove LTP scratch");
+        *environment_failed = 1;
+    }
+    return status;
+}
+
 int run_ltp(const char *scope, int64_t deadline_ms)
 {
     struct dirent **entries;
@@ -89,8 +172,14 @@ int run_ltp(const char *scope, int64_t deadline_ms)
     unsigned timed_out = 0;
     unsigned skipped = 0;
     int expired = 0;
+    int environment_failed = 0;
+    struct stat scratch;
     int flags = CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
 
+    if (stat("/tmp", &scratch) < 0) {
+        perror("CSCC: find LTP scratch filesystem");
+        return 125;
+    }
     if (select_ltp_shell() < 0) {
         perror("CSCC: prepare LTP shell");
         return 125;
@@ -103,6 +192,7 @@ int run_ltp(const char *scope, int64_t deadline_ms)
 
     if (setenv("LTPROOT", "/ltp", 1) < 0 ||
         setenv("LTP_COLORIZE_OUTPUT", "0", 1) < 0 ||
+        setenv("TMPDIR", "/tmp", 1) < 0 ||
         setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin:" LTP_BIN, 1) < 0) {
         perror("CSCC: set LTP environment");
         for (int i = 0; i < count; ++i)
@@ -141,7 +231,8 @@ int run_ltp(const char *scope, int64_t deadline_ms)
             }
             printf("RUN LTP CASE %s\n", name);
             int case_timeout = remaining < 30000 ? (int)remaining : 30000;
-            int status = run_isolated(run_ltp_case, path, flags, case_timeout);
+            int status = run_with_scratch(path, scratch.st_dev, flags, case_timeout,
+                                          &environment_failed);
 
             /* A case can end after printing a prompt without a newline. */
             printf("\nFAIL LTP CASE %s : %d\n", name, status);
@@ -158,5 +249,5 @@ int run_ltp(const char *scope, int64_t deadline_ms)
     printf("#### OS COMP TEST GROUP END ltp%s%s ####\n", separator, variant);
     if (expired)
         return 124;
-    return cases || skipped ? 0 : 125;
+    return !environment_failed && (cases || skipped) ? 0 : 125;
 }
