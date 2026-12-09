@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "runtime.h"
+#include "suite.h"
 
 int mount_system(void)
 {
@@ -45,12 +46,7 @@ static int has_suite(const char *root)
     if (!dir)
         return 0;
     while ((entry = readdir(dir))) {
-        const char *name = entry->d_name;
-        const char tail[] = "_testcode.sh";
-        size_t len = strlen(name);
-
-        if (len > sizeof(tail) - 1 &&
-            !strcmp(name + len - (sizeof(tail) - 1), tail)) {
+        if (is_test_script(entry->d_name)) {
             closedir(dir);
             return 1;
         }

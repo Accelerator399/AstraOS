@@ -4,6 +4,7 @@
 #include <sys/utsname.h>
 
 #include "runtime.h"
+#include "suite.h"
 
 int main(void)
 {
@@ -13,6 +14,7 @@ int main(void)
     if (uname(&machine) == 0)
         printf("CSCC: Linux %s on %s\n", machine.release, machine.machine);
     if (mount_system() == 0 && mount_suite() == 0) {
+        run_suites();
         if (umount(SUITE_MOUNT) < 0)
             perror("CSCC: unmount test disk");
     }
