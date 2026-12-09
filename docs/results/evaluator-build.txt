@@ -54,3 +54,21 @@ build/rv/initramfs.list:file /libgcc_s.so.1 /usr/lib/gcc-cross/riscv64-linux-gnu
 build/la/initramfs.list:file /libgcc_s.so.1 /opt/gcc-13.2.0-loongarch64-linux-gnu/bin/../lib/gcc/loongarch64-linux-gnu/13.2.0/../../../../loongarch64-linux-gnu/lib/../lib64/libgcc_s.so.1 0644 0 0
 8823d40a817de3ad8ee3045fb9a8b02e1d99cbba6e92274b3203e3194a15ba82  kernel-rv
 253a780e889e817fabcf2af067cf49e2a568879b67e28a0723161be61c1b1885  kernel-la
+
+从 GitLab 源码归档解包到空目录，使用同一断网评测镜像从零构建。
+GitLab source 98cb770c1245e89eb23312ccb16c0fa66c14e3e1
+$ MAKEFLAGS=-j2 make all
+Exit status: 0
+build/rv/initramfs.list:file /libgcc_s.so.1 /usr/lib/gcc-cross/riscv64-linux-gnu/11/../../../../riscv64-linux-gnu/lib/libgcc_s.so.1 0644 0 0
+build/la/initramfs.list:file /libgcc_s.so.1 /opt/gcc-13.2.0-loongarch64-linux-gnu/bin/../lib/gcc/loongarch64-linux-gnu/13.2.0/../../../../loongarch64-linux-gnu/lib/../lib64/libgcc_s.so.1 0644 0 0
+File: kernel-rv
+  Class:                             ELF64
+  Machine:                           RISC-V
+  Entry point address:               0x80200000
+File: kernel-la
+  Class:                             ELF64
+  Machine:                           LoongArch
+  Entry point address:               0x90000000007ac000
+406385f0a625134b88b22d942c0d6c503578ed61606c2169f4185bfb839512d7  kernel-rv
+409174c05e6ca4060fe72e81a014c08f9d727d3918cb258e8e4d7c27dce6ce69  kernel-la
+Dual-architecture project regression: 4 groups each, no serial audit errors.
