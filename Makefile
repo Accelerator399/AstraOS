@@ -17,7 +17,7 @@ export KBUILD_BUILD_HOST := build
 export KBUILD_BUILD_VERSION := 1
 export SOURCE_DATE_EPOCH := 0
 
-.PHONY: all clean rv-ready la-ready
+.PHONY: all clean rv-ready la-ready kernel-rv kernel-la
 all: kernel-rv kernel-la
 
 $(BUILD)/basic-fat.img: scripts/mkfat.py
@@ -56,21 +56,23 @@ $(BUILD)/$(1)/kernel/.config: $(BUILD)/$(1)/config.seed $(LINUX)/.cscc-source
 $(1)-ready: $(BUILD)/$(1)/kernel/.config $(BUILD)/$(1)/initramfs.list $(BUILD)/$(1)/init $(BUILD)/basic-fat.img
 	+$$(MAKE) -C "$(LINUX)" O="$(BUILD)/$(1)/kernel" ARCH=$(2) CROSS_COMPILE=$(3) $(4)
 
-$(BUILD)/$(1)/kernel/$(5): | $(1)-ready
-	test -s "$$@"
 endef
 
-$(eval $(call target_rules,rv,riscv,$(RV_CROSS),Image,arch/riscv/boot/Image))
-$(eval $(call target_rules,la,loongarch,$(LA_CROSS),vmlinux,vmlinux))
+$(eval $(call target_rules,rv,riscv,$(RV_CROSS),Image))
+$(eval $(call target_rules,la,loongarch,$(LA_CROSS),vmlinux))
 
-$(BUILD)/rv/boot.o: $(BUILD)/rv/kernel/arch/riscv/boot/Image boot/riscv-image.S
-	$(RV_CROSS)gcc -c -x assembler-with-cpp -DCSCC_IMAGE='"$<"' -o "$@" boot/riscv-image.S
+# Publish only after Kbuild completes. The recursive targets update their
+# files behind this Makefile, so the recipes cannot use a cached mtime.
+kernel-rv: rv-ready boot/riscv-image.S boot/riscv-image.ld
+	$(RV_CROSS)gcc -c -x assembler-with-cpp \
+		-DCSCC_IMAGE='"$(BUILD)/rv/kernel/arch/riscv/boot/Image"' \
+		-o "$(BUILD)/rv/boot.o" boot/riscv-image.S
+	$(RV_CROSS)ld -T boot/riscv-image.ld -o "$(BUILD)/kernel-rv.tmp" "$(BUILD)/rv/boot.o"
+	mv "$(BUILD)/kernel-rv.tmp" "$@"
 
-kernel-rv: $(BUILD)/rv/boot.o boot/riscv-image.ld
-	$(RV_CROSS)ld -T boot/riscv-image.ld -o "$@" "$<"
-
-kernel-la: $(BUILD)/la/kernel/vmlinux
-	$(LA_CROSS)objcopy --strip-debug "$<" "$@"
+kernel-la: la-ready
+	$(LA_CROSS)objcopy --strip-debug "$(BUILD)/la/kernel/vmlinux" "$(BUILD)/kernel-la.tmp"
+	mv "$(BUILD)/kernel-la.tmp" "$@"
 
 clean:
 	rm -rf "$(BUILD)" kernel-rv kernel-la
