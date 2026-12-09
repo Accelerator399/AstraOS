@@ -1,6 +1,6 @@
 # CSCC 双架构内核
 
-本项目面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛西北区域赛内核赛题。以内置 Linux 6.12.101 为底座，支持 QEMU RISC-V64 与 LoongArch64，从官方 EXT4 测盘读取 glibc、musl 两套程序，依次执行测试组并在串口输出完成后关机。[赛题任务](request/request.png) · [评审要点](request/standard.png)
+本项目面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛西北区域赛内核赛题。以内置 Linux 6.12.101 为底座，支持 QEMU RISC-V64 与 LoongArch64，从官方 EXT4 测盘读取 glibc、musl 两套程序，依次执行测试组并在串口输出完成后关机。[赛事赛题列表](https://cscc.educg.net/#/sList?TYPE=26OS_XB) · [赛题任务截图](request/request.png) · [评审要点](request/standard.png)
 
 ## 构建
 
@@ -53,4 +53,5 @@ scripts/audit-run.py images/sdcard-rv.img logs/rv.serial.log \
 - [演示视频](docs/demo.mp4) · [视频对应串口与审计记录](docs/results/demo.md)
 - [内核设计与实现](docs/design.md)
 - [Linux 源码和许可](third_party/linux/README.md) · [内核补丁说明](kernel/README.md)
+- [AI 辅助开发披露与记录](docs/ai-assistance.md)
 - 开发记录可用 `git log --reverse --oneline` 查看。
