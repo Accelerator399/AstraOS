@@ -122,44 +122,56 @@ static int setup_files(void)
     return 0;
 }
 
-static int copy_runtime_library(int lib_dir, const char *name)
+static int install_runtime_library(int input, const char *target)
 {
     char staging[] = "/lib/.cscc-lib-XXXXXX";
-    char target[128];
     struct stat st;
-    int input, output, result = -1;
+    int output, result = -1;
 
-    snprintf(target, sizeof(target), "/lib/%s", name);
     if (access(target, F_OK) == 0)
         return 0;
-    input = openat(lib_dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (input < 0)
-        return errno == ENOENT ? 0 : -1;
-    output = mkstemp(staging);
-    if (output < 0) {
-        close(input);
+    if (fstat(input, &st) < 0)
+        return -1;
+    if (!S_ISREG(st.st_mode) || st.st_size == 0) {
+        errno = EINVAL;
         return -1;
     }
-    if (fstat(input, &st) == 0 && S_ISREG(st.st_mode)) {
-        off_t offset = 0;
+    output = mkstemp(staging);
+    if (output < 0)
+        return -1;
+    off_t offset = 0;
+    while (offset < st.st_size) {
+        ssize_t n = sendfile(output, input, &offset, (size_t)(st.st_size - offset));
 
-        while (offset < st.st_size) {
-            ssize_t n = sendfile(output, input, &offset, (size_t)(st.st_size - offset));
-
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                break;
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            if (n == 0)
+                errno = EIO;
+            break;
         }
-        if (offset == st.st_size && fchmod(output, st.st_mode & 0777) == 0 &&
-            (link(staging, target) == 0 || errno == EEXIST))
-            result = 0;
     }
+    if (offset == st.st_size && fchmod(output, st.st_mode & 0777) == 0 &&
+        (link(staging, target) == 0 || errno == EEXIST))
+        result = 0;
+
     int error = errno;
     close(output);
-    close(input);
     unlink(staging);
     errno = error;
+    return result;
+}
+
+static int copy_runtime_library(int lib_dir, const char *name)
+{
+    char target[128];
+    int input = openat(lib_dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+
+    if (input < 0)
+        return errno == ENOENT ? 0 : -1;
+    snprintf(target, sizeof(target), "/lib/%s", name);
+    int result = install_runtime_library(input, target);
+    close(input);
     return result;
 }
 
@@ -217,12 +229,29 @@ int enable_loopback(void)
 int setup_test_root(const char *root)
 {
     int glibc_dir = -1;
+    int scheduler_compat = -1;
+    int preload = 0;
     int error;
+
+#if defined(__loongarch__)
+    scheduler_compat = open("/libcscc-scheduler.so", O_RDONLY | O_CLOEXEC);
+    if (scheduler_compat < 0)
+        return -1;
+#endif
 
     if (!strcmp(root, SUITE_MOUNT "/musl"))
         glibc_dir = open(SUITE_MOUNT "/glibc/lib", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     error = chdir(root) < 0 || chroot(".") < 0 || chdir("/") < 0 ||
-            mount_test_fs() < 0 || setup_files() < 0 || setup_libc(glibc_dir) < 0;
+            mount_test_fs() < 0 || setup_files() < 0;
+    if (!error && scheduler_compat >= 0 && access("/lib/libc.so", F_OK) == 0 &&
+        (glibc_dir >= 0 || access("/lib/libc.so.6", F_OK) != 0)) {
+        preload = 1;
+        error = install_runtime_library(scheduler_compat, "/lib/libcscc-scheduler.so") < 0;
+    }
+    if (scheduler_compat >= 0)
+        close(scheduler_compat);
+    if (!error)
+        error = setup_libc(glibc_dir) < 0;
     if (glibc_dir >= 0)
         close(glibc_dir);
     if (error || install_busybox() < 0 || sethostname("cscc", 4) < 0 ||
@@ -235,6 +264,8 @@ int setup_test_root(const char *root)
         setenv("HOME", "/root", 1) < 0 || setenv("USER", "root", 1) < 0 ||
         setenv("LANG", "C", 1) < 0 || setenv("TZ", "UTC0", 1) < 0 ||
         setenv("TERM", "vt100", 1) < 0)
+        return -1;
+    if (preload && setenv("LD_PRELOAD", "/lib/libcscc-scheduler.so", 1) < 0)
         return -1;
     return 0;
 }
