@@ -50,6 +50,8 @@ SCRIPT
     cat > "$root/ltp/testcases/bin/02-status" <<'SCRIPT'
 #!/bin/sh
 sleep 2 || exit 1
+test -r /proc/config.gz || exit 1
+printf 'PROBE: prompt without newline'
 exit 32
 SCRIPT
     chmod 0755 "$root/"*.sh "$root/ltp/testcases/bin/"*

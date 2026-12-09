@@ -91,7 +91,8 @@ int run_ltp(const char *scope)
             printf("RUN LTP CASE %s\n", name);
             int status = run_isolated(run_ltp_case, path, flags, 30000);
 
-            printf("FAIL LTP CASE %s : %d\n", name, status);
+            /* A case can end after printing a prompt without a newline. */
+            printf("\nFAIL LTP CASE %s : %d\n", name, status);
             ++cases;
             if (status == 124)
                 ++timed_out;
