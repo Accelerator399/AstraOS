@@ -3,4 +3,5 @@
 /kernel-la
 /images/
 /logs/
+/err/
 __pycache__/
