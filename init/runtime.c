@@ -18,7 +18,7 @@
 
 static int register_shell_fallback(void)
 {
-    const char rule[] = ":cscc-shell:E::sh::/bin/sh:\\n";
+    const char rule[] = ":cscc-shell:E::sh::/bin/sh:\n";
     const char mount_dir[] = "/proc/sys/fs/binfmt_misc";
     int fd;
     ssize_t written;
@@ -38,9 +38,12 @@ int mount_system(void)
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) < 0 ||
         mount("proc", "/proc", "proc", 0, NULL) < 0 ||
         mount("sysfs", "/sys", "sysfs", 0, NULL) < 0 ||
-        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
-        register_shell_fallback() < 0) {
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) {
         perror("CSCC: mount system filesystems");
+        return -1;
+    }
+    if (register_shell_fallback() < 0) {
+        perror("CSCC: register .sh interpreter");
         return -1;
     }
     return 0;
