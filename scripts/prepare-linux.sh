@@ -12,7 +12,7 @@ stage=$(mktemp -d "$parent/.linux.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 
-cat "$vendor/$archive.00" "$vendor/$archive.01" > "$stage/$archive"
+cat "$vendor/$archive".[0-9][0-9] > "$stage/$archive"
 (cd "$stage" && sha256sum -c "$vendor/SHA256SUMS")
 mkdir "$stage/source"
 tar -xJf "$stage/$archive" -C "$stage/source" --strip-components=1
