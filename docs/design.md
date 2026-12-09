@@ -23,7 +23,7 @@ RISC-V Linux 的链接地址用于内核运行期虚拟地址；评测载入的�
 1. 内置 initramfs 的 `/init` 作为 PID 1 启动。挂载 devtmpfs、proc、sysfs，按序探测 QEMU 的整盘 virtio 块设备，选择含 `*_testcode.sh` 的 EXT4 文件系统。
 2. 枚举镜像根目录、`/musl` 和 `/glibc` 中的组脚本。同一时刻只运行一组。组进程进入独立的挂载、PID、IPC、UTS 和网络命名空间，在本组 ABI 根目录运行。回环接口供 iperf 和 netperf 的本机服务使用。
 3. 运行目录内准备设备节点视图、对应 PID 视图、pty、共享内存和消息队列。BusyBox 提供镜像脚本的工具。临时文件、性能用例的工作目录与其写入落在真实 EXT4 上。
-4. 默认执行测试组原脚本，保留脚本输出的官方分组标记。每组外围由运行器输出脚本范围、退出码和耗时。LTP 使用同一镜像里的原测试程序和分组格式，并给每个程序独立的 PID 树与 30 秒等待上限。
+4. 默认执行测试组原脚本，保留脚本输出的官方分组标记。每组外围由运行器输出脚本范围、退出码和耗时。LTP 使用同一镜像里的原测试程序和分组格式，并给每个程序独立的 PID 树与 30 秒等待上限。常规组在两套 ABI 都运行结束后再运行 LMbench、UnixBench 和 LTP。
 5. 每组结束后，Linux 清理其命名空间内的剩余子进程。PID 1 输出汇总，卸载测例盘、同步写入，再主动发起关机。无有效盘的启动也会报告状态并关机。[实现入口](../init/main.c) · [组调度](../init/suite.c) · [进程监管](../init/supervise.c)
 
 调度器通过 `pidfd` 等待组监督进程。超时后终止内层 PID 1，由内核回收仍存活的子进程，随后才允许下一组开始。退出值 `124` 表示到达等待上限，`125` 表示运行环境或监管错误。串口审计根据原始镜像列出实有组，检查每组只出现一次、官方标记配对并且关机汇总一致。[串口审计](../scripts/audit-run.py)
@@ -33,10 +33,12 @@ RISC-V Linux 的链接地址用于内核运行期虚拟地址；评测载入的�
 | 现象 | 处理 |
 | --- | --- |
 | Linux Kconfig 和设备树源码构建依赖 Flex、Bison，时间常量依赖 bc | 用同版本语法生成的解析器源码随仓库携带，增加通用 Python 时间常量生成器。四个 HZ 值与上游 bc 输出逐字节对比 |
-| LoongArch 直接加载 ELF 时跳过固件，虚拟 LS7A RTC 计数器未启动 | 内核驱动识别 QEMU virt 的 FDT，注册 RTC 前启用计数器，读取虚拟机的真实壁钟 |
+| LoongArch 直接加载 ELF 时跳过固件，虚拟 LS7A RTC 计数器未启动 | 内核驱动识别 QEMU virt 的 FDT，注册 RTC 前启用计数器，读取虚拟机的真实壁钟。虚拟板 FDT 只映射 RTC，驱动对该虚拟板关闭需要访问外围 PM 寄存器的闹钟能力 |
 | `/musl/basic` 的预编译 ELF 请求 glibc 解释器，同时其他文件请求 musl 解释器 | 为 musl libc 建立其 PT_INTERP 链接，从同一测盘的 glibc 区复制所需加载器和版本化库。各测试 ELF 保持原有链接关系 |
 | 测盘内的 `basic/run-all.sh` 缺执行位，libctest 的下层脚本缺 shebang，Lua 请求 `/bin/busybox` | 保留原脚本内容，在工作盘恢复执行位并建立 BusyBox 路径，内核 `binfmt_misc` 提供 `.sh` 文本的解释器回退 |
 | basic 的 mount、umount 请求 `/dev/vda2` 上的 FAT，主盘是整盘 EXT4 | 附加实际 FAT12 数据卷，通过 Linux loop 暴露设备路径。用例执行真实挂载、文件系统探测和卸载 |
+| LoongArch 测盘的 musl 调度函数返回 ENOSYS | 仅在 LoongArch musl 环境载入调度兼容库。函数调用 Linux 原生 sched 系统调用，保留实际参数和 errno |
+| LMbench 原脚本的辅助程序使用构建机绝对路径，多个子命令各自校准 | 在测试根映射该路径到镜像自带的程序。以同一程序的 enough、timing_o 和 loop_o 子命令实测计时常量，再交给原脚本使用 |
 | 长测例启动守护进程，脚本退出后仍可能持有端口 | 每个测试组和 LTP 用例都有独立进程树，由内核清理后再运行下一组 |
 
 源代码、构建脚本、配置、运行器、串口审计、回归测试和展示材料均在同一仓库维护。官方测试输入取自公开发布的独立镜像，项目将串口输出交给公开评测仓库的程序解析。[内核差异](../kernel/README.md) · [评测源码](https://github.com/oscomp/testsuits-for-oskernel/tree/pre-2025) · [公开评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
