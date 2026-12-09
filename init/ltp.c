@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "suite.h"
+#include "supervise.h"
+
+#define LTP_BIN "/ltp/testcases/bin"
+
+static int ltp_entry(const struct dirent *entry)
+{
+    const char *name = entry->d_name;
+
+    return name[0] != '.' &&
+           name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-")] == '\0';
+}
+
+static int run_ltp_case(void *data)
+{
+    const char *program = data;
+    pid_t child;
+
+    if (mount("proc", "/proc", "proc", 0, NULL) < 0 || enable_loopback() < 0) {
+        perror("CSCC: prepare LTP namespace");
+        return 125;
+    }
+    child = fork();
+    if (child < 0) {
+        perror("CSCC: fork LTP case");
+        return 125;
+    }
+    if (child == 0) {
+        execl(program, program, (char *)NULL);
+        int error = errno;
+
+        /* BusyBox sh follows the standard shell ENOEXEC fallback. */
+        if (error == ENOEXEC)
+            execl("/bin/sh", "sh", program, (char *)NULL);
+        perror(program);
+        _exit(error == ENOENT ? 127 : 126);
+    }
+    return wait_status(child);
+}
+
+int run_ltp(const char *scope)
+{
+    struct dirent **entries;
+    const char *variant = strcmp(scope, "root") ? scope : "";
+    const char *separator = *variant ? "-" : "";
+    unsigned cases = 0;
+    unsigned timed_out = 0;
+    int flags = CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS;
+    int count = scandir(LTP_BIN, &entries, ltp_entry, alphasort);
+
+    if (count < 0) {
+        perror("CSCC: enumerate LTP cases");
+        return 125;
+    }
+
+    if (setenv("LTPROOT", "/ltp", 1) < 0 ||
+        setenv("LTP_COLORIZE_OUTPUT", "0", 1) < 0 ||
+        setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin:" LTP_BIN, 1) < 0) {
+        perror("CSCC: set LTP environment");
+        for (int i = 0; i < count; ++i)
+            free(entries[i]);
+        free(entries);
+        return 125;
+    }
+
+    /*
+     * This follows the pre-20250615 LTP script's traversal and serial format.
+     * Every program gets a hard deadline and a private process tree so one
+     * stuck program cannot block the remaining cases or leave daemons behind.
+     */
+    printf("#### OS COMP TEST GROUP START ltp%s%s ####\n", separator, variant);
+    for (int i = 0; i < count; ++i) {
+        char path[sizeof(LTP_BIN) + sizeof(entries[i]->d_name) + 1];
+        const char *name = entries[i]->d_name;
+        struct stat st;
+
+        snprintf(path, sizeof(path), "%s/%s", LTP_BIN, name);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            printf("RUN LTP CASE %s\n", name);
+            int status = run_isolated(run_ltp_case, path, flags, 30000);
+
+            printf("FAIL LTP CASE %s : %d\n", name, status);
+            ++cases;
+            if (status == 124)
+                ++timed_out;
+        }
+        free(entries[i]);
+    }
+    free(entries);
+    printf("CSCC: LTP cases=%u timed_out=%u\n", cases, timed_out);
+    printf("#### OS COMP TEST GROUP END ltp%s%s ####\n", separator, variant);
+    return cases ? 0 : 125;
+}

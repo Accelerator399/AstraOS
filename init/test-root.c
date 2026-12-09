@@ -10,10 +10,10 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "suite.h"
+#include "supervise.h"
 
 static int directory(const char *name, mode_t mode)
 {
@@ -50,7 +50,6 @@ static int mount_test_fs(void)
 static int install_busybox(void)
 {
     pid_t child;
-    int status;
 
     if (access("/bin/sh", X_OK) == 0)
         return 0;
@@ -61,11 +60,7 @@ static int install_busybox(void)
         execl("/busybox", "busybox", "--install", "-s", "/bin", (char *)NULL);
         _exit(127);
     }
-    while (waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR)
-            return -1;
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (wait_status(child) != 0) {
         errno = ENOEXEC;
         return -1;
     }
@@ -136,7 +131,7 @@ static int setup_libc(void)
 #endif
 }
 
-static int enable_loopback(void)
+int enable_loopback(void)
 {
     struct ifreq lo = { .ifr_name = "lo" };
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
