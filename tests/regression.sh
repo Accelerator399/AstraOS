@@ -25,21 +25,19 @@ for arch in rv la; do
     "${cross}gcc" -std=c11 -O2 -Wall -Wextra -Werror -static "$repo/tests/probe.c" -o "$root/probe"
     cat > "$root/alpha_testcode.sh" <<'SCRIPT'
 #!/bin/sh
-set -eu
 echo "#### OS COMP TEST GROUP START alpha ####"
-./probe
-mount -t tmpfs none /aux
-touch /aux/alpha-only
+./probe || exit 1
+mount -t tmpfs none /aux || exit 1
+touch /aux/alpha-only || exit 1
 (sleep 1; echo "PROBE: background leaked") &
 echo "#### OS COMP TEST GROUP END alpha ####"
 SCRIPT
     cat > "$root/beta_testcode.sh" <<'SCRIPT'
 #!/bin/sh
-set -eu
 echo "#### OS COMP TEST GROUP START beta ####"
-test ! -e /aux/alpha-only
-./nested.sh
-sleep 2
+test ! -e /aux/alpha-only || exit 1
+./nested.sh || exit 1
+sleep 2 || exit 1
 echo "#### OS COMP TEST GROUP END beta ####"
 SCRIPT
     printf '%s\n' 'echo "PROBE: executed executable text without a shebang"' > "$root/nested.sh"
