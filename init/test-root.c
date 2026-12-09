@@ -8,10 +8,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "runtime.h"
 #include "suite.h"
 #include "supervise.h"
 
@@ -42,7 +44,11 @@ static int mount_test_fs(void)
         mount("proc", "/proc", "proc", 0, NULL) < 0 ||
         mount("sysfs", "/sys", "sysfs", 0, NULL) < 0 ||
         directory("/dev/pts", 0755) < 0 ||
-        mount("devpts", "/dev/pts", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620") < 0)
+        mount("devpts", "/dev/pts", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620") < 0 ||
+        directory("/dev/shm", 01777) < 0 ||
+        mount("tmpfs", "/dev/shm", "tmpfs", MS_NODEV | MS_NOSUID, "mode=1777") < 0 ||
+        directory("/dev/mqueue", 0755) < 0 ||
+        mount("mqueue", "/dev/mqueue", "mqueue", 0, NULL) < 0)
         return -1;
     return 0;
 }
@@ -100,6 +106,7 @@ static int setup_files(void)
         directory("/root", 0700) < 0 || directory("/run", 0755) < 0 ||
         directory("/tmp", 01777) < 0 || directory("/var", 0755) < 0 ||
         directory("/var/tmp", 01777) < 0 || link_missing("lib", "/lib64") < 0 ||
+        link_missing("/busybox", "/bin/busybox") < 0 ||
         link_missing("/proc/self/mounts", "/etc/mtab") < 0 ||
         write_missing("/etc/passwd",
                       "root:x:0:0:root:/root:/bin/sh\n"
@@ -115,20 +122,80 @@ static int setup_files(void)
     return 0;
 }
 
-static int setup_libc(void)
+static int copy_runtime_library(int lib_dir, const char *name)
 {
-    /* The release image ships musl as libc.so and omits its PT_INTERP names. */
-    if (access("/lib/libc.so.6", F_OK) == 0 || access("/lib/libc.so", F_OK) != 0)
+    char staging[] = "/lib/.cscc-lib-XXXXXX";
+    char target[128];
+    struct stat st;
+    int input, output, result = -1;
+
+    snprintf(target, sizeof(target), "/lib/%s", name);
+    if (access(target, F_OK) == 0)
         return 0;
-#if defined(__loongarch__)
-    return link_missing("libc.so", "/lib/ld-musl-loongarch-lp64d.so.1");
-#elif defined(__riscv)
-    if (link_missing("libc.so", "/lib/ld-musl-riscv64-sf.so.1") < 0)
+    input = openat(lib_dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (input < 0)
+        return errno == ENOENT ? 0 : -1;
+    output = mkstemp(staging);
+    if (output < 0) {
+        close(input);
         return -1;
-    return link_missing("libc.so", "/lib/ld-musl-riscv64.so.1");
+    }
+    if (fstat(input, &st) == 0 && S_ISREG(st.st_mode)) {
+        off_t offset = 0;
+
+        while (offset < st.st_size) {
+            ssize_t n = sendfile(output, input, &offset, (size_t)(st.st_size - offset));
+
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+        }
+        if (offset == st.st_size && fchmod(output, st.st_mode & 0777) == 0 &&
+            (link(staging, target) == 0 || errno == EEXIST))
+            result = 0;
+    }
+    int error = errno;
+    close(output);
+    close(input);
+    unlink(staging);
+    errno = error;
+    return result;
+}
+
+static int setup_libc(int glibc_dir)
+{
+#if defined(__loongarch__)
+    const char *musl_loader = "ld-musl-loongarch-lp64d.so.1";
+    const char *glibc_loader = "ld-linux-loongarch-lp64d.so.1";
+#elif defined(__riscv)
+    const char *musl_loader = "ld-musl-riscv64-sf.so.1";
+    const char *glibc_loader = "ld-linux-riscv64-lp64d.so.1";
 #else
 #error Unsupported contest architecture
 #endif
+    char path[128];
+
+    /*
+     * The release's musl tree carries libc.so and also includes basic ELFs
+     * built with glibc. Keep both interpreters at their original paths.
+     */
+    if (access("/lib/libc.so", F_OK) == 0 &&
+        (glibc_dir >= 0 || access("/lib/libc.so.6", F_OK) != 0)) {
+        snprintf(path, sizeof(path), "/lib/%s", musl_loader);
+        if (link_missing("libc.so", path) < 0)
+            return -1;
+#if defined(__riscv)
+        if (link_missing("libc.so", "/lib/ld-musl-riscv64.so.1") < 0)
+            return -1;
+#endif
+    }
+    if (glibc_dir >= 0 &&
+        (copy_runtime_library(glibc_dir, glibc_loader) < 0 ||
+         copy_runtime_library(glibc_dir, "libc.so.6") < 0 ||
+         copy_runtime_library(glibc_dir, "libm.so.6") < 0))
+        return -1;
+    return 0;
 }
 
 int enable_loopback(void)
@@ -149,9 +216,16 @@ int enable_loopback(void)
 
 int setup_test_root(const char *root)
 {
-    if (chdir(root) < 0 || chroot(".") < 0 || chdir("/") < 0 ||
-        mount_test_fs() < 0 || setup_files() < 0 || setup_libc() < 0 ||
-        install_busybox() < 0 || sethostname("cscc", 4) < 0 ||
+    int glibc_dir = -1;
+    int error;
+
+    if (!strcmp(root, SUITE_MOUNT "/musl"))
+        glibc_dir = open(SUITE_MOUNT "/glibc/lib", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    error = chdir(root) < 0 || chroot(".") < 0 || chdir("/") < 0 ||
+            mount_test_fs() < 0 || setup_files() < 0 || setup_libc(glibc_dir) < 0;
+    if (glibc_dir >= 0)
+        close(glibc_dir);
+    if (error || install_busybox() < 0 || sethostname("cscc", 4) < 0 ||
         enable_loopback() < 0)
         return -1;
 

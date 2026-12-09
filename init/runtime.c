@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,12 +16,30 @@
 #include "runtime.h"
 #include "suite.h"
 
+static int register_shell_fallback(void)
+{
+    const char rule[] = ":cscc-shell:E::sh::/bin/sh:\\n";
+    const char mount_dir[] = "/proc/sys/fs/binfmt_misc";
+    int fd;
+    ssize_t written;
+
+    if (mount("binfmt_misc", mount_dir, "binfmt_misc", 0, NULL) < 0)
+        return -1;
+    fd = open("/proc/sys/fs/binfmt_misc/register", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    written = write(fd, rule, sizeof(rule) - 1);
+    close(fd);
+    return written == sizeof(rule) - 1 ? 0 : -1;
+}
+
 int mount_system(void)
 {
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) < 0 ||
         mount("proc", "/proc", "proc", 0, NULL) < 0 ||
         mount("sysfs", "/sys", "sysfs", 0, NULL) < 0 ||
-        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) {
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+        register_shell_fallback() < 0) {
         perror("CSCC: mount system filesystems");
         return -1;
     }

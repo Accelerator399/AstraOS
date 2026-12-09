@@ -1,0 +1,29 @@
+--- a/drivers/rtc/rtc-loongson.c
++++ b/drivers/rtc/rtc-loongson.c
+@@ -10,6 +10,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
+@@ -325,6 +326,18 @@
+ 	spin_lock_init(&priv->lock);
+ 	platform_set_drvdata(pdev, priv);
+ 
++	/*
++	 * QEMU virt's direct ELF boot skips the firmware that normally starts
++	 * the LS7A time-of-year counter. The emulator already has a wall clock.
++	 * Start the counter before the RTC core tries to read rtc0.
++	 */
++	if (of_machine_is_compatible("linux,dummy-loongson3") &&
++	    of_device_is_compatible(dev->of_node, "loongson,ls7a-rtc")) {
++		ret = loongson_rtc_set_enabled(dev);
++		if (ret)
++			return dev_err_probe(dev, ret, "unable to enable QEMU RTC\n");
++	}
++
+ 	priv->rtcdev = devm_rtc_allocate_device(dev);
+ 	if (IS_ERR(priv->rtcdev))
+ 		return dev_err_probe(dev, PTR_ERR(priv->rtcdev),
