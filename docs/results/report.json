@@ -1,0 +1,327 @@
+{
+  "commit_note": "版本历史包含双架构构建、磁盘与命名空间、驱动、ABI 兼容，以及自动审计等多项实际开发提交。",
+  "functional_note": "公开 basic 判分有逐行文本匹配。串口保留实际值及进程结果，回归探针也独立验证关键系统调用。",
+  "bench_note": "QEMU 9.2.1、1024 MiB、2 vCPU，官方 EXT4 镜像快照。以下取各架构 musl 组的串口样本。",
+  "functional": {
+    "rv": {
+      "musl": {
+        "basic": {
+          "passed": 58,
+          "total": 102,
+          "missed": [
+            "test_brk",
+            "test_dup2",
+            "test_execve",
+            "test_exit",
+            "test_getdents",
+            "test_getpid",
+            "test_gettimeofday",
+            "test_mmap",
+            "test_mount",
+            "test_munmap",
+            "test_open",
+            "test_openat",
+            "test_pipe",
+            "test_read",
+            "test_sleep",
+            "test_times",
+            "test_umount",
+            "test_unlink",
+            "test_wait",
+            "test_waitpid",
+            "test_write"
+          ]
+        },
+        "busybox": {
+          "passed": 54,
+          "total": 55,
+          "missed": [
+            "busybox kill 10"
+          ]
+        },
+        "lua": {
+          "passed": 9,
+          "total": 9,
+          "missed": []
+        },
+        "libctest": {
+          "passed": 215,
+          "total": 220,
+          "missed": [
+            "libctest static clocale_mbfuncs",
+            "libctest static crypt",
+            "libctest static pleval",
+            "libctest dynamic clocale_mbfuncs",
+            "libctest dynamic crypt"
+          ]
+        }
+      },
+      "glibc": {
+        "basic": {
+          "passed": 58,
+          "total": 102,
+          "missed": [
+            "test_brk",
+            "test_dup2",
+            "test_execve",
+            "test_exit",
+            "test_getdents",
+            "test_getpid",
+            "test_gettimeofday",
+            "test_mmap",
+            "test_mount",
+            "test_munmap",
+            "test_open",
+            "test_openat",
+            "test_pipe",
+            "test_read",
+            "test_sleep",
+            "test_times",
+            "test_umount",
+            "test_unlink",
+            "test_wait",
+            "test_waitpid",
+            "test_write"
+          ]
+        },
+        "busybox": {
+          "passed": 54,
+          "total": 55,
+          "missed": [
+            "busybox kill 10"
+          ]
+        },
+        "lua": {
+          "passed": 9,
+          "total": 9,
+          "missed": []
+        },
+        "libctest": {
+          "passed": 180,
+          "total": 220,
+          "missed": [
+            "libctest static clocale_mbfuncs",
+            "libctest static crypt",
+            "libctest static fnmatch",
+            "libctest static fscanf",
+            "libctest static fwscanf",
+            "libctest static mbc",
+            "libctest static sscanf",
+            "libctest static strftime",
+            "libctest static strtol",
+            "libctest static swprintf",
+            "libctest static wcstol",
+            "libctest static pleval",
+            "libctest static daemon_failure",
+            "libctest static dn_expand_empty",
+            "libctest static dn_expand_ptr_0",
+            "libctest static fgetwc_buffering",
+            "libctest static regex_ere_backref",
+            "libctest static regex_escaped_high_byte",
+            "libctest static setvbuf_unget",
+            "libctest dynamic clocale_mbfuncs",
+            "libctest dynamic crypt",
+            "libctest dynamic fnmatch",
+            "libctest dynamic fscanf",
+            "libctest dynamic fwscanf",
+            "libctest dynamic mbc",
+            "libctest dynamic pthread_cancel_points",
+            "libctest dynamic pthread_cancel",
+            "libctest dynamic sscanf",
+            "libctest dynamic strftime",
+            "libctest dynamic strtol",
+            "libctest dynamic swprintf",
+            "libctest dynamic wcstol",
+            "libctest dynamic daemon_failure",
+            "libctest dynamic dn_expand_empty",
+            "libctest dynamic dn_expand_ptr_0",
+            "libctest dynamic fgetwc_buffering",
+            "libctest dynamic pthread_exit_cancel",
+            "libctest dynamic regex_ere_backref",
+            "libctest dynamic regex_escaped_high_byte",
+            "libctest dynamic setvbuf_unget"
+          ]
+        }
+      }
+    },
+    "la": {
+      "musl": {
+        "basic": {
+          "passed": 58,
+          "total": 102,
+          "missed": [
+            "test_brk",
+            "test_dup2",
+            "test_execve",
+            "test_exit",
+            "test_getdents",
+            "test_getpid",
+            "test_gettimeofday",
+            "test_mmap",
+            "test_mount",
+            "test_munmap",
+            "test_open",
+            "test_openat",
+            "test_pipe",
+            "test_read",
+            "test_sleep",
+            "test_times",
+            "test_umount",
+            "test_unlink",
+            "test_wait",
+            "test_waitpid",
+            "test_write"
+          ]
+        },
+        "busybox": {
+          "passed": 54,
+          "total": 55,
+          "missed": [
+            "busybox kill 10"
+          ]
+        },
+        "lua": {
+          "passed": 9,
+          "total": 9,
+          "missed": []
+        },
+        "libctest": {
+          "passed": 215,
+          "total": 220,
+          "missed": [
+            "libctest static clocale_mbfuncs",
+            "libctest static crypt",
+            "libctest static pleval",
+            "libctest dynamic clocale_mbfuncs",
+            "libctest dynamic crypt"
+          ]
+        }
+      },
+      "glibc": {
+        "basic": {
+          "passed": 58,
+          "total": 102,
+          "missed": [
+            "test_brk",
+            "test_dup2",
+            "test_execve",
+            "test_exit",
+            "test_getdents",
+            "test_getpid",
+            "test_gettimeofday",
+            "test_mmap",
+            "test_mount",
+            "test_munmap",
+            "test_open",
+            "test_openat",
+            "test_pipe",
+            "test_read",
+            "test_sleep",
+            "test_times",
+            "test_umount",
+            "test_unlink",
+            "test_wait",
+            "test_waitpid",
+            "test_write"
+          ]
+        },
+        "busybox": {
+          "passed": 54,
+          "total": 55,
+          "missed": [
+            "busybox kill 10"
+          ]
+        },
+        "lua": {
+          "passed": 9,
+          "total": 9,
+          "missed": []
+        },
+        "libctest": {
+          "passed": 180,
+          "total": 220,
+          "missed": [
+            "libctest static clocale_mbfuncs",
+            "libctest static crypt",
+            "libctest static fnmatch",
+            "libctest static fscanf",
+            "libctest static fwscanf",
+            "libctest static mbc",
+            "libctest static sscanf",
+            "libctest static strftime",
+            "libctest static strtol",
+            "libctest static swprintf",
+            "libctest static wcstol",
+            "libctest static pleval",
+            "libctest static daemon_failure",
+            "libctest static dn_expand_empty",
+            "libctest static dn_expand_ptr_0",
+            "libctest static fgetwc_buffering",
+            "libctest static regex_ere_backref",
+            "libctest static regex_escaped_high_byte",
+            "libctest static setvbuf_unget",
+            "libctest dynamic clocale_mbfuncs",
+            "libctest dynamic crypt",
+            "libctest dynamic fnmatch",
+            "libctest dynamic fscanf",
+            "libctest dynamic fwscanf",
+            "libctest dynamic mbc",
+            "libctest dynamic pthread_cancel_points",
+            "libctest dynamic pthread_cancel",
+            "libctest dynamic sscanf",
+            "libctest dynamic strftime",
+            "libctest dynamic strtol",
+            "libctest dynamic swprintf",
+            "libctest dynamic wcstol",
+            "libctest dynamic daemon_failure",
+            "libctest dynamic dn_expand_empty",
+            "libctest dynamic dn_expand_ptr_0",
+            "libctest dynamic fgetwc_buffering",
+            "libctest dynamic pthread_exit_cancel",
+            "libctest dynamic regex_ere_backref",
+            "libctest dynamic regex_escaped_high_byte",
+            "libctest dynamic setvbuf_unget"
+          ]
+        }
+      }
+    }
+  },
+  "benchmark": {
+    "rv": [
+      [
+        "IOzone 4 进程初次写",
+        "15477.73 kB/s"
+      ],
+      [
+        "IOzone 4 进程读取",
+        "35434.12 kB/s"
+      ],
+      [
+        "iperf 单流 TCP 发送",
+        "349 Mbits/sec"
+      ],
+      [
+        "cyclictest 单线程无压力平均延迟",
+        "439 μs"
+      ]
+    ],
+    "la": [
+      [
+        "IOzone 4 进程初次写",
+        "25454.55 kB/s"
+      ],
+      [
+        "IOzone 4 进程读取",
+        "68783.48 kB/s"
+      ],
+      [
+        "iperf 单流 TCP 发送",
+        "440 Mbits/sec"
+      ],
+      [
+        "cyclictest 单线程无压力平均延迟",
+        "163 μs"
+      ]
+    ]
+  }
+}

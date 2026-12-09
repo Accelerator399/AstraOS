@@ -1,0 +1,27 @@
+{
+  "groups": {
+    "root/alpha": {
+      "code": 0,
+      "milliseconds": 1620
+    },
+    "root/beta": {
+      "code": 0,
+      "milliseconds": 2319
+    },
+    "root/ltp": {
+      "code": 0,
+      "milliseconds": 2298,
+      "indicators": {
+        "expected": 2,
+        "started": 2,
+        "finished": 2,
+        "missing": [],
+        "exit_codes": {
+          "0": 1,
+          "32": 1
+        }
+      }
+    }
+  },
+  "errors": []
+}

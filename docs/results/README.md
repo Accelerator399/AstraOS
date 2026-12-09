@@ -1,0 +1,39 @@
+# 双架构自测记录
+
+环境为 Intel Core i7-10510U 宿主机、QEMU 9.2.1 TCG、每台虚拟机 1024 MiB 和 2 vCPU。运行题面引用的官方 `pre-20250615` 整盘 EXT4 镜像。两架构并行测试，使用一次性磁盘快照。GitLab 自动评测以平台实际任务输出为准。[镜像版本](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)
+
+## 功能自测与公开评分
+
+项目回归在两个架构均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、跨组及 LTP 用例的子进程清理。QEMU 在 45 秒外部保护期限内主动关机。[RISC-V64](regression-rv.json) · [LoongArch64](regression-la.json)
+
+| 架构 | ABI | basic | BusyBox | Lua | libctest |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RISC-V64 | musl | 58/102 | 54/55 | 9/9 | 215/220 |
+| RISC-V64 | glibc | 58/102 | 54/55 | 9/9 | 180/220 |
+| LoongArch64 | musl | 58/102 | 54/55 | 9/9 | 215/220 |
+| LoongArch64 | glibc | 58/102 | 54/55 | 9/9 | 180/220 |
+
+表内分数是固定提交的公开判分脚本直接读原始输出所得。[判分详细结果](report.json) · [评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
+
+- basic 挂载测试实际返回 `mount return: 0`、`umount return: 0`，公开脚本用带换行的读入行与无换行字符串做精确比较。公开分数保留这一失分。取进程号、写入、进程和映射由项目回归独立验证。
+- BusyBox 分项还要求固定字符串 `kill 10`，镜像脚本用 `$!` 终止当次实际后台进程。分数表保留该差异。
+- libctest 表保留 C locale、正则、取消点等源码测试的实际失分和缺项，具体条目在 JSON 的 `missed` 数组中。
+
+修正 glibc 的 `AI_ADDRCONFIG` 运行前提后，两个架构的 Netperf 在 musl 和 glibc 各 5 个场景全部成功，QEMU 均正常退出。[RISC-V64](netperf-rv.json) · [LoongArch64](netperf-la.json)
+
+## 性能样本
+
+以下数据直接取自官方脚本和 ELF，样本来自 musl 组。CSV 同时记录 glibc 组数据。耗时和带宽受 TCG、宿主负载和虚拟磁盘模式影响。[性能 CSV](performance.csv)
+
+| 指标 | RISC-V64 | LoongArch64 |
+| --- | ---: | ---: |
+| IOzone 4 进程初次顺序写 | 15,477.73 kB/s | 25,454.55 kB/s |
+| IOzone 4 进程顺序读 | 35,434.12 kB/s | 68,783.48 kB/s |
+| iperf 单流 TCP 发送 | 349 Mbit/s | 440 Mbit/s |
+| cyclictest 单线程无压力平均延迟 | 439 μs | 163 μs |
+
+## 原始数据
+
+- [演示记录](demo.md)对应视频中选择的快速功能组。
+- Netperf 串口记录 [RISC-V64](netperf-rv.log.gz) · [LoongArch64](netperf-la.log.gz)。
+- 回归串口记录 [RISC-V64](regression-rv.log.gz) · [LoongArch64](regression-la.log.gz)。

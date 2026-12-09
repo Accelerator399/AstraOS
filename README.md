@@ -47,6 +47,7 @@ scripts/audit-run.py images/sdcard-rv.img logs/rv.serial.log \
 
 ## 开发材料
 
+- [测试结果与性能数据](docs/results/README.md) · [进展汇报幻灯片](docs/progress.pptx)
 - [演示视频](docs/demo.mp4) · [视频对应串口与审计记录](docs/results/demo.md)
 - [内核设计与实现](docs/design.md)
 - [Linux 源码和许可](third_party/linux/README.md) · [内核补丁说明](kernel/README.md)

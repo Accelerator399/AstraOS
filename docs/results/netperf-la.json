@@ -1,0 +1,19 @@
+{
+  "groups": {
+    "musl/netperf": {
+      "code": 0,
+      "milliseconds": 11545,
+      "indicators": {
+        "success": 5
+      }
+    },
+    "glibc/netperf": {
+      "code": 0,
+      "milliseconds": 11426,
+      "indicators": {
+        "success": 5
+      }
+    }
+  },
+  "errors": []
+}
