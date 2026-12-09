@@ -1,6 +1,6 @@
 # 双架构自测记录
 
-环境为 Intel Core i7-10510U 宿主机、QEMU 9.2.1 TCG、每台虚拟机 1024 MiB 和 2 vCPU。使用题面引用的 `pre-20250615` 整盘 EXT4 镜像。常规组复测使用一次性磁盘快照，LTP 长测使用原镜像的独立可写副本。正式自动评测结果以赛事平台为准。[镜像版本](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)
+环境为 Intel Core i7-10510U 宿主机、QEMU 9.2.1 TCG、每台虚拟机 1024 MiB 和 2 vCPU。使用题面引用的 `pre-20250615` 整盘 EXT4 镜像。完整自测使用一次性磁盘快照，前期 LTP 长测使用原镜像的独立可写副本。正式自动评测结果以赛事平台为准。[镜像版本](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)
 
 ## 离线构建
 
@@ -8,13 +8,30 @@
 
 题面指定的 `docker.educg.net/cg/os-contest:20250624` 也在网络模式 `none` 下完成双架构构建。归档记录了工具镜像摘要、GitLab 提交、交叉编译器版本和两个内核的 ELF 头。[评测工具镜像构建](evaluator-build.txt)
 
+## 整轮自测
+
+2026 年 12 月 10 日，用从 GitLab 提交 `98cb770c1245e89eb23312ccb16c0fa66c14e3e1` 干净构建的两个 ELF 运行测试。构建和运行相关文件与当时的 GitLab `main` 提交 `2fc9d81985b9642db4c4616ca33564fdc482bcef` 一致。运行前逐字节核对两份测盘与发布压缩包的解包内容，每套 ABI 的 LTP 限时设为 7200 秒。[构建记录](evaluator-build.txt) · [运行命令](../../README.md#运行和自测)
+
+每个架构从一次启动串行跑完 24 组，组进程均以状态 0 退出，两台 QEMU 主动关机。RISC-V64 耗时 2 小时 12 秒，LoongArch64 耗时 2 小时 12 分 17 秒，串口审计均通过。[RISC-V64 审计](submission-full-rv.json) · [LoongArch64 审计](submission-full-la.json)
+
+| 架构 | ABI | LTP 镜像条目 | 已记录退出 | 退出码 0 | 单项超时 | 明确跳过 | 缺记录 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RISC-V64 | musl | 2820 | 2818 | 1430 | 56 | 2 | 0 |
+| RISC-V64 | glibc | 2840 | 2838 | 1468 | 61 | 2 | 0 |
+| LoongArch64 | musl | 2820 | 2818 | 1416 | 58 | 2 | 0 |
+| LoongArch64 | glibc | 2840 | 2838 | 1452 | 58 | 2 | 0 |
+
+两套 ABI 均明确跳过需要独占虚拟机的 `crash01` 和 `crash02`。完整退出码分布保存在各组的 `indicators.exit_codes` 中。`memcontrol01` 和 `memcontrol02` 在两架构的两套 ABI 上均以状态 0 退出。[RISC-V64 串口](submission-full-rv.log.gz) · [LoongArch64 串口](submission-full-la.log.gz)
+
 ## 功能自测与公开评分
 
 在评测工具镜像中从空目录构建 GitLab 提交 `98cb770c1245e89eb23312ccb16c0fa66c14e3e1` 后，两架构的项目回归均通过。包括 ELF 加载、进程号、pipe、fork、exec、wait、文件 mmap、真实 EXT4 和 FAT 挂载、无 shebang 脚本派发、UnixBench 两层辅助脚本、跨组及 LTP 用例的子进程清理，以及 LTP shell 计时器使用的局部变量。32 MiB 回归盘上，第一个 LTP 用例留下 16 MiB 的 loop 文件，下一项成功重新写入 16 MiB 并挂载辅助 FAT 卷。QEMU 均主动关机。[构建和回归记录](evaluator-build.txt) · [RISC-V64 回归样本](regression-rv.json) · [LoongArch64 回归样本](regression-la.json)
 
-同一份干净构建的两个 ELF 分别在原版测盘上串行运行全部 22 个非 LTP 组，每套 ABI 11 组。组脚本均以状态 0 退出，两台 QEMU 主动关机，串口审计通过。每套 ABI 的 cyclictest、iperf 和 Netperf 分别完成 4、6 和 5 个场景，UnixBench 的三种 Shell 并发度均产生正数 COUNT。[RISC-V64 审计](evaluator-fresh-rv.json) · [LoongArch64 审计](evaluator-fresh-la.json)
+在整轮自测中，每套 ABI 的 cyclictest 和 Netperf 分别成功执行 4 和 5 个场景，UnixBench 的三种 Shell 并发度均产生正数 COUNT。iperf 在 LoongArch64 的 musl 组完成 5/6，`PARALLEL_TCP` 报 `Connection refused`。其余三套 iperf 组均为 6/6。[RISC-V64 审计](submission-full-rv.json) · [LoongArch64 审计](submission-full-la.json)
 
-以下是固定提交的公开判分脚本对该轮串口给出的功能分项。`missed` 数组记录未通过的评分项。[公开评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
+用相同内核和测盘复跑两套 ABI 的 basic、BusyBox、cyclictest、IOzone 和 iperf 后，四组 iperf 均为 6/6，两台 QEMU 主动关机。原测盘脚本会紧接着启动下一个客户端，iperf3 参考实现会在场景之间关闭并重新打开服务端监听。[RISC-V64 复测](submission-iperf-rv.json) · [LoongArch64 复测](submission-iperf-la.json) · [iperf3 监听代码](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/iperf/src/iperf_server_api.c#L382)
+
+以下是固定提交的公开判分脚本对整轮自测串口给出的功能分项。`missed` 数组记录未通过的评分项。[公开评分脚本](https://github.com/oscomp/oskernel-testsuits-cooperation/tree/44fa7ac65f292580c3974a8252f533c4484ebe6b/judge)
 
 | 架构 | ABI | basic | BusyBox | Lua | libctest |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -36,16 +53,18 @@
 
 ## 性能样本
 
-下表取自前期性能测试的 musl 组串口。CSV 同时记录 glibc、LMbench 和 UnixBench Dhrystone 数据。耗时和带宽受 TCG、宿主负载和虚拟磁盘模式影响。[性能 CSV](performance.csv)
+下表取自整轮自测的 musl 组串口。IOzone 数值为 4 个子进程的聚合吞吐，iperf 取回环接口上的 `BASIC_TCP` 场景。CSV 同时记录 glibc、LMbench 和 UnixBench Dhrystone 数据。[性能 CSV](performance.csv)
 
 | 指标 | RISC-V64 | LoongArch64 |
 | --- | ---: | ---: |
-| IOzone 4 进程初次顺序写 | 15,477.73 kB/s | 25,454.55 kB/s |
-| IOzone 4 进程顺序读 | 35,434.12 kB/s | 68,783.48 kB/s |
-| iperf 单流 TCP 发送 | 349 Mbit/s | 440 Mbit/s |
-| cyclictest 单线程无压力平均延迟 | 439 μs | 163 μs |
+| IOzone 4 进程初次顺序写 | 181,096.11 kB/s | 491,668.79 kB/s |
+| IOzone 4 进程顺序读 | 503,384.39 kB/s | 806,580.59 kB/s |
+| iperf 单流 TCP 发送 | 6.41 Gbit/s | 6.21 Gbit/s |
+| cyclictest 单线程无压力平均延迟 | 142 μs | 64 μs |
 
 ## 前期常规组记录
+
+整轮测试前，同一份干净构建在两架构的原版测盘上分别跑过全部 22 个常规组。每套 ABI 的 iperf 六个场景均成功。[RISC-V64 审计](evaluator-fresh-rv.json) · [LoongArch64 审计](evaluator-fresh-la.json)
 
 补齐 glibc 的 GCC 运行库前，评测工具镜像已在每个架构完成 22 个非 LTP 组，两架构的 libctest 为 musl 217/220、glibc 179/220。[RISC-V64 审计](evaluator-rv.json) · [LoongArch64 审计](evaluator-la.json) · [首轮判分](report.json)
 
@@ -57,7 +76,7 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 从 LoongArch64 原镜像提取 fs_bind01.sh、fs_bind02.sh、fs_bind_move01.sh 和同套 ABI 的原始辅助程序，构建用于定向复测的 EXT4 镜像。修正 shell 后，musl 与 glibc 共 6 项均以状态 0 退出，LTP 计时器报告 5 分钟的内置默认值，QEMU 正常关机。[串口](ltp-mount-la.log.gz) · [审计](ltp-mount-la.json)
 
-## LTP 长测
+## 单独运行的 LTP 长测
 
 使用 GitLab 提交 `4e435e764ac425f35fdff3c8762d9db492210887` 的冻结内核单独启动 LTP 组。两架构并行运行，每套 ABI 限时 7200 秒。两台 QEMU 主动关机，审计覆盖完整，明确跳过的 `crash01` 和 `crash02` 需要独占虚拟机。后续常规组验证使用的提交加入了 glibc 所需的 GCC 运行库。[内核构建记录](evaluator-build.txt)
 
@@ -97,6 +116,7 @@ UnixBench 使用发布镜像中的 looper、multi.sh 和 tst.sh，执行官方�
 
 ## 原始数据
 
+- iperf 定向复测的 10 组串口。[RISC-V64](submission-iperf-rv.log.gz) · [LoongArch64](submission-iperf-la.log.gz)
 - 干净构建的 22 个非 LTP 组串口。[RISC-V64](evaluator-fresh-rv.log.gz) · [LoongArch64](evaluator-fresh-la.log.gz)
 - 每套 ABI 预留两小时的 LTP 串口。[RISC-V64](ltp-extended-rv.log.gz) · [LoongArch64](ltp-extended-la.log.gz)
 - 补齐 GCC 运行库前的 22 个非 LTP 组串口。[RISC-V64](evaluator-rv.log.gz) · [LoongArch64](evaluator-la.log.gz)

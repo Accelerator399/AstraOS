@@ -1,29 +1,29 @@
 architecture,libc,metric,value,unit
-rv,musl,IOzone 4 进程初次写,15477.73,kB/s
-rv,musl,IOzone 4 进程读取,35434.12,kB/s
-rv,musl,iperf 单流 TCP 发送,349,Mbits/sec
-rv,musl,cyclictest 单线程无压力平均延迟,439,μs
-rv,musl,cyclictest 单线程无压力最大延迟,7882,μs
-rv,musl,LMbench getppid 延迟,5.5038,μs
-rv,musl,UnixBench Dhrystone,7137706,loops/s
-rv,glibc,IOzone 4 进程初次写,41706.45,kB/s
-rv,glibc,IOzone 4 进程读取,140166.97,kB/s
-rv,glibc,iperf 单流 TCP 发送,1.65,Gbits/sec
-rv,glibc,cyclictest 单线程无压力平均延迟,237,μs
-rv,glibc,cyclictest 单线程无压力最大延迟,3787,μs
-rv,glibc,LMbench getppid 延迟,5.1711,μs
-rv,glibc,UnixBench Dhrystone,4546871,loops/s
-la,musl,IOzone 4 进程初次写,25454.55,kB/s
-la,musl,IOzone 4 进程读取,68783.48,kB/s
-la,musl,iperf 单流 TCP 发送,440,Mbits/sec
-la,musl,cyclictest 单线程无压力平均延迟,163,μs
-la,musl,cyclictest 单线程无压力最大延迟,4244,μs
-la,musl,LMbench getppid 延迟,2.4862,μs
-la,musl,UnixBench Dhrystone,7607852,loops/s
-la,glibc,IOzone 4 进程初次写,18126.08,kB/s
-la,glibc,IOzone 4 进程读取,35364.16,kB/s
-la,glibc,iperf 单流 TCP 发送,2.55,Gbits/sec
-la,glibc,cyclictest 单线程无压力平均延迟,738,μs
-la,glibc,cyclictest 单线程无压力最大延迟,7932,μs
-la,glibc,LMbench getppid 延迟,3.0251,μs
-la,glibc,UnixBench Dhrystone,9241703,loops/s
+rv,musl,IOzone 4 进程初次写,181096.11,kB/s
+rv,musl,IOzone 4 进程读取,503384.39,kB/s
+rv,musl,iperf 单流 TCP 发送,6.41,Gbits/sec
+rv,musl,cyclictest 单线程无压力平均延迟,142,μs
+rv,musl,cyclictest 单线程无压力最大延迟,597,μs
+rv,musl,LMbench getppid 延迟,1.8022,μs
+rv,musl,UnixBench Dhrystone,21987785,loops/s
+rv,glibc,IOzone 4 进程初次写,75851.22,kB/s
+rv,glibc,IOzone 4 进程读取,259520.15,kB/s
+rv,glibc,iperf 单流 TCP 发送,5.39,Gbits/sec
+rv,glibc,cyclictest 单线程无压力平均延迟,72,μs
+rv,glibc,cyclictest 单线程无压力最大延迟,248,μs
+rv,glibc,LMbench getppid 延迟,1.6714,μs
+rv,glibc,UnixBench Dhrystone,22068719,loops/s
+la,musl,IOzone 4 进程初次写,491668.79,kB/s
+la,musl,IOzone 4 进程读取,806580.59,kB/s
+la,musl,iperf 单流 TCP 发送,6.21,Gbits/sec
+la,musl,cyclictest 单线程无压力平均延迟,64,μs
+la,musl,cyclictest 单线程无压力最大延迟,312,μs
+la,musl,LMbench getppid 延迟,0.8334,μs
+la,musl,UnixBench Dhrystone,25557464,loops/s
+la,glibc,IOzone 4 进程初次写,252744.21,kB/s
+la,glibc,IOzone 4 进程读取,728203.77,kB/s
+la,glibc,iperf 单流 TCP 发送,4.94,Gbits/sec
+la,glibc,cyclictest 单线程无压力平均延迟,79,μs
+la,glibc,cyclictest 单线程无压力最大延迟,671,μs
+la,glibc,LMbench getppid 延迟,0.5776,μs
+la,glibc,UnixBench Dhrystone,25134147,loops/s
