@@ -1,0 +1,13 @@
+build/
+logs/
+err/
+images/
+kernel-rv
+kernel-la
+*.o
+*.d
+*.bin
+*.img
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,255 @@
+#ifndef ASTRA_FS_H
+#define ASTRA_FS_H
+
+#include "types.h"
+
+/* File types (matching Linux mode_t S_IF*) */
+#define S_IFMT   0170000
+#define S_IFSOCK 0140000
+#define S_IFLNK  0120000
+#define S_IFREG  0100000
+#define S_IFBLK  0060000
+#define S_IFDIR  0040000
+#define S_IFCHR  0020000
+#define S_IFIFO  0010000
+
+#define S_ISREG(m)  (((m) & S_IFMT) == S_IFREG)
+#define S_ISDIR(m)  (((m) & S_IFMT) == S_IFDIR)
+#define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
+#define S_ISCHR(m)  (((m) & S_IFMT) == S_IFCHR)
+#define S_ISBLK(m)  (((m) & S_IFMT) == S_IFBLK)
+#define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
+#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
+
+/* Dirent d_type values */
+#define DT_UNKNOWN 0
+#define DT_FIFO    1
+#define DT_CHR     2
+#define DT_DIR     4
+#define DT_BLK     6
+#define DT_REG     8
+#define DT_LNK     10
+#define DT_SOCK    12
+
+/* Open flags (Linux generic / RV64 / LA64) */
+#define O_RDONLY    00000000
+#define O_WRONLY    00000001
+#define O_RDWR      00000002
+#define O_ACCMODE   00000003
+#define O_CREAT     00000100
+#define O_EXCL      00000200
+#define O_NOCTTY    00000400
+#define O_TRUNC     00001000
+#define O_APPEND    00002000
+#define O_NONBLOCK  00004000
+#define O_DSYNC     00010000
+#define O_DIRECT    00040000
+#define O_LARGEFILE 00100000
+#define O_DIRECTORY 00200000
+#define O_NOFOLLOW  00400000
+#define O_NOATIME   01000000
+#define O_CLOEXEC   02000000
+
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR        0x200
+#define AT_SYMLINK_FOLLOW   0x400
+#define AT_EMPTY_PATH       0x1000
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
+#define MAX_PATH 512
+#define MAX_NAME 255
+#define MAX_FD   128
+
+/* Linux generic asm-generic/stat.h (used by both RV64 and LA64) */
+struct kstat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t __pad1;
+    int64_t  st_size;
+    int32_t  st_blksize;
+    int32_t  __pad2;
+    int64_t  st_blocks;
+    int64_t  st_atime_sec;
+    int64_t  st_atime_nsec;
+    int64_t  st_mtime_sec;
+    int64_t  st_mtime_nsec;
+    int64_t  st_ctime_sec;
+    int64_t  st_ctime_nsec;
+    uint32_t __unused[2];
+};
+
+struct statx_timestamp {
+    int64_t  tv_sec;
+    uint32_t tv_nsec;
+    int32_t  __reserved;
+};
+
+struct linux_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0[1];
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct statx_timestamp stx_atime;
+    struct statx_timestamp stx_btime;
+    struct statx_timestamp stx_ctime;
+    struct statx_timestamp stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align;
+    uint32_t stx_dio_offset_align;
+    uint64_t __spare3[12];
+};
+
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[];
+};
+
+struct linux_statfs {
+    int64_t  f_type;
+    int64_t  f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t  f_fsid[2];
+    int64_t  f_namelen;
+    int64_t  f_frsize;
+    int64_t  f_flags;
+    int64_t  f_spare[4];
+};
+
+struct vnode;
+struct vfs_mount;
+
+typedef struct vnode_ops {
+    ssize_t (*read)(struct vnode *vn, void *buf, size_t len, off_t off);
+    ssize_t (*write)(struct vnode *vn, const void *buf, size_t len, off_t off);
+    int     (*lookup)(struct vnode *dir, const char *name, struct vnode **out);
+    int     (*create)(struct vnode *dir, const char *name, mode_t mode, struct vnode **out);
+    int     (*mkdir)(struct vnode *dir, const char *name, mode_t mode, struct vnode **out);
+    int     (*unlink)(struct vnode *dir, const char *name, bool is_dir);
+    int     (*link)(struct vnode *dir, const char *name, struct vnode *target);
+    int     (*symlink)(struct vnode *dir, const char *name, const char *target);
+    int     (*rename)(struct vnode *old_dir, const char *old_name,
+                      struct vnode *new_dir, const char *new_name);
+    int     (*readdir)(struct vnode *dir, off_t *off, char *name_out, size_t name_max,
+                       ino_t *ino_out, uint8_t *type_out);
+    int     (*readlink)(struct vnode *vn, char *buf, size_t max_len);
+    int     (*truncate)(struct vnode *vn, off_t new_size);
+    int     (*stat)(struct vnode *vn, struct kstat *st);
+    void    (*release)(struct vnode *vn);
+} vnode_ops_t;
+
+typedef struct vnode {
+    ino_t             ino;
+    mode_t            mode;
+    uint32_t          nlink;
+    uid_t             uid;
+    gid_t             gid;
+    dev_t             dev;
+    dev_t             rdev;
+    int64_t           size;
+    int64_t           atime;
+    int64_t           mtime;
+    int64_t           ctime;
+    uint32_t          refcount;
+    const vnode_ops_t *ops;
+    struct vfs_mount  *mnt;
+    void              *fs_data;
+} vnode_t;
+
+#define FILE_TYPE_VNODE  0
+#define FILE_TYPE_PIPE   1
+#define FILE_TYPE_SOCKET 2
+
+typedef struct pipe_buf pipe_buf_t;
+typedef struct ksocket  ksocket_t;
+
+typedef struct file {
+    uint32_t    type;
+    uint32_t    flags;       /* O_* */
+    uint32_t    refcount;
+    off_t       offset;
+    vnode_t    *vn;
+    pipe_buf_t *pipe;
+    bool        pipe_is_write;
+    ksocket_t  *sock;
+    char        path[MAX_PATH];
+} file_t;
+
+typedef struct fd_entry {
+    file_t  *file;
+    uint32_t fd_flags; /* FD_CLOEXEC */
+} fd_entry_t;
+
+#define FD_CLOEXEC 1
+
+typedef struct fd_table {
+    fd_entry_t entries[MAX_FD];
+    uint32_t   refcount;
+} fd_table_t;
+
+/* VFS API */
+void        vfs_init(void);
+int         vfs_mount(const char *target, const char *fstype, vnode_t *root_vn);
+int         vfs_umount(const char *target);
+int         vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
+                            vnode_t **out_vn, char *resolved_path);
+int         vfs_lookup_parent(const char *cwd, const char *path,
+                              vnode_t **out_dir, char *leaf_name, char *resolved_dir);
+int         vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz);
+
+void        vnode_ref(vnode_t *vn);
+void        vnode_unref(vnode_t *vn);
+
+file_t     *file_alloc(void);
+void        file_ref(file_t *f);
+void        file_unref(file_t *f);
+ssize_t     file_read(file_t *f, void *buf, size_t len);
+ssize_t     file_write(file_t *f, const void *buf, size_t len);
+
+fd_table_t *fd_table_create(void);
+fd_table_t *fd_table_clone(fd_table_t *src);
+void        fd_table_ref(fd_table_t *t);
+void        fd_table_unref(fd_table_t *t);
+int         fd_alloc(fd_table_t *t, file_t *f, uint32_t fd_flags, int min_fd);
+file_t     *fd_get(fd_table_t *t, int fd);
+int         fd_close(fd_table_t *t, int fd);
+void        fd_close_cloexec(fd_table_t *t);
+
+/* Pipes */
+int         pipe_create(file_t **rfile, file_t **wfile, uint32_t flags);
+bool        pipe_can_read(pipe_buf_t *p);
+bool        pipe_can_write(pipe_buf_t *p);
+
+/* Built-in filesystems */
+vnode_t    *devfs_create_root(void);
+vnode_t    *procfs_create_root(void);
+vnode_t    *tmpfs_create_root(void);
+
+#endif /* ASTRA_FS_H */
