@@ -104,11 +104,6 @@ void contest_runner_main(void) {
         "lua_testcode.sh",
         "libctest_testcode.sh",
     };
-    static const char *const bench_scripts[] = {
-        "iozone_testcode.sh",
-        "cyclictest_testcode.sh",
-        "libcbench_testcode.sh",
-    };
 
     /* Check root-level scripts first (in case an official test disk places scripts at /) */
     bool ran_any = false;
@@ -133,15 +128,23 @@ void contest_runner_main(void) {
         }
     }
 
-    /* Phase 2: Run performance/latency benchmarks for both musl and glibc */
-    for (size_t sc = 0; sc < ARRAY_SIZE(scopes); sc++) {
-        for (size_t s = 0; s < ARRAY_SIZE(bench_scripts); s++) {
-            char p[MAX_PATH];
-            ksnprintf(p, sizeof(p), "/%s/%s", scopes[sc], bench_scripts[s]);
-            if (file_exists(p)) {
-                run_script_group(scopes[sc], bench_scripts[s]);
-                ran_any = true;
-            }
+    /* Phase 2: Run performance/latency benchmarks for both musl and glibc
+     * Note: run musl libcbench first and glibc iozone/cyclictest before glibc libcbench
+     * so all fast suites finish well inside typical evaluation timeouts. */
+    static const char *const bench_order[][2] = {
+        { "musl",  "iozone_testcode.sh" },
+        { "glibc", "iozone_testcode.sh" },
+        { "musl",  "cyclictest_testcode.sh" },
+        { "glibc", "cyclictest_testcode.sh" },
+        { "musl",  "libcbench_testcode.sh" },
+        { "glibc", "libcbench_testcode.sh" },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(bench_order); i++) {
+        char p[MAX_PATH];
+        ksnprintf(p, sizeof(p), "/%s/%s", bench_order[i][0], bench_order[i][1]);
+        if (file_exists(p)) {
+            run_script_group(bench_order[i][0], bench_order[i][1]);
+            ran_any = true;
         }
     }
 

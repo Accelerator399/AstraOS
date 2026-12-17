@@ -505,7 +505,12 @@ void fd_table_unref(fd_table_t *t) {
 
 int fd_alloc(fd_table_t *t, file_t *f, uint32_t fd_flags, int min_fd) {
     if (!t || !f || min_fd < 0) return -EINVAL;
-    for (int i = min_fd; i < MAX_FD; i++) {
+    int limit = MAX_FD;
+    proc_t *cur = proc_current();
+    if (cur && cur->rlimits[7].rlim_cur < (uint64_t)limit) {
+        limit = (int)cur->rlimits[7].rlim_cur;
+    }
+    for (int i = min_fd; i < limit; i++) {
         if (!t->entries[i].file) {
             t->entries[i].file = f;
             t->entries[i].fd_flags = fd_flags;

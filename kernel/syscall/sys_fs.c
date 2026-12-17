@@ -279,8 +279,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (!f) return -EBADF;
         size_t len = (size_t)a2;
         if (len == 0) return 0;
+        uint8_t stack_buf[256];
         size_t cap = MIN(len, 65536ULL);
-        uint8_t *kbuf = (uint8_t *)kmalloc(cap);
+        uint8_t *kbuf = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)kmalloc(cap);
         if (!kbuf) return -ENOMEM;
 
         ssize_t total = 0;
@@ -288,18 +289,18 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             size_t chunk = MIN(len - (size_t)total, cap);
             ssize_t r = file_read(f, kbuf, chunk);
             if (r < 0) {
-                kfree(kbuf);
+                if (kbuf != stack_buf) kfree(kbuf);
                 return total > 0 ? total : r;
             }
             if (r == 0) break;
             if (copy_to_user(a1 + (vaddr_t)total, kbuf, (size_t)r) < 0) {
-                kfree(kbuf);
+                if (kbuf != stack_buf) kfree(kbuf);
                 return -EFAULT;
             }
             total += r;
             if ((size_t)r < chunk || f->type != FILE_TYPE_VNODE) break;
         }
-        kfree(kbuf);
+        if (kbuf != stack_buf) kfree(kbuf);
         return total;
     }
 
@@ -308,26 +309,27 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (!f) return -EBADF;
         size_t len = (size_t)a2;
         if (len == 0) return 0;
+        uint8_t stack_buf[256];
         size_t cap = MIN(len, 65536ULL);
-        uint8_t *kbuf = (uint8_t *)kmalloc(cap);
+        uint8_t *kbuf = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)kmalloc(cap);
         if (!kbuf) return -ENOMEM;
 
         ssize_t total = 0;
         while ((size_t)total < len) {
             size_t chunk = MIN(len - (size_t)total, cap);
             if (copy_from_user(kbuf, a1 + (vaddr_t)total, chunk) < 0) {
-                kfree(kbuf);
+                if (kbuf != stack_buf) kfree(kbuf);
                 return total > 0 ? total : -EFAULT;
             }
             ssize_t w = file_write(f, kbuf, chunk);
             if (w < 0) {
-                kfree(kbuf);
+                if (kbuf != stack_buf) kfree(kbuf);
                 return total > 0 ? total : w;
             }
             total += w;
             if ((size_t)w < chunk) break;
         }
-        kfree(kbuf);
+        if (kbuf != stack_buf) kfree(kbuf);
         return total;
     }
 
@@ -907,7 +909,41 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         ext4_sync();
         return 0;
 
-    case SYS_utimensat:
+    case SYS_utimensat: {
+        int dirfd = (int)(int32_t)a0;
+        vnode_t *vn = NULL;
+        if (a1 == 0) {
+            file_t *f = fd_get(p->fdt, dirfd);
+            if (!f || f->type != FILE_TYPE_VNODE || !f->vn) return -EBADF;
+            vn = f->vn;
+            vnode_ref(vn);
+        } else {
+            char path[MAX_PATH];
+            if (copy_str_from_user(path, a1, sizeof(path)) < 0) return -EFAULT;
+            char base[MAX_PATH];
+            int rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+            if (rc < 0) return rc;
+            rc = smart_vfs_lookup(base, path, !((int)a3 & AT_SYMLINK_NOFOLLOW), &vn, NULL);
+            if (rc < 0) return rc;
+        }
+        int64_t now = (int64_t)arch_rtc_epoch_sec();
+        if (a2 == 0) {
+            vn->atime = now;
+            vn->mtime = now;
+        } else {
+            struct timespec ts[2];
+            if (copy_from_user(ts, a2, sizeof(ts)) < 0) { vnode_unref(vn); return -EFAULT; }
+            /* UTIME_NOW = 0x3fffffff, UTIME_OMIT = 0x3ffffffe */
+            if (ts[0].tv_nsec == 0x3fffffffLL) vn->atime = now;
+            else if (ts[0].tv_nsec != 0x3ffffffeLL) vn->atime = ts[0].tv_sec;
+            if (ts[1].tv_nsec == 0x3fffffffLL) vn->mtime = now;
+            else if (ts[1].tv_nsec != 0x3ffffffeLL) vn->mtime = ts[1].tv_sec;
+        }
+        vn->ctime = now;
+        vnode_unref(vn);
+        return 0;
+    }
+
     case SYS_fchmod:
     case SYS_fchmodat:
     case SYS_fchown:

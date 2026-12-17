@@ -573,7 +573,16 @@ typedef struct sig_frame {
     uint32_t    trampoline[4]; /* rt_sigreturn syscall instructions */
     int32_t     siginfo_signo;
     uint8_t     siginfo_pad[124];
-    /* Linux ucontext_t layout: uc_flags(8) + uc_link(8) + uc_stack(24) + uc_sigmask(128) + padding(8) = 176 => mcontext.pc */
+    /* Linux ucontext_t: uc_flags(8) + uc_link(8) + uc_stack(24) + uc_sigmask(128) + pad(8) = 176
+     * (Wait: glibc/musl sigset_t is 128 bytes on Linux, so 8+8+24+128 = 168; +8 pad for 16B mcontext align = 176)
+     * NOTE: On musl specifically, ucontext_t has:
+     *   unsigned long uc_flags; (8)
+     *   struct __ucontext *uc_link; (8)
+     *   stack_t uc_stack; (24)
+     *   sigset_t uc_sigmask; (128)
+     *   -> offset 168! On RV64/LA64, mcontext_t has 16-byte alignment (fregs/__int128), so offset = 176!
+     */
+    uint64_t    _align_pad;
     uint8_t     ucontext_pad[176];
     uint64_t    ucontext_pc;
     uint64_t    ucontext_regs[32];
@@ -623,7 +632,7 @@ void proc_check_signals(trapframe_t *tf) {
         sf.saved_mask = p->sig_mask;
         sf.saved_tf = *tf;
         sf.siginfo_signo = sig;
-        /* Point ucontext PC to PC-4 if interrupted inside a syscall? No, musl checks pc against [__cp_begin, __cp_end] */
+        /* Ensure ucontext_pad starts 16-byte aligned inside sig_frame_t! */
         sf.ucontext_pc = tf_get_pc(tf);
 #if defined(ARCH_RISCV64)
         for (int r = 1; r < 32; r++) sf.ucontext_regs[r - 1] = tf->regs[r];
@@ -679,7 +688,7 @@ int64_t proc_sigreturn(trapframe_t *tf) {
     uint64_t ksp = tf->kernel_sp;
     *tf = sf.saved_tf;
     tf->kernel_sp = ksp;
-    /* Honor handler's modification to ucontext PC (used by musl pthread_cancel!) */
+    /* Honor handler's modification to ucontext PC or regs (used by musl pthread_cancel!) */
     if (sf.ucontext_pc != tf_get_pc(&sf.saved_tf)) {
         tf_set_pc(tf, sf.ucontext_pc);
     }
