@@ -3,6 +3,7 @@
 
 #include "types.h"
 #include "arch.h"
+#include "fs.h"
 
 /* Linux asm-generic/unistd.h syscall numbers (identical for RISC-V64 and LoongArch64!) */
 #define SYS_getcwd          17

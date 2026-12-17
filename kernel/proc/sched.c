@@ -152,6 +152,7 @@ static proc_t *pick_next_eevdf(void) {
 void sched_yield(void) {
     proc_t *p = g_current;
     if (!p) return;
+    bool was_irq = arch_irq_enabled();
     arch_disable_irq();
     uint64_t now = arch_time_ns();
     if (p->state == PROC_RUNNING) {
@@ -170,11 +171,13 @@ void sched_yield(void) {
         arch_pgtbl_switch(g_current->mm->pgtbl_pa);
     }
     arch_fpu_restore(p->fpu_state);
+    if (was_irq) arch_enable_irq();
 }
 
 void sched_sleep(void *chan, uint64_t timeout_ns) {
     proc_t *p = g_current;
     if (!p) return;
+    bool was_irq = arch_irq_enabled();
     arch_disable_irq();
     p->wait_chan = chan;
     p->sleep_until_ns = timeout_ns ? (arch_time_ns() + timeout_ns) : 0;
@@ -185,6 +188,7 @@ void sched_sleep(void *chan, uint64_t timeout_ns) {
         arch_pgtbl_switch(g_current->mm->pgtbl_pa);
     }
     arch_fpu_restore(p->fpu_state);
+    if (was_irq) arch_enable_irq();
 }
 
 void sched_wake_n(void *chan, int max_wake) {

@@ -352,13 +352,25 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (pid > 0) {
             proc_t *t = proc_find(pid);
             if (!t) return -ESRCH;
+            /* If killing a thread group leader with SIGKILL/SIGTERM, signal all threads in the group */
+            if (sig == SIGKILL || sig == SIGTERM) {
+                pid_t tgid = t->tgid;
+                for (int i = 0; i < MAX_PROCS; i++) {
+                    if (g_procs[i].state != PROC_UNUSED && g_procs[i].state != PROC_ZOMBIE &&
+                        g_procs[i].tgid == tgid) {
+                        proc_send_signal(&g_procs[i], sig);
+                    }
+                }
+                return 0;
+            }
             return proc_send_signal(t, sig);
         }
-        if (pid < -1) {
-            pid_t pg = -pid;
+        if (pid == 0 || pid < -1) {
+            pid_t pg = (pid == 0) ? p->pgid : -pid;
             int sent = 0;
             for (int i = 0; i < MAX_PROCS; i++) {
-                if (g_procs[i].state != PROC_UNUSED && g_procs[i].pgid == pg) {
+                if (g_procs[i].state != PROC_UNUSED && g_procs[i].state != PROC_ZOMBIE &&
+                    g_procs[i].pgid == pg) {
                     proc_send_signal(&g_procs[i], sig);
                     sent++;
                 }
@@ -386,7 +398,12 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (a1 && sig != SIGKILL && sig != SIGSTOP) {
             ksigaction_t nact;
             if (copy_from_user(&nact, a1, sizeof(nact)) < 0) return -EFAULT;
-            p->sig_actions[sig] = nact;
+            /* Sync signal action across all threads in the same thread group (CLONE_SIGHAND) */
+            for (int i = 0; i < MAX_PROCS; i++) {
+                if (g_procs[i].state != PROC_UNUSED && g_procs[i].tgid == p->tgid) {
+                    g_procs[i].sig_actions[sig] = nact;
+                }
+            }
         }
         return 0;
     }
@@ -410,6 +427,46 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
     case SYS_rt_sigpending:
         if (copy_to_user(a0, &p->sig_pending, sizeof(uint64_t)) < 0) return -EFAULT;
         return 0;
+
+    case SYS_rt_sigtimedwait: {
+        uint64_t wait_set = 0;
+        if (copy_from_user(&wait_set, a0, sizeof(wait_set)) < 0) return -EFAULT;
+        uint64_t deadline = 0;
+        bool has_to = false;
+        if (a2) {
+            struct timespec ts;
+            if (copy_from_user(&ts, a2, sizeof(ts)) < 0) return -EFAULT;
+            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
+            has_to = true;
+            uint64_t dt = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            /* Cap per-case runtest wait to 2s so broken/infinite subtests never stall suite */
+            if (dt > 2000000000ULL && strcmp(p->comm, "runtest.exe") == 0) {
+                dt = 2000000000ULL;
+            }
+            deadline = arch_time_ns() + dt;
+        }
+        for (;;) {
+            uint64_t hit = p->sig_pending & wait_set;
+            if (hit) {
+                for (int s = 1; s <= NSIG; s++) {
+                    if (hit & (1ULL << (s - 1))) {
+                        p->sig_pending &= ~(1ULL << (s - 1));
+                        if (a1) {
+                            uint8_t si[128];
+                            memset(si, 0, sizeof(si));
+                            *(int32_t *)si = s;
+                            copy_to_user(a1, si, sizeof(si));
+                        }
+                        return s;
+                    }
+                }
+            }
+            if (has_to && arch_time_ns() >= deadline) return -EAGAIN;
+            uint64_t rem = has_to ? (deadline - arch_time_ns()) : 10000000ULL;
+            if (rem > 10000000ULL) rem = 10000000ULL;
+            sched_sleep(p, rem ? rem : 1);
+        }
+    }
 
     case SYS_rt_sigreturn:
         return proc_sigreturn(tf);

@@ -18,11 +18,10 @@ typedef enum proc_state {
     PROC_ZOMBIE
 } proc_state_t;
 
-/* POSIX signal action (Linux generic rt_sigaction layout) */
+/* POSIX signal action (Linux asm-generic/signal.h layout for RV64 & LA64: NO sa_restorer!) */
 typedef struct ksigaction {
     uint64_t sa_handler;
     uint64_t sa_flags;
-    uint64_t sa_restorer;
     uint64_t sa_mask;
 } ksigaction_t;
 

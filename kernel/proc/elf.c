@@ -163,22 +163,27 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
                 }
             }
 
-            /* Register VMA without clobbering already-mapped pages */
-            vma_t *existing = mm_find_vma(mm, map_start);
-            if (!existing) {
-                vma_t *nv = (vma_t *)kzalloc(sizeof(vma_t));
-                if (!nv) { kfree(ph_buf); return -ENOMEM; }
-                nv->start = map_start;
-                nv->end   = map_end;
-                nv->prot  = vprot;
-                nv->flags = VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS;
-                vma_t **pp = &mm->vmas;
-                while (*pp && (*pp)->start < map_start) pp = &(*pp)->next;
-                nv->next = *pp;
-                *pp = nv;
-            } else {
-                if (map_end > existing->end) existing->end = map_end;
-                existing->prot |= vprot;
+            /* Register VMA (split/merge safely even if two PT_LOAD segments share a page) */
+            for (vaddr_t va = map_start; va < map_end; va += PAGE_SIZE) {
+                if (!mm_find_vma(mm, va)) {
+                    /* Add contiguous unrecorded sub-range */
+                    vaddr_t run_end = va + PAGE_SIZE;
+                    while (run_end < map_end && !mm_find_vma(mm, run_end)) run_end += PAGE_SIZE;
+                    vma_t *nv = (vma_t *)kzalloc(sizeof(vma_t));
+                    if (!nv) { kfree(ph_buf); return -ENOMEM; }
+                    nv->start = va;
+                    nv->end   = run_end;
+                    nv->prot  = vprot;
+                    nv->flags = VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS;
+                    vma_t **pp = &mm->vmas;
+                    while (*pp && (*pp)->start < va) pp = &(*pp)->next;
+                    nv->next = *pp;
+                    *pp = nv;
+                    va = run_end - PAGE_SIZE;
+                } else {
+                    vma_t *ex = mm_find_vma(mm, va);
+                    ex->prot |= vprot;
+                }
             }
         }
     }
@@ -306,8 +311,11 @@ int elf_load_binary(mm_struct_t *mm, const char *path, const char *cwd,
 
     vaddr_t sp = stack_top;
 
-    /* Push 16 random bytes for AT_RANDOM */
-    uint64_t rnd[2] = { arch_time_ticks() ^ 0xA57A202600000001ULL, arch_time_ns() ^ 0x55AA55AA12345678ULL };
+    /* Populate 16 non-zero random bytes for AT_RANDOM (needed for glibc __stack_chk_guard) */
+    uint64_t rnd[2] = {
+        (arch_time_ticks() ^ 0xA57A202613579BDFULL) | 0x0101010101010101ULL,
+        (arch_time_ns() ^ 0x55AA55AA2468ACE0ULL) | 0x0101010101010101ULL
+    };
     sp -= 16;
     vaddr_t rand_va = sp;
     write_to_mm(mm, rand_va, rnd, 16);

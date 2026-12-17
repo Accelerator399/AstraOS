@@ -165,10 +165,8 @@ void arch_init_trap(void) {
 }
 
 void arch_init_timer(void) {
-    /* Enable Timer interrupt LIE.TI (bit 11) in ECFG (0x4) */
-    uint64_t ecfg = CSR_READ(0x4);
-    ecfg |= (1ULL << 11);
-    CSR_WRITE(0x4, ecfg);
+    /* Enable Timer interrupt LIE.TI (bit 11) in ECFG (0x4), with VS=0 (all traps go to EENTRY) */
+    CSR_WRITE(0x4, (1ULL << 11));
     CSR_WRITE(0x44, 1ULL); /* Clear any pending timer IRQ */
     arch_timer_set_next(TICK_INTERVAL_NS);
 }
@@ -395,8 +393,9 @@ void la_trap_handler(trapframe_t *tf) {
             }
         }
         if (from_user && g_current) {
-            kprintf("[LA64] SIGSEGV pid=%d (%s) ecode=0x%x badv=%p era=%p\n",
-                    g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era);
+            kprintf("[LA64] SIGSEGV pid=%d (%s) ecode=0x%x badv=%p era=%p ra=%p sp=%p\n",
+                    g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era,
+                    (void *)tf->regs[1], (void *)tf->regs[3]);
             proc_send_signal(g_current, SIGSEGV);
             proc_check_signals(tf);
             return;

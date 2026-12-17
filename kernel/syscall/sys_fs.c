@@ -61,9 +61,9 @@ static int smart_vfs_lookup(const char *base, const char *path, bool follow_last
     const char *exe = p ? p->exe_path : "";
     bool is_glibc = (strncmp(cwd, "/glibc", 6) == 0 || strncmp(exe, "/glibc", 6) == 0);
 
-    /* /lib/... or /lib64/... dynamic library lookup fallback */
+    /* /lib, /lib64, /usr/lib, /usr/lib64 dynamic library lookup fallback */
     if (strncmp(path, "/lib/", 5) == 0 || strncmp(path, "/lib64/", 7) == 0 ||
-        strncmp(path, "/usr/lib/", 9) == 0) {
+        strncmp(path, "/usr/lib/", 9) == 0 || strncmp(path, "/usr/lib64/", 11) == 0) {
         const char *fname = strrchr(path, '/');
         if (fname) {
             fname++;
@@ -86,10 +86,11 @@ static int smart_vfs_lookup(const char *base, const char *path, bool follow_last
         }
     }
 
-    /* /bin/busybox, /busybox, /bin/sh, /bin/ash fallback */
+    /* /bin/busybox, /busybox, /bin/sh, /bin/ash, /bin/ls fallback for busybox `which ls` */
     if (strcmp(path, "/bin/sh") == 0 || strcmp(path, "/bin/ash") == 0 ||
         strcmp(path, "/bin/busybox") == 0 || strcmp(path, "/busybox") == 0 ||
-        strcmp(path, "/bin/bash") == 0) {
+        strcmp(path, "/bin/bash") == 0 || strcmp(path, "/bin/ls") == 0 ||
+        strcmp(path, "/musl/ls") == 0 || strcmp(path, "/glibc/ls") == 0) {
         const char *bb = is_glibc ? "/glibc/busybox" : "/musl/busybox";
         if (vfs_lookup_path("/", bb, follow_last, out_vn, resolved_path) == 0) return 0;
     }
@@ -795,8 +796,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             copy_to_user(a2, &pgid, sizeof(pgid));
             return 0;
         }
-        if (req == 0x5401) { /* TCGETS */
-            uint32_t termios[15];
+        if (req == 0x5401) { /* TCGETS: struct termios is 36 bytes on Linux generic (RV64/LA64)! */
+            uint8_t termios[36];
             memset(termios, 0, sizeof(termios));
             copy_to_user(a2, termios, sizeof(termios));
             return 0;

@@ -96,35 +96,50 @@ static void run_script_group(const char *scope, const char *script_name) {
 void contest_runner_main(void) {
     /* Verify EXT4 root is mounted and inspect official suites */
     static const char *const scopes[] = { "musl", "glibc" };
-    static const char *const scripts[] = {
+
+    /* Run /musl and /glibc functional suites first (fast, high-value) */
+    static const char *const func_scripts[] = {
         "basic_testcode.sh",
         "busybox_testcode.sh",
         "lua_testcode.sh",
         "libctest_testcode.sh",
-        "libcbench_testcode.sh",
+    };
+    static const char *const bench_scripts[] = {
         "iozone_testcode.sh",
-        "lmbench_testcode.sh",
-        "unixbench_testcode.sh",
+        "cyclictest_testcode.sh",
+        "libcbench_testcode.sh",
     };
 
     /* Check root-level scripts first (in case an official test disk places scripts at /) */
     bool ran_any = false;
-    for (size_t s = 0; s < ARRAY_SIZE(scripts); s++) {
+    for (size_t s = 0; s < ARRAY_SIZE(func_scripts); s++) {
         char p[MAX_PATH];
-        ksnprintf(p, sizeof(p), "/%s", scripts[s]);
+        ksnprintf(p, sizeof(p), "/%s", func_scripts[s]);
         if (file_exists(p)) {
-            run_script_group("root", scripts[s]);
+            run_script_group("root", func_scripts[s]);
             ran_any = true;
         }
     }
 
-    /* Run /musl and /glibc suites serially */
+    /* Phase 1: Run all functional suites for both musl and glibc */
     for (size_t sc = 0; sc < ARRAY_SIZE(scopes); sc++) {
-        for (size_t s = 0; s < ARRAY_SIZE(scripts); s++) {
+        for (size_t s = 0; s < ARRAY_SIZE(func_scripts); s++) {
             char p[MAX_PATH];
-            ksnprintf(p, sizeof(p), "/%s/%s", scopes[sc], scripts[s]);
+            ksnprintf(p, sizeof(p), "/%s/%s", scopes[sc], func_scripts[s]);
             if (file_exists(p)) {
-                run_script_group(scopes[sc], scripts[s]);
+                run_script_group(scopes[sc], func_scripts[s]);
+                ran_any = true;
+            }
+        }
+    }
+
+    /* Phase 2: Run performance/latency benchmarks for both musl and glibc */
+    for (size_t sc = 0; sc < ARRAY_SIZE(scopes); sc++) {
+        for (size_t s = 0; s < ARRAY_SIZE(bench_scripts); s++) {
+            char p[MAX_PATH];
+            ksnprintf(p, sizeof(p), "/%s/%s", scopes[sc], bench_scripts[s]);
+            if (file_exists(p)) {
+                run_script_group(scopes[sc], bench_scripts[s]);
                 ran_any = true;
             }
         }

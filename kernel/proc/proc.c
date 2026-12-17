@@ -75,7 +75,15 @@ proc_t *proc_find(pid_t pid) {
     return NULL;
 }
 
+static void proc_reap(proc_t *p);
+
 proc_t *proc_alloc(void) {
+    /* First reap any exited detached/non-leader threads (ppid == 0 && ZOMBIE) */
+    for (int i = 0; i < MAX_PROCS; i++) {
+        if (g_procs[i].state == PROC_ZOMBIE && g_procs[i].ppid == 0 && &g_procs[i] != g_current) {
+            proc_reap(&g_procs[i]);
+        }
+    }
     for (int i = 0; i < MAX_PROCS; i++) {
         if (g_procs[i].state == PROC_UNUSED) {
             proc_t *p = &g_procs[i];
@@ -133,13 +141,22 @@ static void set_comm_from_path(proc_t *p, const char *path) {
     p->comm[sizeof(p->comm) - 1] = '\0';
 }
 
+/* Strip trailing whitespace and parse shebang */
+
 /* Parse #! shebang or .sh script and rewrite to interpreter + script */
 static int prepare_script_exec(const char *path, const char *cwd,
                                char *const orig_argv[],
                                char *real_path, size_t real_cap,
                                char **new_argv, int max_argv) {
+    /* Also ensure /bin/busybox and /bin/sh resolve seamlessly in execve */
     vnode_t *vn = NULL;
     int rc = vfs_lookup_path(cwd, path, true, &vn, real_path);
+    if (rc < 0 && (strcmp(path, "/bin/sh") == 0 || strcmp(path, "/bin/busybox") == 0 ||
+                   strcmp(path, "/busybox") == 0 || strcmp(path, "/bin/ash") == 0 ||
+                   strcmp(path, "/bin/bash") == 0)) {
+        const char *bb = (strncmp(cwd, "/glibc", 6) == 0) ? "/glibc/busybox" : "/musl/busybox";
+        rc = vfs_lookup_path("/", bb, true, &vn, real_path);
+    }
     if (rc < 0) return rc;
     if (!S_ISREG(vn->mode)) { vnode_unref(vn); return -EACCES; }
 
@@ -161,17 +178,20 @@ static int prepare_script_exec(const char *path, const char *cwd,
     }
 
     /* Script (#! shebang OR text .sh fallback) */
-    static char interp_buf[MAX_PATH];
-    static char arg_buf[128];
-    interp_buf[0] = '\0';
-    arg_buf[0] = '\0';
+    char *interp_buf = (char *)kzalloc(MAX_PATH);
+    char *arg_buf    = (char *)kzalloc(128);
+    if (!interp_buf || !arg_buf) {
+        if (interp_buf) kfree(interp_buf);
+        if (arg_buf) kfree(arg_buf);
+        return -ENOMEM;
+    }
 
     if (hdr[0] == '#' && hdr[1] == '!') {
         char *p = (char *)hdr + 2;
         while (*p == ' ' || *p == '\t') p++;
         char *s = p;
         while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
-        size_t ilen = MIN((size_t)(p - s), sizeof(interp_buf) - 1);
+        size_t ilen = MIN((size_t)(p - s), MAX_PATH - 1);
         memcpy(interp_buf, s, ilen);
         interp_buf[ilen] = '\0';
         while (*p == ' ' || *p == '\t') p++;
@@ -179,7 +199,7 @@ static int prepare_script_exec(const char *path, const char *cwd,
             char *as = p;
             while (*p && *p != '\r' && *p != '\n') p++;
             while (p > as && (p[-1] == ' ' || p[-1] == '\t')) p--;
-            size_t alen = MIN((size_t)(p - as), sizeof(arg_buf) - 1);
+            size_t alen = MIN((size_t)(p - as), 127ULL);
             memcpy(arg_buf, as, alen);
             arg_buf[alen] = '\0';
         }
@@ -192,26 +212,34 @@ static int prepare_script_exec(const char *path, const char *cwd,
         vnode_unref(test_vn);
         sh_bin = interp_buf;
     } else {
-        /* Resolve to /musl/busybox or /glibc/busybox depending on cwd */
         const char *preferred = (strncmp(cwd, "/glibc", 6) == 0) ? "/glibc/busybox" : "/musl/busybox";
         if (vfs_lookup_path("/", preferred, true, &test_vn, NULL) == 0) {
             vnode_unref(test_vn);
             sh_bin = preferred;
             if (!arg_buf[0]) strcpy(arg_buf, "sh");
         } else {
+            kfree(interp_buf);
+            kfree(arg_buf);
             return -ENOEXEC;
         }
     }
 
+    /* Preserve original script path in a separate heap string so overwriting real_path won't clobber new_argv! */
+    char *script_arg = kstrdup(real_path);
+    char *interp_arg = kstrdup(sh_bin);
+    char *opt_arg    = arg_buf[0] ? kstrdup(arg_buf) : NULL;
+    kfree(interp_buf);
+    kfree(arg_buf);
+
     int k = 0;
-    new_argv[k++] = (char *)sh_bin;
-    if (arg_buf[0] && k + 1 < max_argv) new_argv[k++] = arg_buf;
-    if (k + 1 < max_argv) new_argv[k++] = real_path;
+    new_argv[k++] = interp_arg;
+    if (opt_arg && k + 1 < max_argv) new_argv[k++] = opt_arg;
+    if (k + 1 < max_argv) new_argv[k++] = script_arg;
     for (int i = 1; orig_argv && orig_argv[i] && k + 1 < max_argv; i++) {
         new_argv[k++] = orig_argv[i];
     }
     new_argv[k] = NULL;
-    strncpy(real_path, sh_bin, real_cap - 1);
+    strncpy(real_path, interp_arg, real_cap - 1);
     real_path[real_cap - 1] = '\0';
     return 1;
 }
@@ -232,11 +260,15 @@ pid_t proc_spawn_kernel_exec(const char *path, const char *const argv[],
 
     char real_path[MAX_PATH];
     char *new_argv[128];
-    int rc = prepare_script_exec(path, p->cwd, (char *const *)argv, real_path, sizeof(real_path), new_argv, 128);
-    if (rc < 0) { proc_reap(p); return rc; }
+    int script_rc = prepare_script_exec(path, p->cwd, (char *const *)argv, real_path, sizeof(real_path), new_argv, 128);
+    if (script_rc < 0) { proc_reap(p); return script_rc; }
 
     elf_load_info_t info;
-    rc = elf_load_binary(p->mm, real_path, p->cwd, new_argv, (char *const *)envp, &info);
+    int rc = elf_load_binary(p->mm, real_path, p->cwd, new_argv, (char *const *)envp, &info);
+    if (script_rc == 1) {
+        int lim = (new_argv[1] && new_argv[2] && (!argv || new_argv[1] != argv[1])) ? 3 : 2;
+        for (int i = 0; i < lim && new_argv[i]; i++) kfree(new_argv[i]);
+    }
     if (rc < 0) { proc_reap(p); return rc; }
 
     strncpy(p->exe_path, real_path, MAX_PATH - 1);
@@ -305,6 +337,17 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     if (child_stack) {
         tf_set_sp(child->tf, child_stack);
     }
+    /* On LoongArch64 Linux (NO CONFIG_CLONE_BACKWARDS), SYS_clone order is:
+     * (flags, newsp, parent_tidptr, child_tidptr, tls) — tls is a4, ctid is a3!
+     * On RISC-V64 Linux (CONFIG_CLONE_BACKWARDS), SYS_clone order is:
+     * (flags, newsp, parent_tidptr, tls, child_tidptr) — tls is a3, ctid is a4! */
+#if defined(ARCH_LOONGARCH64)
+    {
+        vaddr_t tmp_tls = ctid;
+        ctid = tls;
+        tls  = tmp_tls;
+    }
+#endif
     if (flags & CLONE_SETTLS) {
         tf_set_tp(child->tf, tls);
     }
@@ -315,7 +358,6 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     }
     if (flags & CLONE_CHILD_SETTID && ctid) {
         child->set_child_tid = ctid;
-        /* Write into child's address space */
         paddr_t saved_pt = arch_pgtbl_current();
         arch_pgtbl_switch(child->mm->pgtbl_pa);
         if (mm_ensure_user_writable(child->mm, ctid, sizeof(int32_t)) == 0) {
@@ -344,14 +386,18 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
 
     char real_path[MAX_PATH];
     char *new_argv[128];
-    int rc = prepare_script_exec(path, p->cwd, argv, real_path, sizeof(real_path), new_argv, 128);
-    if (rc < 0) return rc;
+    int script_rc = prepare_script_exec(path, p->cwd, argv, real_path, sizeof(real_path), new_argv, 128);
+    if (script_rc < 0) return script_rc;
 
     mm_struct_t *new_mm = mm_create();
     if (!new_mm) return -ENOMEM;
 
     elf_load_info_t info;
-    rc = elf_load_binary(new_mm, real_path, p->cwd, new_argv, envp, &info);
+    int rc = elf_load_binary(new_mm, real_path, p->cwd, new_argv, envp, &info);
+    if (script_rc == 1) {
+        int lim = (new_argv[1] && new_argv[2] && (!argv || new_argv[1] != argv[1])) ? 3 : 2;
+        for (int i = 0; i < lim && new_argv[i]; i++) kfree(new_argv[i]);
+    }
     if (rc < 0) {
         mm_destroy(new_mm);
         return rc;
@@ -399,6 +445,7 @@ void proc_exit(int exit_status, bool group_exit) {
             if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
                 t->exit_code = exit_status;
                 t->state = PROC_ZOMBIE;
+                t->ppid = 0;
                 if (t->mm) { mm_unref(t->mm); t->mm = NULL; }
                 if (t->fdt) { fd_table_unref(t->fdt); t->fdt = NULL; }
             }
@@ -422,16 +469,21 @@ void proc_exit(int exit_status, bool group_exit) {
     }
 
     p->exit_code = exit_status;
-    p->state = PROC_ZOMBIE;
-
-    proc_t *parent = proc_find(p->ppid);
-    if (parent) {
-        if (p->exit_signal > 0) {
-            proc_send_signal(parent, p->exit_signal);
+    bool is_non_leader_thread = (p->pid != p->tgid);
+    if (is_non_leader_thread) {
+        /* Threads created with CLONE_THREAD are not waited on via wait4(); auto-reap! */
+        p->state = PROC_ZOMBIE;
+        p->ppid = 0; /* Mark for immediate reaping by scheduler/proc_alloc */
+    } else {
+        p->state = PROC_ZOMBIE;
+        proc_t *parent = proc_find(p->ppid);
+        if (parent) {
+            if (p->exit_signal > 0) {
+                proc_send_signal(parent, p->exit_signal);
+            }
+            sched_wake(parent);
         }
-        sched_wake(parent);
     }
-    /* Non-leader thread with no parent waiting: reap directly? Wait4 may reap or keep zombie */
     sched_yield();
     for (;;) {}
 }
@@ -477,13 +529,15 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
         if (!has_child) return -ECHILD;
         if (options & 1 /* WNOHANG */) return 0;
         if (cur->mm && (cur->sig_pending & ~cur->sig_mask)) {
-            /* Only interrupt if signal has non-ignored handler */
             uint64_t pend = cur->sig_pending & ~cur->sig_mask;
             for (int s = 1; s <= NSIG; s++) {
                 if ((pend & (1ULL << (s - 1))) && s != SIGCHLD) {
                     return -EINTR;
                 }
             }
+        }
+        if (cur->sig_pending & (1ULL << (SIGKILL - 1))) {
+            return -EINTR;
         }
         sched_sleep(cur, 10000000ULL); /* 10ms fallback wakeup */
     }
@@ -517,6 +571,12 @@ typedef struct sig_frame {
     uint64_t    saved_mask;
     trapframe_t saved_tf;
     uint32_t    trampoline[4]; /* rt_sigreturn syscall instructions */
+    int32_t     siginfo_signo;
+    uint8_t     siginfo_pad[124];
+    /* Linux ucontext_t layout: uc_flags(8) + uc_link(8) + uc_stack(24) + uc_sigmask(128) + padding(8) = 176 => mcontext.pc */
+    uint8_t     ucontext_pad[176];
+    uint64_t    ucontext_pc;
+    uint64_t    ucontext_regs[32];
 } sig_frame_t;
 
 #define SIGFRAME_MAGIC 0x516F52614D452026ULL
@@ -525,7 +585,9 @@ void proc_check_signals(trapframe_t *tf) {
     proc_t *p = g_current;
     if (!p || !p->mm) return;
 
-    uint64_t deliverable = p->sig_pending & ~p->sig_mask;
+    /* Check if SIGSEGV/SIGILL/SIGBUS is ignored or masked: kill immediately to prevent infinite fault loop */
+    uint64_t sync_fatal = p->sig_pending & ((1ULL << (SIGSEGV - 1)) | (1ULL << (SIGILL - 1)) | (1ULL << (SIGBUS - 1)));
+    uint64_t deliverable = (p->sig_pending & ~p->sig_mask) | (p->sig_pending & (1ULL << (SIGKILL - 1))) | sync_fatal;
     if (!deliverable) return;
 
     for (int sig = 1; sig <= NSIG; sig++) {
@@ -539,6 +601,11 @@ void proc_check_signals(trapframe_t *tf) {
         }
 
         ksigaction_t *act = &p->sig_actions[sig];
+        if ((sig == SIGSEGV || sig == SIGILL || sig == SIGBUS) &&
+            (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN || (p->sig_mask & bit))) {
+            proc_exit(sig, true);
+            return;
+        }
         if (act->sa_handler == SIG_IGN) continue;
         if (act->sa_handler == SIG_DFL) {
             /* Default ignore for SIGCHLD, SIGCONT */
@@ -548,13 +615,21 @@ void proc_check_signals(trapframe_t *tf) {
             return;
         }
 
-        /* Deliver to user handler: push sig_frame_t onto user stack */
+        /* Deliver to user handler: push ucontext/sig_frame_t onto user stack */
         vaddr_t usp = ALIGN_DOWN(tf_get_sp(tf) - sizeof(sig_frame_t) - 16, 16);
         sig_frame_t sf;
         memset(&sf, 0, sizeof(sf));
         sf.magic = SIGFRAME_MAGIC;
         sf.saved_mask = p->sig_mask;
         sf.saved_tf = *tf;
+        sf.siginfo_signo = sig;
+        /* Point ucontext PC to PC-4 if interrupted inside a syscall? No, musl checks pc against [__cp_begin, __cp_end] */
+        sf.ucontext_pc = tf_get_pc(tf);
+#if defined(ARCH_RISCV64)
+        for (int r = 1; r < 32; r++) sf.ucontext_regs[r - 1] = tf->regs[r];
+#elif defined(ARCH_LOONGARCH64)
+        for (int r = 0; r < 32; r++) sf.ucontext_regs[r] = tf->regs[r];
+#endif
 
         /* Architecture-specific rt_sigreturn (nr = 139) trampoline */
 #if defined(ARCH_RISCV64)
@@ -572,15 +647,20 @@ void proc_check_signals(trapframe_t *tf) {
         }
 
         vaddr_t tramp_va = usp + offsetof(sig_frame_t, trampoline);
+        pte_t *pte = arch_mmu_walk(p->mm->pgtbl_pa, PAGE_ALIGN_DOWN(tramp_va), false);
+        if (pte && arch_pte_is_valid(*pte)) {
+            *pte = arch_make_pte(arch_pte_to_pa(*pte), arch_pte_to_flags(*pte) | PTE_FLAG_X);
+            arch_tlb_flush_va(tramp_va);
+        }
         p->sig_mask |= act->sa_mask;
         if (!(act->sa_flags & SA_NODEFER)) p->sig_mask |= bit;
         if (act->sa_flags & SA_RESETHAND) act->sa_handler = SIG_DFL;
 
         tf_set_sp(tf, usp);
-        tf_set_ra(tf, (act->sa_restorer) ? act->sa_restorer : tramp_va);
+        tf_set_ra(tf, tramp_va);
         tf_set_arg(tf, 0, (uint64_t)sig);
-        tf_set_arg(tf, 1, 0);
-        tf_set_arg(tf, 2, usp);
+        tf_set_arg(tf, 1, usp + offsetof(sig_frame_t, siginfo_signo));
+        tf_set_arg(tf, 2, usp + offsetof(sig_frame_t, ucontext_pad));
         tf_set_pc(tf, act->sa_handler);
         arch_icache_flush();
         return;
@@ -599,6 +679,10 @@ int64_t proc_sigreturn(trapframe_t *tf) {
     uint64_t ksp = tf->kernel_sp;
     *tf = sf.saved_tf;
     tf->kernel_sp = ksp;
+    /* Honor handler's modification to ucontext PC (used by musl pthread_cancel!) */
+    if (sf.ucontext_pc != tf_get_pc(&sf.saved_tf)) {
+        tf_set_pc(tf, sf.ucontext_pc);
+    }
     return (int64_t)tf_get_ret(tf);
 }
 
@@ -639,7 +723,10 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
             if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
             uint64_t t = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
             if (cmd == FUTEX_WAIT_BITSET) {
-                uint64_t now = arch_time_ns();
+                /* CLOCK_REALTIME vs MONOTONIC heuristic: values > 10^18 ns are epoch realtime */
+                uint64_t now = (t > 1000000000000000000ULL)
+                    ? (arch_rtc_epoch_sec() * 1000000000ULL + (arch_time_ns() % 1000000000ULL))
+                    : arch_time_ns();
                 timeout_ns = (t > now) ? (t - now) : 1;
             } else {
                 timeout_ns = t ? t : 1;
@@ -648,6 +735,12 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
         void *ch = futex_chan(p->mm, uaddr);
         uint64_t start = arch_time_ns();
         sched_sleep(ch, timeout_ns);
+        /* Check if a SIGKILL arrived while sleeping */
+        if (p->sig_pending & (1ULL << (SIGKILL - 1))) {
+            proc_exit(SIGKILL, true);
+            return -EINTR;
+        }
+        if (p->sig_pending & ((1ULL << (SIGKILL - 1)) | ~p->sig_mask)) return -EINTR;
         if (timeout_ns && arch_time_ns() >= start + timeout_ns) {
             return -ETIMEDOUT;
         }

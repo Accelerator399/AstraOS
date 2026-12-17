@@ -55,17 +55,21 @@ _start:
      */
     li.w    $t0, 0x13E4D52C
     csrwr   $t0, CSR_PWCL
-    csrwr   $zero, CSR_PWCH
+    move    $t0, $zero
+    csrwr   $t0, CSR_PWCH
 
     /* STLBPS = 12 (4 KiB), TLBREHI.PS = 12 */
     li.w    $t0, 12
     csrwr   $t0, CSR_STLBPS
+    li.w    $t0, 12
     csrwr   $t0, CSR_TLBREHI
 
     /* ASID = 0, PGDL = _zero_pt_pa, PGDH = _zero_pt_pa */
-    csrwr   $zero, CSR_ASID
+    move    $t0, $zero
+    csrwr   $t0, CSR_ASID
     la.local $t0, _zero_pt_pa
     csrwr   $t0, CSR_PGDL
+    la.local $t0, _zero_pt_pa
     csrwr   $t0, CSR_PGDH
 
     /* Set TLBRENTRY to physical address of la_tlb_refill */
@@ -90,6 +94,8 @@ _park_cpu:
 /*
  * Hardware-assisted 3-level TLB Refill Handler (executes in DA=1 physical mode!)
  * Must be 4 KiB aligned at physical _tlb_refill_pa.
+ * Note: lddir/ldpte require TLB page-table pointers with clear low bits,
+ * and csrwr $t0, CSR_TLBRSAVE saves $t0; also preserve $t1!
  */
 .section .text.tlb_refill, "ax"
 .balign 4096
@@ -119,7 +125,8 @@ _tlb_empty:
 .global _start_high
 _start_high:
     /* Clear temporary DMW2 so low VA [0..0x3FFFFFFFFF] uses PGDL paging! */
-    csrwr   $zero, CSR_DMW2
+    move    $t0, $zero
+    csrwr   $t0, CSR_DMW2
     invtlb  0x0, $zero, $zero
 
     /* Set up high-half boot stack */
@@ -137,7 +144,8 @@ _start_high:
     b       2b
 3:
     /* Clear SAVE0 (0 means currently in kernel mode) */
-    csrwr   $zero, CSR_SAVE0
+    move    $t0, $zero
+    csrwr   $t0, CSR_SAVE0
 
     /* Enable FPU (CSR_EUEN.FPE = 1) */
     li.w    $t0, 1
@@ -204,7 +212,7 @@ _la_save_tf:
     st.d    $r30, $sp, (30*8)
     st.d    $r31, $sp, (31*8)
 
-    /* Read original sp from SAVE0 and clear SAVE0 = 0 */
+    /* Check if SAVE0 was non-zero (came from user); zero SAVE0 in the same swap */
     move    $t0, $zero
     csrwr   $t0, CSR_SAVE0
     bnez    $t0, 1f
@@ -228,20 +236,22 @@ _la_save_tf:
 
 .global la_trap_ret
 la_trap_ret:
+    /* Restore PRMD & ERA */
     ld.d    $t0, $sp, (32*8)
     csrwr   $t0, CSR_ERA
     ld.d    $t0, $sp, (33*8)
+    /* Check PPLV (bits [1:0] of PRMD) BEFORE csrwr overwrites $t0! */
+    andi    $t1, $t0, 0x3
     csrwr   $t0, CSR_PRMD
 
-    /* Check PPLV (bits [1:0] of PRMD): if != 0 (returning to PLV3), load SAVE0 = kernel_sp */
-    andi    $t1, $t0, 0x3
     beqz    $t1, _la_ret_to_kernel
     ld.d    $t0, $sp, (36*8)
     csrwr   $t0, CSR_SAVE0
     b       _la_restore_regs
 
 _la_ret_to_kernel:
-    csrwr   $zero, CSR_SAVE0
+    move    $t0, $zero
+    csrwr   $t0, CSR_SAVE0
 
 _la_restore_regs:
     ld.d    $r1,  $sp, (1*8)
