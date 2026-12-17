@@ -1,0 +1,416 @@
+#include "arch.h"
+#include "console.h"
+#include "mm.h"
+#include "proc.h"
+#include "syscall.h"
+#include "string.h"
+#include "stats.h"
+
+extern char _kernel_end_pa[];
+extern char _zero_pt_pa[];
+extern void la_trap_vector(void);
+
+#define LA_UART0_PA      0x1FE001E0ULL
+#define LA_GED_POWER_PA  0x100E001CULL
+#define LA_LS7A_RTC_PA   0x100D0100ULL
+#define TICK_INTERVAL_NS 5000000ULL  /* 5 ms tick */
+
+/* LoongArch64 PTE bits (for hardware LDPTE) */
+#define LA_PTE_V    (1ULL << 0)
+#define LA_PTE_D    (1ULL << 1)   /* Dirty / Writable (0 => PME on write!) */
+#define LA_PTE_PLV0 (0ULL << 2)
+#define LA_PTE_PLV3 (3ULL << 2)
+#define LA_PTE_MAT_CC (1ULL << 4) /* Coherent Cached */
+#define LA_PTE_P    (1ULL << 7)   /* Software Present */
+#define LA_PTE_W    (1ULL << 8)   /* Software Writable */
+#define LA_PTE_COW  (1ULL << 9)   /* Software Copy-on-Write */
+#define LA_PTE_SH   (1ULL << 10)  /* Software Shared */
+#define LA_PTE_NR   (1ULL << 61)  /* Non-Readable */
+#define LA_PTE_NX   (1ULL << 62)  /* Non-Executable */
+
+static uint64_t la_freq_hz = 100000000ULL;
+static uint64_t boot_ticks = 0;
+static paddr_t  current_pgdl = 0;
+
+static inline uint64_t csrrd_u64(int csr) {
+    /* Use specific inline wrappers below since csrrd takes immediate */
+    (void)csr;
+    return 0;
+}
+
+#define CSR_READ(csr) ({ \
+    uint64_t __v; \
+    asm volatile("csrrd %0, " #csr : "=r"(__v)); \
+    __v; \
+})
+
+#define CSR_WRITE(csr, val) do { \
+    uint64_t __v = (uint64_t)(val); \
+    asm volatile("csrwr %0, " #csr : "+r"(__v) :: "memory"); \
+} while (0)
+
+static inline uint64_t read_rdtime(void) {
+    uint64_t val, id;
+    asm volatile("rdtime.d %0, %1" : "=r"(val), "=r"(id));
+    return val;
+}
+
+static inline uint32_t read_cpucfg(uint32_t word) {
+    uint32_t res;
+    asm volatile("cpucfg %0, %1" : "=r"(res) : "r"(word));
+    return res;
+}
+
+void arch_early_init(void) {
+    /* Read stable counter frequency from CPUCFG words 4 & 5 */
+    uint32_t cc_freq = read_cpucfg(4);
+    uint32_t cc_mul_div = read_cpucfg(5);
+    uint32_t mul = cc_mul_div & 0xFFFF;
+    uint32_t div = (cc_mul_div >> 16) & 0xFFFF;
+    if (cc_freq && mul && div) {
+        la_freq_hz = ((uint64_t)cc_freq * mul) / div;
+    } else {
+        la_freq_hz = 100000000ULL;
+    }
+    boot_ticks = read_rdtime();
+    current_pgdl = (paddr_t)(uintptr_t)_zero_pt_pa;
+
+    /* Init NS16550A UART */
+    volatile uint8_t *uart = (volatile uint8_t *)mmio_va(LA_UART0_PA);
+    uart[1] = 0x00;
+    uart[3] = 0x03;
+    uart[2] = 0x07;
+
+    /* Enable LS7A RTC counter so wall-clock time is live */
+    volatile uint32_t *rtc = (volatile uint32_t *)mmio_va(LA_LS7A_RTC_PA);
+    rtc[0x40 / 4] |= (1U << 8) | (1U << 13); /* TOY_ENABLE | OSC_ENABLE */
+}
+
+void arch_mem_regions(paddr_t *start0, paddr_t *end0, paddr_t *start1, paddr_t *end1) {
+    /* QEMU LoongArch virt -m 1024:
+     * Low RAM:  0x00000000 .. 0x10000000 (256 MiB)
+     * High RAM: 0x80000000 .. 0xB0000000 (768 MiB)
+     * Keep low region [kernel_end, 0x0F000000) (~238 MiB) + high region [0x80000000, 0x90000000) (256 MiB)
+     */
+    paddr_t kend = PAGE_ALIGN_UP((paddr_t)(uintptr_t)_kernel_end_pa);
+    *start0 = kend;
+    *end0   = 0x0F000000ULL;
+    *start1 = 0x80000000ULL;
+    *end1   = 0x90000000ULL;
+}
+
+void arch_putc(char c) {
+    volatile uint8_t *uart = (volatile uint8_t *)mmio_va(LA_UART0_PA);
+    while ((uart[5] & 0x20) == 0) {}
+    uart[0] = (uint8_t)c;
+}
+
+int arch_getc(void) {
+    volatile uint8_t *uart = (volatile uint8_t *)mmio_va(LA_UART0_PA);
+    if (uart[5] & 0x01) {
+        return (int)uart[0];
+    }
+    return -1;
+}
+
+uint64_t arch_time_freq(void) {
+    return la_freq_hz;
+}
+
+uint64_t arch_time_ticks(void) {
+    return read_rdtime();
+}
+
+uint64_t arch_time_ns(void) {
+    uint64_t dt = read_rdtime() - boot_ticks;
+    /* Avoid overflow: split seconds and remainder ticks */
+    uint64_t sec = dt / la_freq_hz;
+    uint64_t rem = dt % la_freq_hz;
+    return sec * 1000000000ULL + (rem * 1000000000ULL) / la_freq_hz;
+}
+
+uint64_t arch_rtc_epoch_sec(void) {
+    /* LS7A TOY RTC registers (offset 0x2c = TOY_READ0, 0x30 = TOY_READ1) */
+    volatile uint32_t *rtc = (volatile uint32_t *)mmio_va(LA_LS7A_RTC_PA);
+    uint32_t r0 = rtc[0x2c / 4];
+    uint32_t r1 = rtc[0x30 / 4];
+    int sec  = (r0 >> 4)  & 0x3F;
+    int min  = (r0 >> 10) & 0x3F;
+    int hour = (r0 >> 16) & 0x1F;
+    int day  = (r0 >> 21) & 0x1F;
+    int mon  = (r0 >> 26) & 0x3F;
+    int year = 1900 + (int)(r1 & 0xFF);
+    if (year < 2020 || mon < 1 || mon > 12 || day < 1 || day > 31) {
+        return 1765900000ULL + arch_time_ns() / 1000000000ULL;
+    }
+    /* Simple Gregorian days since 1970-01-01 */
+    static const int mdays[12] = {0,31,59,90,120,151,181,212,243,273,304,334};
+    int y = year - 1970;
+    int leaps = (year - 1969) / 4 - (year - 1901) / 100 + (year - 1601) / 400;
+    if (mon > 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) leaps++;
+    uint64_t days = (uint64_t)(y * 365 + leaps + mdays[mon - 1] + (day - 1));
+    return days * 86400ULL + (uint64_t)hour * 3600ULL + (uint64_t)min * 60ULL + (uint64_t)sec;
+}
+
+void arch_timer_set_next(uint64_t delta_ns) {
+    uint64_t ticks = (delta_ns / 1000ULL) * (la_freq_hz / 1000000ULL);
+    if (ticks < 1000) ticks = 1000;
+    /* One-shot timer: En=1 (bit 0), Periodic=0 (bit 1), InitVal aligned to 4 */
+    uint64_t tcfg = (ticks & ~3ULL) | 1ULL;
+    CSR_WRITE(0x41, tcfg); /* CSR_TCFG */
+}
+
+void arch_init_trap(void) {
+    CSR_WRITE(0xc, (uintptr_t)la_trap_vector); /* CSR_EENTRY */
+}
+
+void arch_init_timer(void) {
+    /* Enable Timer interrupt LIE.TI (bit 11) in ECFG (0x4) */
+    uint64_t ecfg = CSR_READ(0x4);
+    ecfg |= (1ULL << 11);
+    CSR_WRITE(0x4, ecfg);
+    CSR_WRITE(0x44, 1ULL); /* Clear any pending timer IRQ */
+    arch_timer_set_next(TICK_INTERVAL_NS);
+}
+
+void arch_enable_irq(void) {
+    uint64_t crmd = CSR_READ(0x0);
+    crmd |= (1ULL << 2); /* IE = 1 */
+    CSR_WRITE(0x0, crmd);
+}
+
+void arch_disable_irq(void) {
+    uint64_t crmd = CSR_READ(0x0);
+    crmd &= ~(1ULL << 2); /* IE = 0 */
+    CSR_WRITE(0x0, crmd);
+}
+
+bool arch_irq_enabled(void) {
+    return (CSR_READ(0x0) & (1ULL << 2)) != 0;
+}
+
+void arch_user_access_begin(void) {
+    /* On LoongArch64 with RPLV=0, PLV0 can access PLV3 pages directly */
+}
+
+void arch_user_access_end(void) {
+}
+
+void arch_shutdown(void) {
+    volatile uint8_t *ged = (volatile uint8_t *)mmio_va(LA_GED_POWER_PA);
+    *ged = 0x34; /* QEMU LoongArch virt syscon-poweroff */
+    for (;;) {
+        asm volatile("idle 0");
+    }
+}
+
+/* ==================== 3-Level PGDL Page Table HAL ==================== */
+
+void arch_tlb_flush_all(void) {
+    asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
+}
+
+void arch_tlb_flush_va(vaddr_t va) {
+    /* invtlb op 0x5: invalidate matching ASID (0) and VA */
+    asm volatile("invtlb 0x5, $zero, %0" :: "r"(va) : "memory");
+}
+
+void arch_icache_flush(void) {
+    asm volatile("ibar 0" ::: "memory");
+}
+
+paddr_t arch_pgtbl_create(void) {
+    paddr_t pa = pmm_alloc_page();
+    if (!pa) return 0;
+    memset(pa_to_va(pa), 0, PAGE_SIZE);
+    return pa;
+}
+
+static void free_pgtbl_level(paddr_t pa, int level) {
+    uint64_t *pt = (uint64_t *)pa_to_va(pa);
+    for (int i = 0; i < 512; i++) {
+        uint64_t e = pt[i];
+        if (!e) continue;
+        if (level == 0) {
+            if (e & LA_PTE_P) {
+                paddr_t leaf_pa = e & 0x0000FFFFFFFFF000ULL;
+                pmm_ref_dec(leaf_pa);
+            }
+        } else {
+            free_pgtbl_level((paddr_t)e, level - 1);
+        }
+        pt[i] = 0;
+    }
+    pmm_free_page(pa);
+}
+
+void arch_pgtbl_destroy(paddr_t root_pa) {
+    paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    if (!root_pa || root_pa == zpa) return;
+    if (current_pgdl == root_pa) {
+        arch_pgtbl_switch(zpa);
+    }
+    free_pgtbl_level(root_pa, 2);
+}
+
+void arch_pgtbl_switch(paddr_t root_pa) {
+    if (!root_pa) root_pa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    current_pgdl = root_pa;
+    CSR_WRITE(0x19, root_pa); /* CSR_PGDL */
+    arch_tlb_flush_all();
+}
+
+paddr_t arch_pgtbl_current(void) {
+    return current_pgdl;
+}
+
+bool arch_pte_is_valid(pte_t pte) {
+    return (pte & LA_PTE_V) != 0;
+}
+
+paddr_t arch_pte_to_pa(pte_t pte) {
+    return pte & 0x0000FFFFFFFFF000ULL;
+}
+
+uint32_t arch_pte_to_flags(pte_t pte) {
+    uint32_t f = 0;
+    if (!(pte & LA_PTE_NR)) f |= PTE_FLAG_R;
+    if (pte & LA_PTE_D)     f |= PTE_FLAG_W;
+    if (!(pte & LA_PTE_NX)) f |= PTE_FLAG_X;
+    if ((pte & LA_PTE_PLV3) == LA_PTE_PLV3) f |= PTE_FLAG_U;
+    if (pte & LA_PTE_COW)   f |= PTE_FLAG_COW;
+    if (pte & LA_PTE_SH)    f |= PTE_FLAG_SHARED;
+    return f;
+}
+
+pte_t arch_make_pte(paddr_t pa, uint32_t flags) {
+    uint64_t pte = (pa & 0x0000FFFFFFFFF000ULL) | LA_PTE_V | LA_PTE_P | LA_PTE_MAT_CC;
+    if (flags & PTE_FLAG_U)  pte |= LA_PTE_PLV3;
+    if (flags & PTE_FLAG_W)  pte |= LA_PTE_D | LA_PTE_W;
+    if (!(flags & PTE_FLAG_R)) pte |= LA_PTE_NR;
+    if (!(flags & PTE_FLAG_X)) pte |= LA_PTE_NX;
+    if (flags & PTE_FLAG_COW)    pte |= LA_PTE_COW;
+    if (flags & PTE_FLAG_SHARED) pte |= LA_PTE_SH;
+    return pte;
+}
+
+pte_t *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc) {
+    uint64_t *pt = (uint64_t *)pa_to_va(root_pa);
+    for (int level = 2; level > 0; level--) {
+        uint64_t idx = (va >> (12 + 9 * level)) & 0x1FF;
+        uint64_t e = pt[idx];
+        if (e) {
+            pt = (uint64_t *)pa_to_va((paddr_t)e);
+        } else {
+            if (!alloc) return NULL;
+            paddr_t np = pmm_alloc_page();
+            if (!np) return NULL;
+            memset(pa_to_va(np), 0, PAGE_SIZE);
+            pt[idx] = (uint64_t)np; /* Physical address for hardware lddir */
+            pt = (uint64_t *)pa_to_va(np);
+        }
+    }
+    uint64_t idx0 = (va >> 12) & 0x1FF;
+    return &pt[idx0];
+}
+
+int arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags) {
+    pte_t *pte = arch_mmu_walk(root_pa, va, true);
+    if (!pte) return -1;
+    *pte = arch_make_pte(pa, flags);
+    arch_tlb_flush_va(va);
+    return 0;
+}
+
+int arch_mmu_unmap(paddr_t root_pa, vaddr_t va, paddr_t *old_pa) {
+    pte_t *pte = arch_mmu_walk(root_pa, va, false);
+    if (!pte || !(*pte & LA_PTE_P)) return -1;
+    if (old_pa) *old_pa = arch_pte_to_pa(*pte);
+    *pte = 0;
+    arch_tlb_flush_va(va);
+    return 0;
+}
+
+void arch_init_user_tf(trapframe_t *tf, vaddr_t entry, vaddr_t user_sp, vaddr_t kernel_sp) {
+    memset(tf, 0, sizeof(*tf));
+    tf->era = entry;
+    tf->regs[3] = user_sp;
+    tf->kernel_sp = kernel_sp;
+    /* PRMD: PPLV=3 (user), PIE=1 (interrupts enabled) => 0x7 */
+    tf->prmd = 0x7ULL;
+}
+
+/* ==================== Trap Dispatch ==================== */
+
+void la_trap_handler(trapframe_t *tf) {
+    uint64_t estat = tf->estat;
+    uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
+    bool from_user = (tf->prmd & 0x3) == 3;
+
+    if (from_user && g_current) {
+        g_current->tf = tf;
+    }
+
+    if (ecode == 0) {
+        /* Interrupt */
+        if (estat & (1ULL << 11)) { /* Timer interrupt */
+            CSR_WRITE(0x44, 1ULL); /* Clear TI via CSR_TICLR */
+            g_stats.timer_irqs++;
+            arch_timer_set_next(TICK_INTERVAL_NS);
+            sched_tick(arch_time_ns());
+            if (from_user && g_current && g_current->need_resched) {
+                g_current->need_resched = false;
+                sched_yield();
+            }
+        }
+        if (from_user && g_current) {
+            proc_check_signals(tf);
+        }
+        return;
+    }
+
+    if (ecode == 0xB) { /* SYSCALL */
+        tf->era += 4;
+        syscall_dispatch(tf);
+        if (g_current) {
+            proc_check_signals(tf);
+            if (g_current->need_resched) {
+                g_current->need_resched = false;
+                sched_yield();
+            }
+        }
+        return;
+    }
+
+    /* Page faults:
+     * 0x1 = PIL (load invalid), 0x2 = PIS (store invalid), 0x3 = PIF (fetch invalid)
+     * 0x4 = PME (page modify exception -> CoW!), 0x5 = PNR, 0x6 = PNX, 0x7 = PPI
+     */
+    if (ecode >= 1 && ecode <= 7) {
+        bool is_write = (ecode == 2 || ecode == 4);
+        bool is_exec  = (ecode == 3 || ecode == 6);
+        if (g_current && g_current->mm && tf->badv < USER_VA_MAX) {
+            if (mm_handle_fault(g_current->mm, tf->badv, is_write, is_exec) == 0) {
+                return;
+            }
+        }
+        if (from_user && g_current) {
+            kprintf("[LA64] SIGSEGV pid=%d (%s) ecode=0x%x badv=%p era=%p\n",
+                    g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era);
+            proc_send_signal(g_current, SIGSEGV);
+            proc_check_signals(tf);
+            return;
+        }
+    }
+
+    if (from_user && g_current) {
+        kprintf("[LA64] User exception pid=%d (%s) ecode=0x%x badv=%p era=%p\n",
+                g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era);
+        proc_send_signal(g_current, (ecode == 0xD) ? SIGILL : SIGBUS);
+        proc_check_signals(tf);
+        return;
+    }
+
+    kpanic("Unhandled kernel trap on LA64: ecode=0x%x estat=0x%lx badv=%p era=%p sp=%p",
+           ecode, estat, (void *)tf->badv, (void *)tf->era, (void *)tf->regs[3]);
+}
