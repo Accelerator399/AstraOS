@@ -1,0 +1,46 @@
+#include "syscall.h"
+#include "proc.h"
+#include "console.h"
+#include "stats.h"
+#include "errno.h"
+
+astra_stats_t g_stats;
+
+void syscall_dispatch(trapframe_t *tf) {
+    uint64_t nr = tf_get_sysno(tf);
+    uint64_t a0 = tf_get_arg(tf, 0);
+    uint64_t a1 = tf_get_arg(tf, 1);
+    uint64_t a2 = tf_get_arg(tf, 2);
+    uint64_t a3 = tf_get_arg(tf, 3);
+    uint64_t a4 = tf_get_arg(tf, 4);
+    uint64_t a5 = tf_get_arg(tf, 5);
+
+    g_stats.syscalls_total++;
+
+    bool handled = false;
+    int64_t ret = 0;
+
+    ret = sys_fs_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    if (!handled) {
+        ret = sys_mm_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_proc_dispatch(tf, nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_net_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = -ENOSYS;
+    }
+
+    /* execve and rt_sigreturn replace the entire trapframe directly */
+    if (nr == SYS_execve && ret == 0) {
+        return;
+    }
+    if (nr == SYS_rt_sigreturn) {
+        return;
+    }
+
+    tf_set_ret(tf, (uint64_t)ret);
+}
