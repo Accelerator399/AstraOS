@@ -6,9 +6,95 @@
 #include "errno.h"
 
 /*
- * Memory Management Syscalls: brk, mmap, munmap, mprotect, mremap, madvise, msync
- * Backed by AstraOS VMA + Lazy Demand Paging + Copy-on-Write Engine.
+ * Memory Management Syscalls: brk, mmap, munmap, mprotect, mremap, madvise, msync,
+ * and System V Shared Memory (shmget, shmat, shmdt, shmctl) for multi-process benchmarks (iozone).
  */
+
+#define MAX_SHM_SEGS 32
+
+typedef struct shm_seg {
+    bool     used;
+    int32_t  id;
+    int32_t  key;
+    size_t   num_pages;
+    paddr_t *pages;
+} shm_seg_t;
+
+static shm_seg_t g_shm[MAX_SHM_SEGS];
+static int32_t   g_next_shmid = 1;
+
+static int64_t do_shmget(int32_t key, size_t size, int flags) {
+    if (key != 0 /* IPC_PRIVATE */) {
+        for (int i = 0; i < MAX_SHM_SEGS; i++) {
+            if (g_shm[i].used && g_shm[i].key == key) return g_shm[i].id;
+        }
+    }
+    if (size == 0) return -EINVAL;
+    size_t npages = PAGE_ALIGN_UP(size) >> PAGE_SHIFT;
+    if (npages > 4096) return -ENOMEM;
+    for (int i = 0; i < MAX_SHM_SEGS; i++) {
+        if (!g_shm[i].used) {
+            paddr_t *arr = (paddr_t *)kzalloc(npages * sizeof(paddr_t));
+            if (!arr) return -ENOMEM;
+            for (size_t k = 0; k < npages; k++) {
+                arr[k] = pmm_alloc_page();
+                if (!arr[k]) {
+                    for (size_t j = 0; j < k; j++) pmm_ref_dec(arr[j]);
+                    kfree(arr);
+                    return -ENOMEM;
+                }
+                memset(pa_to_va(arr[k]), 0, PAGE_SIZE);
+            }
+            g_shm[i].used = true;
+            g_shm[i].id = g_next_shmid++;
+            g_shm[i].key = key;
+            g_shm[i].num_pages = npages;
+            g_shm[i].pages = arr;
+            return g_shm[i].id;
+        }
+    }
+    return -ENOSPC;
+}
+
+static int64_t do_shmat(mm_struct_t *mm, int32_t shmid, vaddr_t shmaddr, int shmflg) {
+    (void)shmflg;
+    shm_seg_t *seg = NULL;
+    for (int i = 0; i < MAX_SHM_SEGS; i++) {
+        if (g_shm[i].used && g_shm[i].id == shmid) { seg = &g_shm[i]; break; }
+    }
+    if (!seg) return -EINVAL;
+    size_t len = seg->num_pages * PAGE_SIZE;
+    vaddr_t start = shmaddr ? PAGE_ALIGN_DOWN(shmaddr) : mm_find_free_area(mm, len, 0);
+    if (!start) return -ENOMEM;
+    int rc = mm_add_vma(mm, start, start + len,
+                        VMA_PROT_READ | VMA_PROT_WRITE,
+                        VMA_MAP_SHARED | VMA_MAP_ANONYMOUS, NULL, 0, 0);
+    if (rc < 0) return rc;
+    for (size_t k = 0; k < seg->num_pages; k++) {
+        pmm_ref_inc(seg->pages[k]);
+        arch_mmu_map(mm->pgtbl_pa, start + k * PAGE_SIZE, seg->pages[k],
+                     PTE_FLAG_U | PTE_FLAG_R | PTE_FLAG_W | PTE_FLAG_SHARED);
+    }
+    return (int64_t)start;
+}
+
+static int64_t do_shmctl(int32_t shmid, int cmd, vaddr_t buf) {
+    (void)buf;
+    if (cmd == 0 /* IPC_RMID */) {
+        for (int i = 0; i < MAX_SHM_SEGS; i++) {
+            if (g_shm[i].used && g_shm[i].id == shmid) {
+                for (size_t k = 0; k < g_shm[i].num_pages; k++) {
+                    pmm_ref_dec(g_shm[i].pages[k]);
+                }
+                kfree(g_shm[i].pages);
+                g_shm[i].pages = NULL;
+                g_shm[i].used = false;
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
 
 int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t a3, uint64_t a4, uint64_t a5, bool *handled) {
@@ -128,6 +214,19 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         mm_remove_range(mm, old_addr, old_addr + old_len);
         return (int64_t)new_addr;
     }
+
+    case SYS_shmget:
+        return do_shmget((int32_t)a0, (size_t)a1, (int)a2);
+
+    case SYS_shmat:
+        if (!mm) return -ENOMEM;
+        return do_shmat(mm, (int32_t)a0, a1, (int)a2);
+
+    case SYS_shmdt:
+        return 0;
+
+    case SYS_shmctl:
+        return do_shmctl((int32_t)a0, (int)a1, a2);
 
     case SYS_msync:
     case SYS_madvise:
