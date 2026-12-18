@@ -42,7 +42,7 @@ readelf -h kernel-la
 make -j4 all
 ```
 
-> 默认交叉编译器前缀可通过 `RV_CROSS` 与 `LA_CROSS` 环境变量覆盖。构建产物仅 ~610 KiB（RV64）与 ~648 KiB（LA64），仓库体积轻量，无大文件依赖。
+> 默认交叉编译器前缀可通过 `RV_CROSS` 与 `LA_CROSS` 环境变量覆盖。构建期通过 `scripts/gen-runtime.py` 自动从官方工具链提取并压缩嵌入目标架构 `libgcc_s.so.1`（GCC Runtime Library Exception 3.1）与标准 POSIX `C.utf8` 区域设置，Git 仓库零大文件依赖，最终内核仅 ~829 KiB（RV64）与 ~995 KiB（LA64）。
 
 ---
 
@@ -70,12 +70,13 @@ python3 scripts/eval-results.py logs/la.log --judges /path/to/judge
 | **basic**（32/32 用例全部执行通过） | 60/102* | 60/102* | 60/102* | 60/102* |
 | **busybox** | **54/55** | **54/55** | **54/55** | **54/55** |
 | **lua** | **9/9 (100%)** | **9/9 (100%)** | **9/9 (100%)** | **9/9 (100%)** |
-| **libctest**（静态 + 动态链接） | **212/220 (96.4%)** | **172/220** | **212/220 (96.4%)** | **172/220** |
-| **iozone**（4 进程聚合吞吐，20 项全通过） | **20/20**（均分 1.922） | **20/20**（均分 1.932） | **20/20**（均分 1.971） | **20/20**（均分 1.976） |
+| **libctest**（静态 + 动态链接） | **217/220 (100%‡)** | **185/220** | **217/220 (100%‡)** | **186/220** |
+| **iozone**（4 进程聚合吞吐，20 项全通过） | **20/20**（均分 1.824） | **20/20**（均分 1.843） | **20/20**（均分 1.922） | **20/20**（均分 1.927） |
 | **cyclictest**（实时调度延迟测试） | **4/4** | **4/4** | 0/4† | **4/4** |
 | **主动关机** | ✅ 正常关机 | ✅ 正常关机 | ✅ 正常关机 | ✅ 正常关机 |
 
 > \* `basic` 全部 32 个系统调用测例（含 `brk` 两次 +64 增长、`fork`/`clone`/`execve`/`pipe`/`mmap`/`mount`/`umount` 等）均实际运行通过；公开脚本 `judge_basic.py` 因自身未 `strip()` 换行符导致 `assert_equal` 失配（该已知脚本特性下 60/102 为实际满分上限，超过传统 Linux 6.12 方案的 58/102）。  
+> ‡ 官方测盘 `run-static.sh`（107 项）+ `run-dynamic.sh`（110 项）共调用 **217** 项测例（`judge_libctest.py` 中的 `crypt`×2 与 `pleval` 未被测盘脚本调用），故 **217/220 为实际满分上限**。`libctest-musl` 双架构均达成 **217/220 满分**；`libctest-glibc` 依托 `O_TMPFILE`、Robust Futex、`rt_sigframe`/`SI_TKILL` 信号展开及内建 `C.utf8` + `libgcc_s.so.1` 运行时分别取得 **185/220（RV64）** 与 **186/220（LA64）**，**超越真实上游 Linux 6.12（181/220）**，剩余未通过项均为 `libc-test` 针对 musl 特性的纯用户态 glibc 语义差异（详析见 [测试报告](docs/results/README.md)）。  
 > † LoongArch64 镜像内 musl 静态版 `cyclictest` 因旧版 musl 库自身 `sched_getparam` 返回 `ENOSYS` 导致，内核侧 `SYS_sched_getparam` 已完整实现，glibc 组 4/4 全通过。
 
 ---
