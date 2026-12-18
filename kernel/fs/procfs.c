@@ -74,6 +74,7 @@ static size_t procfs_generate(enum proc_kind k, char *buf, size_t cap) {
         return (size_t)ksnprintf(buf, cap,
             "/dev/vda / ext4 rw,relatime 0 0\n"
             "devfs /dev devtmpfs rw 0 0\n"
+            "tmpfs /dev/shm tmpfs rw 0 0\n"
             "proc /proc proc rw 0 0\n"
             "tmpfs /tmp tmpfs rw 0 0\n");
     case PROC_STAT:

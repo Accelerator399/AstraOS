@@ -56,6 +56,9 @@ typedef struct ksigaction {
 #define SA_NODEFER   0x40000000
 #define SA_RESETHAND 0x80000000
 
+#define SI_USER      0
+#define SI_TKILL     (-6)
+
 /* Clone flags */
 #define CLONE_VM             0x00000100
 #define CLONE_FS             0x00000200
@@ -104,6 +107,8 @@ typedef struct proc {
     uint64_t     sig_pending;
     uint64_t     sig_mask;
     ksigaction_t sig_actions[NSIG + 1];
+    int32_t      sig_code[NSIG + 1];
+    pid_t        sig_pid[NSIG + 1];
     uint64_t     itimer_real_expire_ns;
     uint64_t     itimer_real_interval_ns;
 
@@ -141,6 +146,7 @@ void    proc_kill_all_except(pid_t keep_pid);
 
 /* Signals */
 int     proc_send_signal(proc_t *p, int sig);
+int     proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid);
 void    proc_check_signals(trapframe_t *tf);
 int64_t proc_sigreturn(trapframe_t *tf);
 

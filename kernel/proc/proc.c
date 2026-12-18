@@ -36,8 +36,8 @@ static void kernel_init_trampoline(void) {
 
 static void init_default_rlimits(proc_t *p) {
     for (int i = 0; i < 16; i++) {
-        p->rlimits[i].rlim_cur = 64ULL << 20;
-        p->rlimits[i].rlim_max = 64ULL << 20;
+        p->rlimits[i].rlim_cur = 1ULL << 40; /* RLIM_INFINITY-equivalent default */
+        p->rlimits[i].rlim_max = 1ULL << 40;
     }
     p->rlimits[3].rlim_cur = 8ULL << 20;  /* RLIMIT_STACK */
     p->rlimits[3].rlim_max = 8ULL << 20;
@@ -419,6 +419,8 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
         }
     }
     p->clear_child_tid = 0;
+    p->robust_list_head = 0;
+    p->robust_list_len = 0;
     memset(p->fpu_state, 0, sizeof(p->fpu_state));
 
     vaddr_t ktop = (vaddr_t)(uintptr_t)(p->kstack + KSTACK_SIZE);
@@ -427,9 +429,58 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     return 0;
 }
 
+#define FUTEX_WAITERS    0x80000000U
+#define FUTEX_OWNER_DIED 0x40000000U
+#define FUTEX_TID_MASK   0x3FFFFFFFU
+
+struct robust_list_head_u {
+    uint64_t list_next;
+    int64_t  futex_offset;
+    uint64_t list_op_pending;
+};
+
+static void handle_futex_death(proc_t *p, vaddr_t uaddr) {
+    uint32_t uval = 0;
+    if (copy_from_user(&uval, uaddr, sizeof(uval)) < 0) return;
+    if ((uval & FUTEX_TID_MASK) == (uint32_t)p->pid) {
+        uint32_t nval = (uval & FUTEX_WAITERS) | FUTEX_OWNER_DIED;
+        if (copy_to_user(uaddr, &nval, sizeof(nval)) == 0) {
+            do_futex(uaddr, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+        }
+    }
+}
+
+static void exit_robust_list(proc_t *p) {
+    if (!p || !p->mm || !p->robust_list_head) return;
+    vaddr_t head_va = p->robust_list_head;
+    p->robust_list_head = 0;
+
+    struct robust_list_head_u head;
+    if (copy_from_user(&head, head_va, sizeof(head)) < 0) return;
+
+    vaddr_t pending = head.list_op_pending & ~1ULL;
+    vaddr_t entry   = head.list_next & ~1ULL;
+    int limit = 2048;
+
+    while (entry && entry != head_va && limit-- > 0) {
+        uint64_t next_raw = 0;
+        if (copy_from_user(&next_raw, entry, sizeof(next_raw)) < 0) break;
+        if (entry != pending) {
+            handle_futex_death(p, (vaddr_t)((int64_t)entry + head.futex_offset));
+        }
+        entry = next_raw & ~1ULL;
+    }
+    if (pending) {
+        handle_futex_death(p, (vaddr_t)((int64_t)pending + head.futex_offset));
+    }
+}
+
 void proc_exit(int exit_status, bool group_exit) {
     proc_t *p = g_current;
     if (!p) return;
+
+    /* Release held robust futexes and mark FUTEX_OWNER_DIED (EOWNERDEAD) */
+    exit_robust_list(p);
 
     /* Clear child_tid and wake any futex waiter (pthread_join!) */
     if (p->clear_child_tid && p->mm) {
@@ -554,10 +605,12 @@ void proc_kill_all_except(pid_t keep_pid) {
 
 /* ==================== POSIX Signals ==================== */
 
-int proc_send_signal(proc_t *p, int sig) {
+int proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid) {
     if (!p || sig < 1 || sig > NSIG) return -EINVAL;
     if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE) return -ESRCH;
     p->sig_pending |= (1ULL << (sig - 1));
+    p->sig_code[sig] = si_code;
+    p->sig_pid[sig]  = sender_pid;
     if (p->state == PROC_SLEEPING) {
         p->wait_chan = NULL;
         p->sleep_until_ns = 0;
@@ -566,27 +619,62 @@ int proc_send_signal(proc_t *p, int sig) {
     return 0;
 }
 
+int proc_send_signal(proc_t *p, int sig) {
+    pid_t spid = g_current ? g_current->tgid : 0;
+    return proc_send_signal_ex(p, sig, SI_USER, spid);
+}
+
+/* Exact Linux ABI siginfo_t (128 bytes) */
+typedef struct linux_siginfo {
+    int32_t  si_signo;   /* +0 */
+    int32_t  si_errno;   /* +4 */
+    int32_t  si_code;    /* +8 */
+    int32_t  _pad0;      /* +12 */
+    int32_t  si_pid;     /* +16 */
+    uint32_t si_uid;     /* +20 */
+    uint8_t  _pad1[104]; /* +24..127 */
+} linux_siginfo_t;
+
+/* Exact Linux ABI ucontext_t for RISC-V64 and LoongArch64.
+ * uc_mcontext starts at offset 176 (0xb0), so inside rt_sigframe (info[128] + uc)
+ * uc_mcontext is at sp + 304 — matching libgcc_s _Unwind_ForcedUnwind fallback! */
+typedef struct linux_ucontext {
+    uint64_t uc_flags;         /* +0 */
+    uint64_t uc_link;          /* +8 */
+    uint64_t uc_stack_sp;      /* +16 */
+    int32_t  uc_stack_flags;   /* +24 */
+    uint32_t _stack_pad;       /* +28 */
+    uint64_t uc_stack_size;    /* +32 */
+    uint64_t uc_sigmask[16];   /* +40..167 (128 bytes) */
+    uint64_t _mcontext_pad;    /* +168..175 (aligns mcontext to 176) */
+#if defined(ARCH_RISCV64)
+    uint64_t mc_gregs[32];     /* +176..431: [0]=pc, [1]=ra, [2]=sp, ..., [31]=t6 */
+    uint8_t  mc_fstate[528];   /* +432..959 -> total 960 bytes */
+#elif defined(ARCH_LOONGARCH64)
+    uint64_t mc_pc;            /* +176 */
+    uint64_t mc_gregs[32];     /* +184..439: [0]=zero, [1]=ra, [2]=tp, [3]=sp, ... */
+    uint32_t mc_flags;         /* +440 */
+    uint32_t _mc_pad;          /* +444 -> total 448 bytes */
+#endif
+} linux_ucontext_t;
+
+/* Linux rt_sigframe layout at sp (info @ +0, uc @ +128) followed by kernel metadata & trampoline */
 typedef struct sig_frame {
-    uint64_t    magic;
-    uint64_t    saved_mask;
-    trapframe_t saved_tf;
-    uint32_t    trampoline[4]; /* rt_sigreturn syscall instructions */
-    int32_t     siginfo_signo;
-    uint8_t     siginfo_pad[124];
-    /* Linux ucontext_t: uc_flags(8) + uc_link(8) + uc_stack(24) + uc_sigmask(128) + pad(8) = 176
-     * (Wait: glibc/musl sigset_t is 128 bytes on Linux, so 8+8+24+128 = 168; +8 pad for 16B mcontext align = 176)
-     * NOTE: On musl specifically, ucontext_t has:
-     *   unsigned long uc_flags; (8)
-     *   struct __ucontext *uc_link; (8)
-     *   stack_t uc_stack; (24)
-     *   sigset_t uc_sigmask; (128)
-     *   -> offset 168! On RV64/LA64, mcontext_t has 16-byte alignment (fregs/__int128), so offset = 176!
-     */
-    uint64_t    _align_pad;
-    uint8_t     ucontext_pad[176];
-    uint64_t    ucontext_pc;
-    uint64_t    ucontext_regs[32];
+    linux_siginfo_t  info;          /* +0 (128 bytes) */
+    linux_ucontext_t uc;            /* +128 (960B on RV64, 448B on LA64) */
+    uint32_t         trampoline[4]; /* 16-byte aligned rt_sigreturn stub */
+    uint64_t         magic;
+    trapframe_t      saved_tf;
 } sig_frame_t;
+
+_Static_assert(sizeof(linux_siginfo_t) == 128, "siginfo_t must be 128 bytes");
+_Static_assert(offsetof(sig_frame_t, uc) == 128, "rt_sigframe uc offset must be 128");
+#if defined(ARCH_RISCV64)
+_Static_assert(offsetof(sig_frame_t, uc.mc_gregs) == 304, "RV64 uc_mcontext must be at sp+304");
+#elif defined(ARCH_LOONGARCH64)
+_Static_assert(offsetof(sig_frame_t, uc.mc_pc) == 304, "LA64 mc_pc must be at sp+304");
+_Static_assert(offsetof(sig_frame_t, uc.mc_gregs) == 312, "LA64 mc_gregs must be at sp+312");
+#endif
 
 #define SIGFRAME_MAGIC 0x516F52614D452026ULL
 
@@ -603,6 +691,10 @@ void proc_check_signals(trapframe_t *tf) {
         uint64_t bit = 1ULL << (sig - 1);
         if (!(deliverable & bit)) continue;
         p->sig_pending &= ~bit;
+        int32_t scode = p->sig_code[sig];
+        pid_t   spid  = p->sig_pid[sig];
+        p->sig_code[sig] = 0;
+        p->sig_pid[sig]  = 0;
 
         if (sig == SIGKILL) {
             proc_exit(sig, true);
@@ -624,28 +716,27 @@ void proc_check_signals(trapframe_t *tf) {
             return;
         }
 
-        /* Deliver to user handler: push ucontext/sig_frame_t onto user stack */
+        /* Deliver to user handler: push exact Linux rt_sigframe onto user stack */
         vaddr_t usp = ALIGN_DOWN(tf_get_sp(tf) - sizeof(sig_frame_t) - 16, 16);
         sig_frame_t sf;
         memset(&sf, 0, sizeof(sf));
-        sf.magic = SIGFRAME_MAGIC;
-        sf.saved_mask = p->sig_mask;
+        sf.info.si_signo = sig;
+        sf.info.si_errno = 0;
+        sf.info.si_code  = scode;
+        sf.info.si_pid   = spid;
+        sf.info.si_uid   = 0;
+        sf.uc.uc_sigmask[0] = p->sig_mask;
+        sf.magic    = SIGFRAME_MAGIC;
         sf.saved_tf = *tf;
-        sf.siginfo_signo = sig;
-        /* Ensure ucontext_pad starts 16-byte aligned inside sig_frame_t! */
-        sf.ucontext_pc = tf_get_pc(tf);
 #if defined(ARCH_RISCV64)
-        for (int r = 1; r < 32; r++) sf.ucontext_regs[r - 1] = tf->regs[r];
-#elif defined(ARCH_LOONGARCH64)
-        for (int r = 0; r < 32; r++) sf.ucontext_regs[r] = tf->regs[r];
-#endif
-
-        /* Architecture-specific rt_sigreturn (nr = 139) trampoline */
-#if defined(ARCH_RISCV64)
+        sf.uc.mc_gregs[0] = tf->sepc;
+        for (int r = 1; r < 32; r++) sf.uc.mc_gregs[r] = tf->regs[r];
         /* addi a7, zero, 139 (0x08b00893); ecall (0x00000073) */
         sf.trampoline[0] = 0x08b00893U;
         sf.trampoline[1] = 0x00000073U;
 #elif defined(ARCH_LOONGARCH64)
+        sf.uc.mc_pc = tf->era;
+        for (int r = 0; r < 32; r++) sf.uc.mc_gregs[r] = tf->regs[r];
         /* ori $a7($r11), $zero, 139 (0x03822c0b); syscall 0 (0x002b0000) */
         sf.trampoline[0] = 0x03822c0bU;
         sf.trampoline[1] = 0x002b0000U;
@@ -656,10 +747,12 @@ void proc_check_signals(trapframe_t *tf) {
         }
 
         vaddr_t tramp_va = usp + offsetof(sig_frame_t, trampoline);
-        pte_t *pte = arch_mmu_walk(p->mm->pgtbl_pa, PAGE_ALIGN_DOWN(tramp_va), false);
-        if (pte && arch_pte_is_valid(*pte)) {
-            *pte = arch_make_pte(arch_pte_to_pa(*pte), arch_pte_to_flags(*pte) | PTE_FLAG_X);
-            arch_tlb_flush_va(tramp_va);
+        for (vaddr_t pg = PAGE_ALIGN_DOWN(tramp_va); pg <= PAGE_ALIGN_DOWN(tramp_va + 8); pg += PAGE_SIZE) {
+            pte_t *pte = arch_mmu_walk(p->mm->pgtbl_pa, pg, false);
+            if (pte && arch_pte_is_valid(*pte)) {
+                *pte = arch_make_pte(arch_pte_to_pa(*pte), arch_pte_to_flags(*pte) | PTE_FLAG_X);
+                arch_tlb_flush_va(pg);
+            }
         }
         p->sig_mask |= act->sa_mask;
         if (!(act->sa_flags & SA_NODEFER)) p->sig_mask |= bit;
@@ -668,8 +761,8 @@ void proc_check_signals(trapframe_t *tf) {
         tf_set_sp(tf, usp);
         tf_set_ra(tf, tramp_va);
         tf_set_arg(tf, 0, (uint64_t)sig);
-        tf_set_arg(tf, 1, usp + offsetof(sig_frame_t, siginfo_signo));
-        tf_set_arg(tf, 2, usp + offsetof(sig_frame_t, ucontext_pad));
+        tf_set_arg(tf, 1, usp + offsetof(sig_frame_t, info));
+        tf_set_arg(tf, 2, usp + offsetof(sig_frame_t, uc));
         tf_set_pc(tf, act->sa_handler);
         arch_icache_flush();
         return;
@@ -684,14 +777,18 @@ int64_t proc_sigreturn(trapframe_t *tf) {
     if (copy_from_user(&sf, usp, sizeof(sf)) < 0 || sf.magic != SIGFRAME_MAGIC) {
         return -EFAULT;
     }
-    p->sig_mask = sf.saved_mask;
+    p->sig_mask = sf.uc.uc_sigmask[0] & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     uint64_t ksp = tf->kernel_sp;
     *tf = sf.saved_tf;
     tf->kernel_sp = ksp;
-    /* Honor handler's modification to ucontext PC or regs (used by musl pthread_cancel!) */
-    if (sf.ucontext_pc != tf_get_pc(&sf.saved_tf)) {
-        tf_set_pc(tf, sf.ucontext_pc);
-    }
+    /* Restore full mcontext so handler/unwinder modifications to PC & GPRs take effect */
+#if defined(ARCH_RISCV64)
+    tf->sepc = sf.uc.mc_gregs[0];
+    for (int r = 1; r < 32; r++) tf->regs[r] = sf.uc.mc_gregs[r];
+#elif defined(ARCH_LOONGARCH64)
+    tf->era = sf.uc.mc_pc;
+    for (int r = 1; r < 32; r++) tf->regs[r] = sf.uc.mc_gregs[r];
+#endif
     return (int64_t)tf_get_ret(tf);
 }
 
@@ -732,8 +829,8 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
             if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
             uint64_t t = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
             if (cmd == FUTEX_WAIT_BITSET) {
-                /* CLOCK_REALTIME vs MONOTONIC heuristic: values > 10^18 ns are epoch realtime */
-                uint64_t now = (t > 1000000000000000000ULL)
+                bool is_rt = ((op & 256) != 0) || (t > 1000000000000000000ULL);
+                uint64_t now = is_rt
                     ? (arch_rtc_epoch_sec() * 1000000000ULL + (arch_time_ns() % 1000000000ULL))
                     : arch_time_ns();
                 timeout_ns = (t > now) ? (t - now) : 1;
@@ -741,6 +838,7 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
                 timeout_ns = t ? t : 1;
             }
         }
+        if (p->sig_pending & ((1ULL << (SIGKILL - 1)) | ~p->sig_mask)) return -EINTR;
         void *ch = futex_chan(p->mm, uaddr);
         uint64_t start = arch_time_ns();
         sched_sleep(ch, timeout_ns);

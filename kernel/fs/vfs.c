@@ -460,6 +460,7 @@ ssize_t file_write(file_t *f, const void *buf, size_t len) {
         return ksocket_write(f->sock, buf, len);
     }
     if (!f->vn || !f->vn->ops || !f->vn->ops->write) return -EINVAL;
+    if (S_ISDIR(f->vn->mode)) return -EISDIR;
     if (f->flags & O_APPEND) {
         f->offset = f->vn->size;
     }

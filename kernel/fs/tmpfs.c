@@ -261,3 +261,9 @@ static const vnode_ops_t tmpfs_ops = {
 vnode_t *tmpfs_create_root(void) {
     return tmpfs_new_node(S_IFDIR | 0777, NULL);
 }
+
+vnode_t *tmpfs_create_unlinked(mode_t mode) {
+    vnode_t *vn = tmpfs_new_node(S_IFREG | (mode & 07777), NULL);
+    if (vn) vn->nlink = 0;
+    return vn;
+}

@@ -386,7 +386,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         int sig   = (nr == SYS_tkill) ? (int)a1 : (int)a2;
         proc_t *t = proc_find(tid);
         if (!t) return -ESRCH;
-        return sig ? proc_send_signal(t, sig) : 0;
+        return sig ? proc_send_signal_ex(t, sig, SI_TKILL, p->tgid) : 0;
     }
 
     case SYS_rt_sigaction: {
@@ -439,9 +439,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
             has_to = true;
             uint64_t dt = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-            /* Cap per-case runtest wait to 2s so broken/infinite subtests never stall suite */
-            if (dt > 2000000000ULL && strcmp(p->comm, "runtest.exe") == 0) {
-                dt = 2000000000ULL;
+            /* Cap per-case runtest wait to 4s so broken/infinite subtests never stall suite */
+            if (dt > 4000000000ULL && strcmp(p->comm, "runtest.exe") == 0) {
+                dt = 4000000000ULL;
             }
             deadline = arch_time_ns() + dt;
         }

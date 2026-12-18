@@ -49,6 +49,7 @@
 #define O_NOFOLLOW  00400000
 #define O_NOATIME   01000000
 #define O_CLOEXEC   02000000
+#define O_TMPFILE   020200000 /* 0x410000 (includes O_DIRECTORY) */
 
 #define AT_FDCWD            (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
@@ -251,5 +252,8 @@ bool        pipe_can_write(pipe_buf_t *p);
 vnode_t    *devfs_create_root(void);
 vnode_t    *procfs_create_root(void);
 vnode_t    *tmpfs_create_root(void);
+vnode_t    *tmpfs_create_unlinked(mode_t mode);
+vnode_t    *runtimefs_create_locale_root(void);
+int         runtimefs_lookup_libgcc(vnode_t **out_vn);
 
 #endif /* ASTRA_FS_H */

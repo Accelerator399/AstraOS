@@ -83,6 +83,14 @@ static int smart_vfs_lookup(const char *base, const char *path, bool follow_last
             /* Also check current directory (e.g. dlopen_dso.so in /musl or /glibc) */
             ksnprintf(alt, sizeof(alt), "%s/%s", is_glibc ? "/glibc" : "/musl", fname);
             if (vfs_lookup_path("/", alt, follow_last, out_vn, resolved_path) == 0) return 0;
+
+            /* Built-in runtime fallback for libgcc_s.so.1 (glibc pthread_cancel / unwind) */
+            if (strcmp(fname, "libgcc_s.so.1") == 0) {
+                if (runtimefs_lookup_libgcc(out_vn) == 0) {
+                    if (resolved_path) strcpy(resolved_path, "/lib/libgcc_s.so.1");
+                    return 0;
+                }
+            }
         }
     }
 
@@ -182,38 +190,49 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 
         vnode_t *vn = NULL;
         char resolved[MAX_PATH];
-        bool follow = !(flags & O_NOFOLLOW);
-        rc = smart_vfs_lookup(base, path, follow, &vn, resolved);
-
-        if (rc == 0) {
-            if ((flags & O_CREAT) && (flags & O_EXCL)) {
-                vnode_unref(vn);
-                return -EEXIST;
-            }
-            if ((flags & O_DIRECTORY) && !S_ISDIR(vn->mode)) {
-                vnode_unref(vn);
-                return -ENOTDIR;
-            }
-            if ((flags & O_TRUNC) && S_ISREG(vn->mode) && vn->ops && vn->ops->truncate) {
-                vn->ops->truncate(vn, 0);
-            }
-        } else if (rc == -ENOENT && (flags & O_CREAT)) {
-            vnode_t *parent = NULL;
-            char leaf[MAX_NAME + 1];
-            char pdir[MAX_PATH];
-            rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
+        if ((flags & O_TMPFILE) == O_TMPFILE) {
+            vnode_t *dir = NULL;
+            rc = smart_vfs_lookup(base, path, true, &dir, resolved);
             if (rc < 0) return rc;
-            if (!parent->ops || !parent->ops->create) {
-                vnode_unref(parent);
-                return -EROFS;
-            }
-            rc = parent->ops->create(parent, leaf, (mode & ~p->umask) & 0777, &vn);
-            vnode_unref(parent);
-            if (rc < 0) return rc;
-            if (strcmp(pdir, "/") == 0) ksnprintf(resolved, sizeof(resolved), "/%s", leaf);
-            else ksnprintf(resolved, sizeof(resolved), "%s/%s", pdir, leaf);
+            if (!S_ISDIR(dir->mode)) { vnode_unref(dir); return -ENOTDIR; }
+            vnode_unref(dir);
+            vn = tmpfs_create_unlinked((mode & ~p->umask) & 0777);
+            if (!vn) return -ENOMEM;
+            strcpy(resolved, "/tmp/(unlinked)");
         } else {
-            return rc;
+            bool follow = !(flags & O_NOFOLLOW);
+            rc = smart_vfs_lookup(base, path, follow, &vn, resolved);
+
+            if (rc == 0) {
+                if ((flags & O_CREAT) && (flags & O_EXCL)) {
+                    vnode_unref(vn);
+                    return -EEXIST;
+                }
+                if ((flags & O_DIRECTORY) && !S_ISDIR(vn->mode)) {
+                    vnode_unref(vn);
+                    return -ENOTDIR;
+                }
+                if ((flags & O_TRUNC) && S_ISREG(vn->mode) && vn->ops && vn->ops->truncate) {
+                    vn->ops->truncate(vn, 0);
+                }
+            } else if (rc == -ENOENT && (flags & O_CREAT)) {
+                vnode_t *parent = NULL;
+                char leaf[MAX_NAME + 1];
+                char pdir[MAX_PATH];
+                rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
+                if (rc < 0) return rc;
+                if (!parent->ops || !parent->ops->create) {
+                    vnode_unref(parent);
+                    return -EROFS;
+                }
+                rc = parent->ops->create(parent, leaf, (mode & ~p->umask) & 0777, &vn);
+                vnode_unref(parent);
+                if (rc < 0) return rc;
+                if (strcmp(pdir, "/") == 0) ksnprintf(resolved, sizeof(resolved), "/%s", leaf);
+                else ksnprintf(resolved, sizeof(resolved), "%s/%s", pdir, leaf);
+            } else {
+                return rc;
+            }
         }
 
         file_t *f = file_alloc();
@@ -895,10 +914,25 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         }
     }
 
-    case SYS_statfs:
+    case SYS_statfs: {
+        char path[MAX_PATH];
+        struct linux_statfs sf;
+        ext4_statfs(&sf);
+        if (copy_str_from_user(path, a0, sizeof(path)) == 0) {
+            if (strncmp(path, "/dev/shm", 8) == 0 || strncmp(path, "/tmp", 4) == 0) {
+                sf.f_type = 0x01021994; /* TMPFS_MAGIC (required by glibc shm_open) */
+            }
+        }
+        if (copy_to_user(a1, &sf, sizeof(sf)) < 0) return -EFAULT;
+        return 0;
+    }
     case SYS_fstatfs: {
         struct linux_statfs sf;
         ext4_statfs(&sf);
+        file_t *f = fd_get(p->fdt, (int)a0);
+        if (f && (strncmp(f->path, "/dev/shm", 8) == 0 || strncmp(f->path, "/tmp", 4) == 0)) {
+            sf.f_type = 0x01021994; /* TMPFS_MAGIC */
+        }
         if (copy_to_user(a1, &sf, sizeof(sf)) < 0) return -EFAULT;
         return 0;
     }

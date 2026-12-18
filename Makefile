@@ -33,6 +33,7 @@ CORE_SRCS := \
 	kernel/fs/devfs.c \
 	kernel/fs/procfs.c \
 	kernel/fs/tmpfs.c \
+	kernel/fs/runtimefs.c \
 	kernel/proc/proc.c \
 	kernel/proc/sched.c \
 	kernel/proc/elf.c \
@@ -49,10 +50,12 @@ LA_ARCH_S := arch/loongarch64/entry.S
 LA_ARCH_C := arch/loongarch64/arch.c arch/loongarch64/virtio_pci.c
 
 RV_OBJS := $(patsubst %.S,$(BUILD)/rv/%.o,$(RV_ARCH_S)) \
-           $(patsubst %.c,$(BUILD)/rv/%.o,$(RV_ARCH_C) $(CORE_SRCS))
+           $(patsubst %.c,$(BUILD)/rv/%.o,$(RV_ARCH_C) $(CORE_SRCS)) \
+           $(BUILD)/rv/runtime_data.o
 
 LA_OBJS := $(patsubst %.S,$(BUILD)/la/%.o,$(LA_ARCH_S)) \
-           $(patsubst %.c,$(BUILD)/la/%.o,$(LA_ARCH_C) $(CORE_SRCS))
+           $(patsubst %.c,$(BUILD)/la/%.o,$(LA_ARCH_C) $(CORE_SRCS)) \
+           $(BUILD)/la/runtime_data.o
 
 .PHONY: all clean rv la
 
@@ -69,6 +72,13 @@ $(BUILD)/rv/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(RV_CROSS)gcc $(RV_CFLAGS) -c $< -o $@
 
+$(BUILD)/rv/runtime_data.c: scripts/gen-runtime.py
+	@mkdir -p $(dir $@)
+	python3 scripts/gen-runtime.py $(RV_CROSS) $@
+
+$(BUILD)/rv/runtime_data.o: $(BUILD)/rv/runtime_data.c
+	$(RV_CROSS)gcc $(RV_CFLAGS) -c $< -o $@
+
 kernel-rv: $(RV_OBJS) arch/riscv64/linker.ld
 	$(RV_CROSS)ld $(LDFLAGS) -T arch/riscv64/linker.ld -o $@ $(RV_OBJS)
 
@@ -78,6 +88,13 @@ $(BUILD)/la/%.o: %.S
 
 $(BUILD)/la/%.o: %.c
 	@mkdir -p $(dir $@)
+	$(LA_CROSS)gcc $(LA_CFLAGS) -c $< -o $@
+
+$(BUILD)/la/runtime_data.c: scripts/gen-runtime.py
+	@mkdir -p $(dir $@)
+	python3 scripts/gen-runtime.py $(LA_CROSS) $@
+
+$(BUILD)/la/runtime_data.o: $(BUILD)/la/runtime_data.c
 	$(LA_CROSS)gcc $(LA_CFLAGS) -c $< -o $@
 
 kernel-la: $(LA_OBJS) arch/loongarch64/linker.ld

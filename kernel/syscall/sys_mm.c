@@ -96,6 +96,14 @@ static int64_t do_shmctl(int32_t shmid, int cmd, vaddr_t buf) {
     return 0;
 }
 
+static size_t mm_total_mapped(mm_struct_t *mm) {
+    size_t total = 0;
+    for (vma_t *v = mm->vmas; v; v = v->next) {
+        total += (size_t)(v->end - v->start);
+    }
+    return total;
+}
+
 int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t a3, uint64_t a4, uint64_t a5, bool *handled) {
     proc_t *p = proc_current();
@@ -115,6 +123,11 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         vaddr_t old_end = PAGE_ALIGN_UP(mm->brk_cur);
         vaddr_t new_end = PAGE_ALIGN_UP(req);
         if (new_end > old_end) {
+            size_t grow = (size_t)(new_end - old_end);
+            if ((size_t)(new_end - mm->brk_start) > p->rlimits[2].rlim_cur ||
+                mm_total_mapped(mm) + grow > p->rlimits[9].rlim_cur) {
+                return (int64_t)mm->brk_cur;
+            }
             /* Expand heap VMA lazily (zero-pages faulted on demand) */
             vma_t *heap = mm_find_vma(mm, mm->brk_start);
             if (heap && heap->end == old_end) {
@@ -143,6 +156,9 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 
         if (len == 0 || (off & (PAGE_SIZE - 1)) != 0) return -EINVAL;
         size_t alen = PAGE_ALIGN_UP(len);
+        if (!(flags & VMA_MAP_FIXED) && mm_total_mapped(mm) + alen > p->rlimits[9].rlim_cur) {
+            return -ENOMEM;
+        }
 
         vnode_t *vn = NULL;
         if (!(flags & VMA_MAP_ANONYMOUS)) {
@@ -193,6 +209,9 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (new_len <= old_len) {
             if (new_len < old_len) mm_remove_range(mm, old_addr + new_len, old_addr + old_len);
             return (int64_t)old_addr;
+        }
+        if (mm_total_mapped(mm) + (new_len - old_len) > p->rlimits[9].rlim_cur) {
+            return -ENOMEM;
         }
         vma_t *old_v = mm_find_vma(mm, old_addr);
         if (!old_v) return -EFAULT;

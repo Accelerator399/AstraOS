@@ -191,6 +191,10 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     vfs_mount("/dev", "devtmpfs", dev_root);
     vnode_unref(dev_root);
 
+    vnode_t *shm_root = tmpfs_create_root();
+    vfs_mount("/dev/shm", "tmpfs", shm_root);
+    vnode_unref(shm_root);
+
     vnode_t *proc_root = procfs_create_root();
     vfs_mount("/proc", "proc", proc_root);
     vnode_unref(proc_root);
@@ -202,6 +206,11 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     vnode_t *vartmp_root = tmpfs_create_root();
     vfs_mount("/var/tmp", "tmpfs", vartmp_root);
     vnode_unref(vartmp_root);
+
+    vnode_t *loc_root = runtimefs_create_locale_root();
+    vfs_mount("/usr/lib/locale", "tmpfs", loc_root);
+    vfs_mount("/usr/lib64/locale", "tmpfs", loc_root);
+    vnode_unref(loc_root);
 
     /* 5. Initialize Process Subsystem & EEVDF Scheduler */
     sched_init();
