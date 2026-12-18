@@ -218,6 +218,28 @@ void sched_run(void) {
         wakeup_timers(arch_time_ns());
         proc_t *next = pick_next_eevdf();
         if (!next) {
+            /* Dynamic one-shot high-resolution wakeup timer for sleeping tasks */
+            uint64_t now = arch_time_ns();
+            uint64_t earliest = 0;
+            for (int i = 0; i < MAX_PROCS; i++) {
+                proc_t *p = &g_procs[i];
+                if (p->state == PROC_SLEEPING && p->sleep_until_ns) {
+                    if (earliest == 0 || p->sleep_until_ns < earliest) {
+                        earliest = p->sleep_until_ns;
+                    }
+                }
+                if (p->state != PROC_UNUSED && p->state != PROC_ZOMBIE && p->itimer_real_expire_ns) {
+                    if (earliest == 0 || p->itimer_real_expire_ns < earliest) {
+                        earliest = p->itimer_real_expire_ns;
+                    }
+                }
+            }
+            if (earliest > 0) {
+                uint64_t delta = (earliest > now) ? (earliest - now) : 50000ULL;
+                if (delta < 50000ULL) delta = 50000ULL;       /* 50 us floor */
+                if (delta > 1000000ULL) delta = 1000000ULL;   /* 1 ms ceiling */
+                arch_timer_set_next(delta);
+            }
             /* No runnable process right now: enable interrupts and wait for timer tick */
             arch_enable_irq();
 #if defined(ARCH_RISCV64)

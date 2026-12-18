@@ -63,7 +63,7 @@
 
 #define MAX_PATH 512
 #define MAX_NAME 255
-#define MAX_FD   128
+#define MAX_FD   512
 
 /* Linux generic asm-generic/stat.h (used by both RV64 and LA64) */
 struct kstat {
@@ -184,12 +184,15 @@ typedef struct vnode {
     void              *fs_data;
 } vnode_t;
 
-#define FILE_TYPE_VNODE  0
-#define FILE_TYPE_PIPE   1
-#define FILE_TYPE_SOCKET 2
+#define FILE_TYPE_VNODE   0
+#define FILE_TYPE_PIPE    1
+#define FILE_TYPE_SOCKET  2
+#define FILE_TYPE_EPOLL   3
+#define FILE_TYPE_EVENTFD 4
 
 typedef struct pipe_buf pipe_buf_t;
 typedef struct ksocket  ksocket_t;
+typedef struct kepoll   kepoll_t;
 
 typedef struct file {
     uint32_t    type;
@@ -200,6 +203,8 @@ typedef struct file {
     pipe_buf_t *pipe;
     bool        pipe_is_write;
     ksocket_t  *sock;
+    kepoll_t   *epoll;
+    uint64_t    eventfd_val;
     char        path[MAX_PATH];
 } file_t;
 
@@ -254,6 +259,8 @@ vnode_t    *procfs_create_root(void);
 vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);
 vnode_t    *runtimefs_create_locale_root(void);
+vnode_t    *runtimefs_create_etc_root(void);
 int         runtimefs_lookup_libgcc(vnode_t **out_vn);
+int         runtimefs_lookup_sched_compat(vnode_t **out_vn);
 
 #endif /* ASTRA_FS_H */

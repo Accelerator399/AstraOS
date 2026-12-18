@@ -64,11 +64,13 @@ all: kernel-rv kernel-la
 rv: kernel-rv
 la: kernel-la
 
-$(BUILD)/rv/%.o: %.S
+HDRS := $(wildcard include/*.h)
+
+$(BUILD)/rv/%.o: %.S $(HDRS)
 	@mkdir -p $(dir $@)
 	$(RV_CROSS)gcc $(RV_ASFLAGS) -c $< -o $@
 
-$(BUILD)/rv/%.o: %.c
+$(BUILD)/rv/%.o: %.c $(HDRS)
 	@mkdir -p $(dir $@)
 	$(RV_CROSS)gcc $(RV_CFLAGS) -c $< -o $@
 
@@ -82,11 +84,11 @@ $(BUILD)/rv/runtime_data.o: $(BUILD)/rv/runtime_data.c
 kernel-rv: $(RV_OBJS) arch/riscv64/linker.ld
 	$(RV_CROSS)ld $(LDFLAGS) -T arch/riscv64/linker.ld -o $@ $(RV_OBJS)
 
-$(BUILD)/la/%.o: %.S
+$(BUILD)/la/%.o: %.S $(HDRS)
 	@mkdir -p $(dir $@)
 	$(LA_CROSS)gcc $(LA_ASFLAGS) -c $< -o $@
 
-$(BUILD)/la/%.o: %.c
+$(BUILD)/la/%.o: %.c $(HDRS)
 	@mkdir -p $(dir $@)
 	$(LA_CROSS)gcc $(LA_CFLAGS) -c $< -o $@
 

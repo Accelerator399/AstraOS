@@ -14,7 +14,7 @@ extern void rv_trap_vector(void);
 #define GOLDFISH_RTC_PA  0x101000ULL
 #define SIFIVE_TEST_PA   0x100000ULL
 #define RV_TIMEBASE_HZ   10000000ULL   /* 10 MHz on QEMU virt */
-#define TICK_INTERVAL_NS 5000000ULL    /* 5 ms scheduler tick (200 Hz) */
+#define TICK_INTERVAL_NS 1000000ULL    /* 1 ms high-res tick (1000 Hz) */
 
 /* Sv39 PTE bits */
 #define RV_PTE_V    (1ULL << 0)
@@ -348,18 +348,23 @@ void rv_trap_handler(trapframe_t *tf) {
             }
         }
         if (from_user && g_current) {
-            kprintf("[RV64] SIGSEGV pid=%d (%s) scause=%lu stval=%p sepc=%p\n",
-                    g_current->pid, g_current->comm, code, (void *)tf->stval, (void *)tf->sepc);
-            proc_send_signal(g_current, SIGSEGV);
+            if (g_current->sig_actions[SIGSEGV].sa_handler == SIG_DFL) {
+                kprintf("[RV64] SIGSEGV pid=%d (%s) scause=%lu stval=%p sepc=%p\n",
+                        g_current->pid, g_current->comm, code, (void *)tf->stval, (void *)tf->sepc);
+            }
+            proc_send_signal_addr(g_current, SIGSEGV, 1 /* SEGV_MAPERR/ACCERR */, tf->stval);
             proc_check_signals(tf);
             return;
         }
     }
 
     if (from_user && g_current) {
-        kprintf("[RV64] User exception pid=%d (%s) scause=%lu stval=%p sepc=%p\n",
-                g_current->pid, g_current->comm, code, (void *)tf->stval, (void *)tf->sepc);
-        proc_send_signal(g_current, (code == 2) ? SIGILL : SIGBUS);
+        int s = (code == 2) ? SIGILL : SIGBUS;
+        if (g_current->sig_actions[s].sa_handler == SIG_DFL) {
+            kprintf("[RV64] User exception pid=%d (%s) scause=%lu stval=%p sepc=%p\n",
+                    g_current->pid, g_current->comm, code, (void *)tf->stval, (void *)tf->sepc);
+        }
+        proc_send_signal_addr(g_current, s, 1, tf->stval);
         proc_check_signals(tf);
         return;
     }

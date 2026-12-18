@@ -328,6 +328,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
 
     if (is_write && !(vma->prot & VMA_PROT_WRITE)) return -EACCES;
     if (is_exec  && !(vma->prot & VMA_PROT_EXEC))  return -EACCES;
+    if (!is_write && !is_exec && !(vma->prot & VMA_PROT_READ)) return -EACCES;
 
     pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, page_va, true);
     if (!pte) return -ENOMEM;

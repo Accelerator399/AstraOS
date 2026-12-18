@@ -13,7 +13,7 @@ extern void la_trap_vector(void);
 #define LA_UART0_PA      0x1FE001E0ULL
 #define LA_GED_POWER_PA  0x100E001CULL
 #define LA_LS7A_RTC_PA   0x100D0100ULL
-#define TICK_INTERVAL_NS 5000000ULL  /* 5 ms tick */
+#define TICK_INTERVAL_NS 1000000ULL  /* 1 ms high-res tick (1000 Hz) */
 
 /* LoongArch64 PTE bits (for hardware LDPTE) */
 #define LA_PTE_V    (1ULL << 0)
@@ -393,19 +393,24 @@ void la_trap_handler(trapframe_t *tf) {
             }
         }
         if (from_user && g_current) {
-            kprintf("[LA64] SIGSEGV pid=%d (%s) ecode=0x%x badv=%p era=%p ra=%p sp=%p\n",
-                    g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era,
-                    (void *)tf->regs[1], (void *)tf->regs[3]);
-            proc_send_signal(g_current, SIGSEGV);
+            if (g_current->sig_actions[SIGSEGV].sa_handler == SIG_DFL) {
+                kprintf("[LA64] SIGSEGV pid=%d (%s) ecode=0x%x badv=%p era=%p ra=%p sp=%p\n",
+                        g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era,
+                        (void *)tf->regs[1], (void *)tf->regs[3]);
+            }
+            proc_send_signal_addr(g_current, SIGSEGV, 1, tf->badv);
             proc_check_signals(tf);
             return;
         }
     }
 
     if (from_user && g_current) {
-        kprintf("[LA64] User exception pid=%d (%s) ecode=0x%x badv=%p era=%p\n",
-                g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era);
-        proc_send_signal(g_current, (ecode == 0xD) ? SIGILL : SIGBUS);
+        int s = (ecode == 0xD) ? SIGILL : SIGBUS;
+        if (g_current->sig_actions[s].sa_handler == SIG_DFL) {
+            kprintf("[LA64] User exception pid=%d (%s) ecode=0x%x badv=%p era=%p\n",
+                    g_current->pid, g_current->comm, ecode, (void *)tf->badv, (void *)tf->era);
+        }
+        proc_send_signal_addr(g_current, s, 1, tf->badv);
         proc_check_signals(tf);
         return;
     }

@@ -611,6 +611,22 @@ int proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid) {
     p->sig_pending |= (1ULL << (sig - 1));
     p->sig_code[sig] = si_code;
     p->sig_pid[sig]  = sender_pid;
+    p->sig_addr[sig] = 0;
+    if (p->state == PROC_SLEEPING) {
+        p->wait_chan = NULL;
+        p->sleep_until_ns = 0;
+        sched_enqueue(p);
+    }
+    return 0;
+}
+
+int proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr) {
+    if (!p || sig < 1 || sig > NSIG) return -EINVAL;
+    if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE) return -ESRCH;
+    p->sig_pending |= (1ULL << (sig - 1));
+    p->sig_code[sig] = si_code;
+    p->sig_pid[sig]  = 0;
+    p->sig_addr[sig] = addr;
     if (p->state == PROC_SLEEPING) {
         p->wait_chan = NULL;
         p->sleep_until_ns = 0;
@@ -630,8 +646,13 @@ typedef struct linux_siginfo {
     int32_t  si_errno;   /* +4 */
     int32_t  si_code;    /* +8 */
     int32_t  _pad0;      /* +12 */
-    int32_t  si_pid;     /* +16 */
-    uint32_t si_uid;     /* +20 */
+    union {
+        struct {
+            int32_t  si_pid; /* +16 */
+            uint32_t si_uid; /* +20 */
+        };
+        uint64_t si_addr;    /* +16 (fault address for SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP) */
+    };
     uint8_t  _pad1[104]; /* +24..127 */
 } linux_siginfo_t;
 
@@ -691,10 +712,12 @@ void proc_check_signals(trapframe_t *tf) {
         uint64_t bit = 1ULL << (sig - 1);
         if (!(deliverable & bit)) continue;
         p->sig_pending &= ~bit;
-        int32_t scode = p->sig_code[sig];
-        pid_t   spid  = p->sig_pid[sig];
+        int32_t  scode = p->sig_code[sig];
+        pid_t    spid  = p->sig_pid[sig];
+        uint64_t saddr = p->sig_addr[sig];
         p->sig_code[sig] = 0;
         p->sig_pid[sig]  = 0;
+        p->sig_addr[sig] = 0;
 
         if (sig == SIGKILL) {
             proc_exit(sig, true);
@@ -723,8 +746,12 @@ void proc_check_signals(trapframe_t *tf) {
         sf.info.si_signo = sig;
         sf.info.si_errno = 0;
         sf.info.si_code  = scode;
-        sf.info.si_pid   = spid;
-        sf.info.si_uid   = 0;
+        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) {
+            sf.info.si_addr = saddr;
+        } else {
+            sf.info.si_pid   = spid;
+            sf.info.si_uid   = 0;
+        }
         sf.uc.uc_sigmask[0] = p->sig_mask;
         sf.magic    = SIGFRAME_MAGIC;
         sf.saved_tf = *tf;

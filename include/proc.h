@@ -6,8 +6,8 @@
 #include "mm.h"
 #include "fs.h"
 
-#define MAX_PROCS     128
-#define KSTACK_SIZE   (32 * 1024) /* 32 KiB kernel stack per task (plenty for deep FS/ELF/syscalls) */
+#define MAX_PROCS     512
+#define KSTACK_SIZE   (24 * 1024) /* 24 KiB kernel stack per task */
 #define NSIG          64
 
 typedef enum proc_state {
@@ -109,6 +109,7 @@ typedef struct proc {
     ksigaction_t sig_actions[NSIG + 1];
     int32_t      sig_code[NSIG + 1];
     pid_t        sig_pid[NSIG + 1];
+    uint64_t     sig_addr[NSIG + 1];
     uint64_t     itimer_real_expire_ns;
     uint64_t     itimer_real_interval_ns;
 
@@ -147,6 +148,7 @@ void    proc_kill_all_except(pid_t keep_pid);
 /* Signals */
 int     proc_send_signal(proc_t *p, int sig);
 int     proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid);
+int     proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr);
 void    proc_check_signals(trapframe_t *tf);
 int64_t proc_sigreturn(trapframe_t *tf);
 

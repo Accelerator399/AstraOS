@@ -186,5 +186,6 @@ ssize_t ksocket_write(ksocket_t *s, const void *buf, size_t len);
 void    ksocket_close(ksocket_t *s);
 bool    ksocket_can_read(ksocket_t *s);
 bool    ksocket_can_write(ksocket_t *s);
+void    ksocket_set_nonblock(ksocket_t *s, bool nonblock);
 
 #endif /* ASTRA_SYSCALL_H */

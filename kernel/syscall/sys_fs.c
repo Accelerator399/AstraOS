@@ -850,7 +850,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         }
         for (;;) {
             int ready = 0;
-            for (size_t i = 0; i < nfds && i < 128; i++) {
+            for (size_t i = 0; i < nfds && i < MAX_FD; i++) {
                 struct pollfd pfd;
                 if (copy_from_user(&pfd, a0 + i * sizeof(pfd), sizeof(pfd)) < 0) return -EFAULT;
                 pfd.revents = 0;
@@ -876,11 +876,19 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 
     case SYS_pselect6: {
         int nfds = (int)a0;
-        if (nfds < 0 || nfds > MAX_FD) nfds = MAX_FD;
-        uint64_t rmask[2] = {0, 0}, wmask[2] = {0, 0}, emask[2] = {0, 0};
-        if (a1 && copy_from_user(rmask, a1, sizeof(rmask)) < 0) return -EFAULT;
-        if (a2 && copy_from_user(wmask, a2, sizeof(wmask)) < 0) return -EFAULT;
-        if (a3 && copy_from_user(emask, a3, sizeof(emask)) < 0) return -EFAULT;
+        if (nfds < 0) return -EINVAL;
+        if (nfds > MAX_FD) nfds = MAX_FD;
+        uint64_t rmask[MAX_FD / 64];
+        uint64_t wmask[MAX_FD / 64];
+        uint64_t emask[MAX_FD / 64];
+        memset(rmask, 0, sizeof(rmask));
+        memset(wmask, 0, sizeof(wmask));
+        memset(emask, 0, sizeof(emask));
+        size_t mask_bytes = (size_t)((nfds + 7) / 8);
+        if (mask_bytes > sizeof(rmask)) mask_bytes = sizeof(rmask);
+        if (a1 && mask_bytes && copy_from_user(rmask, a1, mask_bytes) < 0) return -EFAULT;
+        if (a2 && mask_bytes && copy_from_user(wmask, a2, mask_bytes) < 0) return -EFAULT;
+        if (a3 && mask_bytes && copy_from_user(emask, a3, mask_bytes) < 0) return -EFAULT;
 
         bool has_to = false;
         uint64_t deadline = 0;
@@ -891,7 +899,12 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             deadline = arch_time_ns() + (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
         }
         for (;;) {
-            uint64_t or_m[2] = {0, 0}, ow_m[2] = {0, 0}, oe_m[2] = {0, 0};
+            uint64_t or_m[MAX_FD / 64];
+            uint64_t ow_m[MAX_FD / 64];
+            uint64_t oe_m[MAX_FD / 64];
+            memset(or_m, 0, sizeof(or_m));
+            memset(ow_m, 0, sizeof(ow_m));
+            memset(oe_m, 0, sizeof(oe_m));
             int ready = 0;
             for (int fd = 0; fd < nfds; fd++) {
                 int w = fd / 64, b = fd % 64;
@@ -904,9 +917,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 if (want_w && file_ready_write(f)) { ow_m[w] |= (1ULL << b); ready++; }
             }
             if (ready > 0 || (has_to && arch_time_ns() >= deadline)) {
-                if (a1) copy_to_user(a1, or_m, sizeof(or_m));
-                if (a2) copy_to_user(a2, ow_m, sizeof(ow_m));
-                if (a3) copy_to_user(a3, oe_m, sizeof(oe_m));
+                if (a1 && mask_bytes) copy_to_user(a1, or_m, mask_bytes);
+                if (a2 && mask_bytes) copy_to_user(a2, ow_m, mask_bytes);
+                if (a3 && mask_bytes) copy_to_user(a3, oe_m, mask_bytes);
                 return ready;
             }
             if (p->sig_pending & ~p->sig_mask) return -EINTR;
