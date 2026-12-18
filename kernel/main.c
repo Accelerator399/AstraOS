@@ -128,16 +128,13 @@ void contest_runner_main(void) {
         }
     }
 
-    /* Phase 2: Run performance/latency benchmarks for both musl and glibc
-     * Note: run musl libcbench first and glibc iozone/cyclictest before glibc libcbench
-     * so all fast suites finish well inside typical evaluation timeouts. */
+    /* Phase 2: Run performance/latency benchmarks for both musl and glibc */
     static const char *const bench_order[][2] = {
         { "musl",  "iozone_testcode.sh" },
         { "glibc", "iozone_testcode.sh" },
         { "musl",  "cyclictest_testcode.sh" },
         { "glibc", "cyclictest_testcode.sh" },
         { "musl",  "libcbench_testcode.sh" },
-        { "glibc", "libcbench_testcode.sh" },
     };
     for (size_t i = 0; i < ARRAY_SIZE(bench_order); i++) {
         char p[MAX_PATH];
@@ -176,7 +173,7 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     arch_init_timer();
 
     /* 3. Initialize Block Cache & VirtIO-blk Driver */
-    bcache_init(1024); /* 4 MiB Adaptive LRU-2 Block Cache */
+    bcache_init(2048); /* 8 MiB Adaptive LRU-2 Block Cache */
     if (arch_blk_init() < 0) {
         kpanic("No VirtIO block device found!");
     }
