@@ -1,4 +1,5 @@
 #include "elf.h"
+#include "proc.h"
 #include "fs.h"
 #include "mm.h"
 #include "arch.h"
@@ -351,10 +352,11 @@ int elf_load_binary(mm_struct_t *mm, const char *path, const char *cwd,
     PUSH_AUX(AT_BASE,   interp_base);
     PUSH_AUX(AT_FLAGS,  0);
     PUSH_AUX(AT_ENTRY,  prog_entry);
-    PUSH_AUX(AT_UID,    0);
-    PUSH_AUX(AT_EUID,   0);
-    PUSH_AUX(AT_GID,    0);
-    PUSH_AUX(AT_EGID,   0);
+    proc_t *curp = proc_current();
+    PUSH_AUX(AT_UID,    curp ? curp->uid  : 0);
+    PUSH_AUX(AT_EUID,   curp ? curp->euid : 0);
+    PUSH_AUX(AT_GID,    curp ? curp->gid  : 0);
+    PUSH_AUX(AT_EGID,   curp ? curp->egid : 0);
     PUSH_AUX(AT_HWCAP,  0);
     PUSH_AUX(AT_CLKTCK, 100);
     PUSH_AUX(AT_SECURE, 0);

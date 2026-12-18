@@ -1,6 +1,7 @@
 #include "ext4.h"
 #include "bcache.h"
 #include "mm.h"
+#include "proc.h"
 #include "arch.h"
 #include "console.h"
 #include "string.h"
@@ -978,7 +979,10 @@ static int ext4_create_node(vnode_t *dir, const char *name, mode_t mode, vnode_t
     struct ext4_inode raw;
     memset(&raw, 0, sizeof(raw));
     uint32_t now = (uint32_t)arch_rtc_epoch_sec();
+    proc_t *cur = proc_current();
     raw.i_mode        = (uint16_t)mode;
+    raw.i_uid         = cur ? (uint16_t)cur->fsuid : 0;
+    raw.i_gid         = cur ? (uint16_t)cur->fsgid : 0;
     raw.i_links_count = S_ISDIR(mode) ? 2 : 1;
     raw.i_atime = raw.i_mtime = raw.i_ctime = now;
     raw.i_flags = EXT4_EXTENTS_FL;
@@ -1084,6 +1088,18 @@ static int ext4_vn_unlink(vnode_t *dir, const char *name, bool is_dir) {
     if (rc < 0) return rc;
     if (is_dir && !S_ISDIR(child->mode)) { vnode_unref(child); return -ENOTDIR; }
     if (!is_dir && S_ISDIR(child->mode)) { vnode_unref(child); return -EISDIR; }
+    if (is_dir) {
+        off_t doff = 0;
+        char dname[MAX_NAME + 1];
+        ino_t dino = 0;
+        uint8_t dtype = 0;
+        while (ext4_vn_readdir(child, &doff, dname, sizeof(dname), &dino, &dtype) > 0) {
+            if (strcmp(dname, ".") != 0 && strcmp(dname, "..") != 0) {
+                vnode_unref(child);
+                return -ENOTEMPTY;
+            }
+        }
+    }
 
     rc = ext4_dir_remove_entry(dir, name, NULL);
     if (rc == 0) {

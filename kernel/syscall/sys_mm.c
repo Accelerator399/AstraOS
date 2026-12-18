@@ -6,95 +6,26 @@
 #include "errno.h"
 
 /*
- * Memory Management Syscalls: brk, mmap, munmap, mprotect, mremap, madvise, msync,
- * and System V Shared Memory (shmget, shmat, shmdt, shmctl) for multi-process benchmarks (iozone).
+ * Memory Management Syscalls:
+ * brk, mmap, munmap, mprotect, mremap, mincore, madvise, msync,
+ * mlock, mlock2, munlock, mlockall, munlockall, membarrier.
  */
 
-#define MAX_SHM_SEGS 32
+#define MAP_SHARED_VALIDATE  0x03
+#define MAP_LOCKED_U         0x2000
+#define MAP_POPULATE_U       0x8000
+#define MAP_FIXED_NOREPLACE  0x100000
 
-typedef struct shm_seg {
-    bool     used;
-    int32_t  id;
-    int32_t  key;
-    size_t   num_pages;
-    paddr_t *pages;
-} shm_seg_t;
+#define MREMAP_MAYMOVE       1
+#define MREMAP_FIXED         2
 
-static shm_seg_t g_shm[MAX_SHM_SEGS];
-static int32_t   g_next_shmid = 1;
+#define MCL_CURRENT          1
+#define MCL_FUTURE           2
+#define MCL_ONFAULT          4
 
-static int64_t do_shmget(int32_t key, size_t size, int flags) {
-    if (key != 0 /* IPC_PRIVATE */) {
-        for (int i = 0; i < MAX_SHM_SEGS; i++) {
-            if (g_shm[i].used && g_shm[i].key == key) return g_shm[i].id;
-        }
-    }
-    if (size == 0) return -EINVAL;
-    size_t npages = PAGE_ALIGN_UP(size) >> PAGE_SHIFT;
-    if (npages > 4096) return -ENOMEM;
-    for (int i = 0; i < MAX_SHM_SEGS; i++) {
-        if (!g_shm[i].used) {
-            paddr_t *arr = (paddr_t *)kzalloc(npages * sizeof(paddr_t));
-            if (!arr) return -ENOMEM;
-            for (size_t k = 0; k < npages; k++) {
-                arr[k] = pmm_alloc_page();
-                if (!arr[k]) {
-                    for (size_t j = 0; j < k; j++) pmm_ref_dec(arr[j]);
-                    kfree(arr);
-                    return -ENOMEM;
-                }
-                memset(pa_to_va(arr[k]), 0, PAGE_SIZE);
-            }
-            g_shm[i].used = true;
-            g_shm[i].id = g_next_shmid++;
-            g_shm[i].key = key;
-            g_shm[i].num_pages = npages;
-            g_shm[i].pages = arr;
-            return g_shm[i].id;
-        }
-    }
-    return -ENOSPC;
-}
+#define MLOCK_ONFAULT        1
 
-static int64_t do_shmat(mm_struct_t *mm, int32_t shmid, vaddr_t shmaddr, int shmflg) {
-    (void)shmflg;
-    shm_seg_t *seg = NULL;
-    for (int i = 0; i < MAX_SHM_SEGS; i++) {
-        if (g_shm[i].used && g_shm[i].id == shmid) { seg = &g_shm[i]; break; }
-    }
-    if (!seg) return -EINVAL;
-    size_t len = seg->num_pages * PAGE_SIZE;
-    vaddr_t start = shmaddr ? PAGE_ALIGN_DOWN(shmaddr) : mm_find_free_area(mm, len, 0);
-    if (!start) return -ENOMEM;
-    int rc = mm_add_vma(mm, start, start + len,
-                        VMA_PROT_READ | VMA_PROT_WRITE,
-                        VMA_MAP_SHARED | VMA_MAP_ANONYMOUS, NULL, 0, 0);
-    if (rc < 0) return rc;
-    for (size_t k = 0; k < seg->num_pages; k++) {
-        pmm_ref_inc(seg->pages[k]);
-        arch_mmu_map(mm->pgtbl_pa, start + k * PAGE_SIZE, seg->pages[k],
-                     PTE_FLAG_U | PTE_FLAG_R | PTE_FLAG_W | PTE_FLAG_SHARED);
-    }
-    return (int64_t)start;
-}
-
-static int64_t do_shmctl(int32_t shmid, int cmd, vaddr_t buf) {
-    (void)buf;
-    if (cmd == 0 /* IPC_RMID */) {
-        for (int i = 0; i < MAX_SHM_SEGS; i++) {
-            if (g_shm[i].used && g_shm[i].id == shmid) {
-                for (size_t k = 0; k < g_shm[i].num_pages; k++) {
-                    pmm_ref_dec(g_shm[i].pages[k]);
-                }
-                kfree(g_shm[i].pages);
-                g_shm[i].pages = NULL;
-                g_shm[i].used = false;
-                return 0;
-            }
-        }
-    }
-    return 0;
-}
+#define F_SEAL_WRITE         0x0008
 
 static size_t mm_total_mapped(mm_struct_t *mm) {
     size_t total = 0;
@@ -102,6 +33,113 @@ static size_t mm_total_mapped(mm_struct_t *mm) {
         total += (size_t)(v->end - v->start);
     }
     return total;
+}
+
+static bool mm_has_overlap(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
+    for (vma_t *v = mm->vmas; v; v = v->next) {
+        if (v->end > start && v->start < end) return true;
+        if (v->start >= end) break;
+    }
+    return false;
+}
+
+static int mm_split_vma_at(vma_t *v, vaddr_t split_va) {
+    if (!v || split_va <= v->start || split_va >= v->end) return 0;
+    vma_t *right = (vma_t *)kzalloc(sizeof(vma_t));
+    if (!right) return -ENOMEM;
+    *right = *v;
+    right->start = split_va;
+    size_t delta = (size_t)(split_va - v->start);
+    if (right->vn) {
+        vnode_ref(right->vn);
+        right->file_off += (off_t)delta;
+        if (right->file_size > 0) {
+            right->file_size = (right->file_size > delta) ? (right->file_size - delta) : 0;
+        }
+    }
+    v->end = split_va;
+    if (v->file_size > (size_t)(v->end - v->start)) {
+        v->file_size = (size_t)(v->end - v->start);
+    }
+    right->next = v->next;
+    v->next = right;
+    return 0;
+}
+
+static void mm_recount_locked(mm_struct_t *mm) {
+    size_t lck = 0;
+    for (vma_t *v = mm->vmas; v; v = v->next) {
+        if (v->flags & VMA_LOCKED) {
+            lck += (size_t)(v->end - v->start) >> PAGE_SHIFT;
+        }
+    }
+    mm->locked_pages = lck;
+}
+
+static int mm_populate_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
+    for (vaddr_t va = start; va < end; va += PAGE_SIZE) {
+        vma_t *v = mm_find_vma(mm, va);
+        if (!v || v->prot == 0) continue;
+        pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, va, false);
+        if (!pte || !arch_pte_is_valid(*pte)) {
+            int rc = mm_handle_fault(mm, va, false, false);
+            if (rc == -ENOMEM) return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
+static int64_t do_mlock_range(proc_t *p, mm_struct_t *mm, vaddr_t addr, size_t len, bool lock, bool onfault) {
+    if (!mm) return -ENOMEM;
+    if (len == 0) return 0;
+    if (addr + len < addr) return -ENOMEM;
+    vaddr_t start = PAGE_ALIGN_DOWN(addr);
+    vaddr_t end   = PAGE_ALIGN_UP(addr + len);
+    if (end < start || end > USER_VA_MAX) return -ENOMEM;
+
+    /* Every page in [start, end) must be covered by a VMA */
+    size_t new_lock_pages = 0;
+    for (vaddr_t cur = start; cur < end; ) {
+        vma_t *v = mm_find_vma(mm, cur);
+        if (!v) return -ENOMEM;
+        vaddr_t seg_end = MIN(v->end, end);
+        if (lock && !(v->flags & VMA_LOCKED)) {
+            new_lock_pages += (size_t)(seg_end - cur) >> PAGE_SHIFT;
+        }
+        cur = seg_end;
+    }
+
+    if (lock && p && p->euid != 0) {
+        uint64_t rlim = p->rlimits[8].rlim_cur; /* RLIMIT_MEMLOCK */
+        if (rlim == 0) return -EPERM;
+        if ((mm->locked_pages + new_lock_pages) * PAGE_SIZE > rlim) {
+            return -ENOMEM;
+        }
+    }
+
+    /* Split boundary VMAs and update VMA_LOCKED flag */
+    for (vma_t *v = mm->vmas; v; v = v->next) {
+        if (v->end <= start) continue;
+        if (v->start >= end) break;
+        if (v->start < start) {
+            int rc = mm_split_vma_at(v, start);
+            if (rc < 0) return rc;
+            continue;
+        }
+        if (v->end > end) {
+            int rc = mm_split_vma_at(v, end);
+            if (rc < 0) return rc;
+        }
+        if (lock) v->flags |= VMA_LOCKED;
+        else v->flags &= ~VMA_LOCKED;
+    }
+
+    mm_recount_locked(mm);
+    if (lock && !onfault) {
+        int rc = mm_populate_range(mm, start, end);
+        if (rc < 0) return rc;
+    }
+    return 0;
 }
 
 int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
@@ -128,16 +166,18 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 mm_total_mapped(mm) + grow > p->rlimits[9].rlim_cur) {
                 return (int64_t)mm->brk_cur;
             }
-            /* Expand heap VMA lazily (zero-pages faulted on demand) */
             vma_t *heap = mm_find_vma(mm, mm->brk_start);
             if (heap && heap->end == old_end) {
                 heap->end = new_end;
             } else {
+                uint32_t hflags = VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS;
+                if (mm->mlockall_future) hflags |= VMA_LOCKED;
                 int rc = mm_add_vma(mm, old_end, new_end,
                                     VMA_PROT_READ | VMA_PROT_WRITE,
-                                    VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS, NULL, 0, 0);
+                                    hflags, NULL, 0, 0);
                 if (rc < 0) return (int64_t)mm->brk_cur;
             }
+            if (mm->mlockall_future) mm_recount_locked(mm);
         } else if (new_end < old_end) {
             mm_remove_range(mm, new_end, old_end);
         }
@@ -154,23 +194,52 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         int     fd     = (int)(int32_t)a4;
         off_t   off    = (off_t)a5;
 
-        if (len == 0 || (off & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        if (len == 0 || off < 0 || (off & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        uint32_t map_type = flags & 0x0fU;
+        if (map_type != VMA_MAP_SHARED && map_type != VMA_MAP_PRIVATE &&
+            map_type != MAP_SHARED_VALIDATE) {
+            return -EINVAL;
+        }
+        if ((prot & ~(VMA_PROT_READ | VMA_PROT_WRITE | VMA_PROT_EXEC)) != 0) {
+            return -EINVAL;
+        }
+
         size_t alen = PAGE_ALIGN_UP(len);
-        if (!(flags & VMA_MAP_FIXED) && mm_total_mapped(mm) + alen > p->rlimits[9].rlim_cur) {
+        if (alen == 0 || alen < len || alen > USER_VA_MAX) return -ENOMEM;
+        if (off + (off_t)alen < off) return -EOVERFLOW;
+
+        bool is_fixed     = (flags & VMA_MAP_FIXED) != 0;
+        bool is_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+        bool is_anon      = (flags & VMA_MAP_ANONYMOUS) != 0;
+        bool is_shared    = (map_type == VMA_MAP_SHARED || map_type == MAP_SHARED_VALIDATE);
+
+        if (!is_fixed && !is_noreplace && mm_total_mapped(mm) + alen > p->rlimits[9].rlim_cur) {
             return -ENOMEM;
         }
 
         vnode_t *vn = NULL;
-        if (!(flags & VMA_MAP_ANONYMOUS)) {
+        if (!is_anon) {
             file_t *f = fd_get(p->fdt, fd);
-            if (!f || f->type != FILE_TYPE_VNODE || !f->vn) return -EBADF;
+            if (!f || (f->flags & O_PATH)) return -EBADF;
+            if (f->type != FILE_TYPE_VNODE || !f->vn) return -ENODEV;
+            if (S_ISDIR(f->vn->mode) || S_ISFIFO(f->vn->mode)) return -EACCES;
+            uint32_t acc = f->flags & O_ACCMODE;
+            if (acc == O_WRONLY) return -EACCES;
+            if (is_shared && (prot & VMA_PROT_WRITE)) {
+                if (acc != O_RDWR) return -EACCES;
+                if (f->is_memfd && (f->memfd_seals & F_SEAL_WRITE)) return -EPERM;
+            }
             vn = f->vn;
         }
 
         vaddr_t start;
-        if (flags & VMA_MAP_FIXED) {
-            if (addr == 0 || (addr & (PAGE_SIZE - 1)) != 0 || addr + alen > USER_VA_MAX) {
+        if (is_fixed || is_noreplace) {
+            if (addr == 0 || (addr & (PAGE_SIZE - 1)) != 0 ||
+                addr + alen < addr || addr + alen > USER_VA_MAX) {
                 return -EINVAL;
+            }
+            if (is_noreplace && mm_has_overlap(mm, addr, addr + alen)) {
+                return -EEXIST;
             }
             start = addr;
         } else {
@@ -178,8 +247,25 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (!start) return -ENOMEM;
         }
 
-        int rc = mm_add_vma(mm, start, start + alen, prot, flags, vn, off, 0);
+        uint32_t vflags = (is_shared ? VMA_MAP_SHARED : VMA_MAP_PRIVATE) |
+                          (is_anon ? VMA_MAP_ANONYMOUS : 0);
+        bool want_lock = ((flags & MAP_LOCKED_U) != 0) || mm->mlockall_future;
+        if (want_lock) {
+            if (p && p->euid != 0) {
+                uint64_t rlim = p->rlimits[8].rlim_cur;
+                if (rlim == 0 || (mm->locked_pages + (alen >> PAGE_SHIFT)) * PAGE_SIZE > rlim) {
+                    return -EAGAIN;
+                }
+            }
+            vflags |= VMA_LOCKED;
+        }
+
+        int rc = mm_add_vma(mm, start, start + alen, prot, vflags, vn, is_anon ? 0 : off, 0);
         if (rc < 0) return rc;
+        if (want_lock) mm_recount_locked(mm);
+        if (want_lock || (flags & MAP_POPULATE_U)) {
+            mm_populate_range(mm, start, start + alen);
+        }
         return (int64_t)start;
     }
 
@@ -188,7 +274,9 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         vaddr_t addr = a0;
         size_t len = (size_t)a1;
         if ((addr & (PAGE_SIZE - 1)) != 0 || len == 0) return -EINVAL;
-        return mm_remove_range(mm, addr, PAGE_ALIGN_UP(addr + len));
+        size_t alen = PAGE_ALIGN_UP(len);
+        if (alen < len || addr + alen < addr || addr + alen > USER_VA_MAX) return -EINVAL;
+        return mm_remove_range(mm, addr, addr + alen);
     }
 
     case SYS_mprotect: {
@@ -197,31 +285,104 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         size_t len = (size_t)a1;
         uint32_t prot = (uint32_t)a2;
         if ((addr & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        if ((prot & ~(VMA_PROT_READ | VMA_PROT_WRITE | VMA_PROT_EXEC)) != 0) return -EINVAL;
         if (len == 0) return 0;
-        return mm_protect_range(mm, addr, PAGE_ALIGN_UP(addr + len), prot);
+        size_t alen = PAGE_ALIGN_UP(len);
+        if (alen < len || addr + alen < addr || addr + alen > USER_VA_MAX) return -ENOMEM;
+        for (vaddr_t cur = addr; cur < addr + alen; ) {
+            vma_t *v = mm_find_vma(mm, cur);
+            if (!v) return -ENOMEM;
+            cur = MIN(v->end, addr + alen);
+        }
+        return mm_protect_range(mm, addr, addr + alen, prot);
     }
 
     case SYS_mremap: {
         if (!mm) return -EINVAL;
-        vaddr_t old_addr = a0;
-        size_t old_len = PAGE_ALIGN_UP((size_t)a1);
-        size_t new_len = PAGE_ALIGN_UP((size_t)a2);
-        if (new_len <= old_len) {
-            if (new_len < old_len) mm_remove_range(mm, old_addr + new_len, old_addr + old_len);
-            return (int64_t)old_addr;
-        }
-        if (mm_total_mapped(mm) + (new_len - old_len) > p->rlimits[9].rlim_cur) {
-            return -ENOMEM;
-        }
+        vaddr_t old_addr    = a0;
+        size_t  old_len_raw = (size_t)a1;
+        size_t  new_len_raw = (size_t)a2;
+        uint32_t flags      = (uint32_t)a3;
+        vaddr_t new_addr_req = a4;
+
+        if ((old_addr & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        if (new_len_raw == 0) return -EINVAL;
+        if ((flags & ~(uint32_t)(MREMAP_MAYMOVE | MREMAP_FIXED)) != 0) return -EINVAL;
+        if ((flags & MREMAP_FIXED) && !(flags & MREMAP_MAYMOVE)) return -EINVAL;
+
+        size_t old_len = PAGE_ALIGN_UP(old_len_raw);
+        size_t new_len = PAGE_ALIGN_UP(new_len_raw);
+        if (old_len < old_len_raw || new_len < new_len_raw) return -EINVAL;
+        if (old_addr + old_len < old_addr || old_addr + old_len > USER_VA_MAX) return -EFAULT;
+
         vma_t *old_v = mm_find_vma(mm, old_addr);
         if (!old_v) return -EFAULT;
-        vaddr_t new_addr = mm_find_free_area(mm, new_len, 0);
+        /* Verify entire old range is mapped */
+        for (vaddr_t cur = old_addr; cur < old_addr + old_len; ) {
+            vma_t *v = mm_find_vma(mm, cur);
+            if (!v) return -EFAULT;
+            cur = MIN(v->end, old_addr + old_len);
+        }
+
+        if (flags & MREMAP_FIXED) {
+            if (new_addr_req == 0 || (new_addr_req & (PAGE_SIZE - 1)) != 0 ||
+                new_addr_req + new_len < new_addr_req || new_addr_req + new_len > USER_VA_MAX) {
+                return -EINVAL;
+            }
+            /* Cannot overlap [old_addr, old_addr + old_len) */
+            if (new_addr_req < old_addr + old_len && new_addr_req + new_len > old_addr) {
+                return -EINVAL;
+            }
+        } else if (new_len <= old_len) {
+            if (new_len < old_len) {
+                mm_remove_range(mm, old_addr + new_len, old_addr + old_len);
+            }
+            return (int64_t)old_addr;
+        }
+
+        /* Try in-place expansion if not MREMAP_FIXED */
+        if (!(flags & MREMAP_FIXED) && new_len > old_len) {
+            vaddr_t grow_start = old_addr + old_len;
+            vaddr_t grow_end   = old_addr + new_len;
+            if (grow_end > grow_start && grow_end <= USER_VA_MAX &&
+                !mm_has_overlap(mm, grow_start, grow_end)) {
+                if (mm_total_mapped(mm) + (new_len - old_len) > p->rlimits[9].rlim_cur) {
+                    return -ENOMEM;
+                }
+                vma_t *tail_v = mm_find_vma(mm, old_addr + (old_len ? old_len - PAGE_SIZE : 0));
+                if (tail_v && tail_v->end == grow_start) {
+                    tail_v->end = grow_end;
+                } else {
+                    int rc = mm_add_vma(mm, grow_start, grow_end, old_v->prot, old_v->flags,
+                                        old_v->vn, old_v->vn ? old_v->file_off + (off_t)old_len : 0, 0);
+                    if (rc < 0) return rc;
+                }
+                if (old_v->flags & VMA_LOCKED) mm_recount_locked(mm);
+                return (int64_t)old_addr;
+            }
+            if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
+        }
+
+        if (new_len > old_len && mm_total_mapped(mm) + (new_len - old_len) > p->rlimits[9].rlim_cur) {
+            return -ENOMEM;
+        }
+
+        vaddr_t new_addr = (flags & MREMAP_FIXED) ? new_addr_req : mm_find_free_area(mm, new_len, 0);
         if (!new_addr) return -ENOMEM;
-        int rc = mm_add_vma(mm, new_addr, new_addr + new_len, old_v->prot, old_v->flags,
-                            old_v->vn, old_v->file_off, 0);
+
+        uint32_t saved_prot  = old_v->prot;
+        uint32_t saved_flags = old_v->flags;
+        vnode_t *saved_vn    = old_v->vn;
+        off_t    saved_off   = old_v->file_off;
+        if (saved_vn) vnode_ref(saved_vn);
+
+        int rc = mm_add_vma(mm, new_addr, new_addr + new_len, saved_prot, saved_flags,
+                            saved_vn, saved_off, 0);
+        if (saved_vn) vnode_unref(saved_vn);
         if (rc < 0) return rc;
-        /* Copy mapped pages */
-        for (size_t off = 0; off < old_len; off += PAGE_SIZE) {
+
+        size_t copy_len = MIN(old_len, new_len);
+        for (size_t off = 0; off < copy_len; off += PAGE_SIZE) {
             pte_t *spte = arch_mmu_walk(mm->pgtbl_pa, old_addr + off, false);
             if (spte && arch_pte_is_valid(*spte)) {
                 paddr_t pa = arch_pte_to_pa(*spte);
@@ -231,28 +392,174 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             }
         }
         mm_remove_range(mm, old_addr, old_addr + old_len);
+        mm_recount_locked(mm);
+        arch_tlb_flush_all();
         return (int64_t)new_addr;
     }
 
-    case SYS_shmget:
-        return do_shmget((int32_t)a0, (size_t)a1, (int)a2);
-
-    case SYS_shmat:
+    case SYS_mincore: {
         if (!mm) return -ENOMEM;
-        return do_shmat(mm, (int32_t)a0, a1, (int)a2);
-
-    case SYS_shmdt:
+        vaddr_t addr = a0;
+        size_t len = (size_t)a1;
+        if ((addr & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        if (len == 0) return 0;
+        size_t alen = PAGE_ALIGN_UP(len);
+        if (alen < len || addr + alen < addr || addr + alen > USER_VA_MAX) return -ENOMEM;
+        size_t npages = alen >> PAGE_SHIFT;
+        uint8_t buf[256];
+        size_t done = 0;
+        while (done < npages) {
+            size_t ch = MIN(npages - done, sizeof(buf));
+            for (size_t i = 0; i < ch; i++) {
+                vaddr_t va = addr + (done + i) * PAGE_SIZE;
+                if (!mm_find_vma(mm, va)) return -ENOMEM;
+                pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, va, false);
+                buf[i] = (pte && arch_pte_is_valid(*pte)) ? 1 : 0;
+            }
+            if (copy_to_user(a2 + done, buf, ch) < 0) return -EFAULT;
+            done += ch;
+        }
         return 0;
+    }
 
-    case SYS_shmctl:
-        return do_shmctl((int32_t)a0, (int)a1, a2);
+    case SYS_madvise: {
+        if (!mm) return -ENOMEM;
+        vaddr_t addr = a0;
+        size_t len = (size_t)a1;
+        int advice = (int)(int32_t)a2;
+        bool valid_adv = (advice >= 0 && advice <= 4) ||
+                         (advice >= 8 && advice <= 24) ||
+                         advice == 100 || advice == 101;
+        if (!valid_adv) return -EINVAL;
+        if ((addr & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        if ((int64_t)len < 0) return -EINVAL;
+        size_t alen = PAGE_ALIGN_UP(len);
+        if (alen < len || addr + alen < addr) return -EINVAL;
+        if (len == 0) return 0;
+        if (addr + alen > USER_VA_MAX) return -ENOMEM;
 
-    case SYS_msync:
-    case SYS_madvise:
+        vaddr_t cur = addr;
+        vaddr_t end = addr + alen;
+        bool has_hole = false;
+        while (cur < end) {
+            vma_t *v = mm_find_vma(mm, cur);
+            if (!v) {
+                has_hole = true;
+                vaddr_t next_start = end;
+                for (vma_t *it = mm->vmas; it; it = it->next) {
+                    if (it->start > cur && it->start < next_start) next_start = it->start;
+                }
+                cur = next_start;
+                continue;
+            }
+            vaddr_t seg_end = MIN(v->end, end);
+            if (advice == 9 /* MADV_REMOVE */) {
+                if (!(v->flags & VMA_MAP_SHARED)) return -EINVAL;
+                if (!(v->prot & VMA_PROT_WRITE)) return -EINVAL;
+                for (vaddr_t va = cur; va < seg_end; va += PAGE_SIZE) {
+                    pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, va, false);
+                    if (pte && arch_pte_is_valid(*pte)) {
+                        memset(pa_to_va(arch_pte_to_pa(*pte)), 0, PAGE_SIZE);
+                    }
+                }
+            } else if (advice == 8 /* MADV_FREE */) {
+                if (!(v->flags & VMA_MAP_ANONYMOUS) || (v->flags & VMA_MAP_SHARED)) return -EINVAL;
+            } else if (advice == 18 /* MADV_WIPEONFORK */ || advice == 19 /* MADV_KEEPONFORK */) {
+                if (!(v->flags & VMA_MAP_ANONYMOUS) || (v->flags & VMA_MAP_SHARED)) return -EINVAL;
+                if (v->start < cur) {
+                    int rc = mm_split_vma_at(v, cur);
+                    if (rc < 0) return rc;
+                    v = mm_find_vma(mm, cur);
+                }
+                if (v->end > seg_end) {
+                    int rc = mm_split_vma_at(v, seg_end);
+                    if (rc < 0) return rc;
+                }
+                if (advice == 18) v->flags |= VMA_WIPEONFORK;
+                else v->flags &= ~VMA_WIPEONFORK;
+            } else if (advice == 4 /* MADV_DONTNEED */) {
+                if (v->flags & VMA_LOCKED) return -EINVAL;
+                if (!(v->flags & VMA_MAP_SHARED)) {
+                    for (vaddr_t va = cur; va < seg_end; va += PAGE_SIZE) {
+                        paddr_t old_pa = 0;
+                        if (arch_mmu_unmap(mm->pgtbl_pa, va, &old_pa) == 0 && old_pa) {
+                            pmm_ref_dec(old_pa);
+                            arch_tlb_flush_va(va);
+                        }
+                    }
+                }
+            } else if (advice == 3 /* MADV_WILLNEED */) {
+                mm_populate_range(mm, cur, seg_end);
+            }
+            cur = seg_end;
+        }
+        return has_hole ? -ENOMEM : 0;
+    }
+
+    case SYS_msync: {
+        if (!mm) return -ENOMEM;
+        vaddr_t addr = a0;
+        size_t len = (size_t)a1;
+        int flags = (int)(int32_t)a2;
+        if ((addr & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        if ((flags & ~7) != 0 || ((flags & 1) && (flags & 4))) return -EINVAL;
+        if (len == 0) return 0;
+        size_t alen = PAGE_ALIGN_UP(len);
+        if (alen < len || addr + alen < addr || addr + alen > USER_VA_MAX) return -ENOMEM;
+        for (vaddr_t va = addr; va < addr + alen; va += PAGE_SIZE) {
+            if (!mm_find_vma(mm, va)) return -ENOMEM;
+        }
+        return 0;
+    }
+
     case SYS_mlock:
+        return do_mlock_range(p, mm, a0, (size_t)a1, true, false);
+
+    case SYS_mlock2: {
+        uint32_t flags = (uint32_t)a2;
+        if (flags & ~MLOCK_ONFAULT) return -EINVAL;
+        return do_mlock_range(p, mm, a0, (size_t)a1, true, (flags & MLOCK_ONFAULT) != 0);
+    }
+
     case SYS_munlock:
-    case SYS_mlockall:
-    case SYS_munlockall:
+        return do_mlock_range(p, mm, a0, (size_t)a1, false, false);
+
+    case SYS_mlockall: {
+        if (!mm) return -ENOMEM;
+        int flags = (int)(int32_t)a0;
+        if (flags == 0 || (flags & ~(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)) != 0) {
+            return -EINVAL;
+        }
+        if ((flags & MCL_ONFAULT) && !(flags & (MCL_CURRENT | MCL_FUTURE))) {
+            return -EINVAL;
+        }
+        if (p && p->euid != 0) {
+            uint64_t rlim = p->rlimits[8].rlim_cur;
+            if (rlim == 0) return -EPERM;
+            if ((flags & MCL_CURRENT) && mm_total_mapped(mm) > rlim) return -ENOMEM;
+        }
+        if (flags & MCL_FUTURE) mm->mlockall_future = true;
+        if (flags & MCL_CURRENT) {
+            bool onfault = (flags & MCL_ONFAULT) != 0;
+            for (vma_t *v = mm->vmas; v; v = v->next) {
+                v->flags |= VMA_LOCKED;
+                if (!onfault) mm_populate_range(mm, v->start, v->end);
+            }
+            mm_recount_locked(mm);
+        }
+        return 0;
+    }
+
+    case SYS_munlockall: {
+        if (!mm) return -ENOMEM;
+        mm->mlockall_future = false;
+        for (vma_t *v = mm->vmas; v; v = v->next) {
+            v->flags &= ~VMA_LOCKED;
+        }
+        mm->locked_pages = 0;
+        return 0;
+    }
+
     case SYS_membarrier:
         return 0;
 

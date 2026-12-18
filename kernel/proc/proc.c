@@ -95,10 +95,14 @@ proc_t *proc_alloc(void) {
             p->tgid = p->pid;
             p->pgid = p->pid;
             p->sid  = p->pid;
+            p->sched_group = p->pid;
             p->exit_signal = SIGCHLD;
             p->umask = 0022;
             p->weight = 1024;
             p->slice_ns = 4000000ULL;
+            p->timer_slack_ns = 50000ULL;
+            p->dumpable = 1;
+            p->sas_ss_flags = SS_DISABLE;
             strcpy(p->cwd, "/");
             init_default_rlimits(p);
             g_stats.procs_created++;
@@ -109,12 +113,31 @@ proc_t *proc_alloc(void) {
 }
 
 static void proc_reap(proc_t *p) {
-    if (!p) return;
+    if (!p || p == g_current) return;
+    pid_t old_pid  = p->pid;
+    pid_t old_tgid = p->tgid;
+    bool was_irq = arch_irq_enabled();
+    arch_disable_irq();
+    p->state = PROC_UNUSED;
+    p->pid = 0;
+    p->wait_chan = NULL;
+    p->sleep_until_ns = 0;
+    p->itimer_expire_ns[0] = 0;
+    p->itimer_expire_ns[1] = 0;
+    p->itimer_expire_ns[2] = 0;
+    p->itimer_interval_ns[0] = 0;
+    p->itimer_interval_ns[1] = 0;
+    p->itimer_interval_ns[2] = 0;
+    sched_sync_proc(p);
+    if (was_irq) arch_enable_irq();
+
+    if (old_pid > 0 && old_pid == old_tgid) {
+        flock_release_pid(old_tgid);
+        ipc_proc_exit(old_tgid);
+    }
     if (p->mm)  { mm_unref(p->mm); p->mm = NULL; }
     if (p->fdt) { fd_table_unref(p->fdt); p->fdt = NULL; }
     if (p->kstack) { kfree(p->kstack); p->kstack = NULL; }
-    p->state = PROC_UNUSED;
-    p->pid = 0;
 }
 
 static void attach_stdio(fd_table_t *fdt) {
@@ -163,6 +186,28 @@ static int prepare_script_exec(const char *path, const char *cwd,
     uint8_t hdr[128];
     memset(hdr, 0, sizeof(hdr));
     ssize_t n = vn->ops->read(vn, hdr, sizeof(hdr) - 1, 0);
+    bool is_shebang = (n >= 2 && hdr[0] == '#' && hdr[1] == '!');
+
+    if (g_current && g_current->mm) {
+        bool ok = false;
+        if (g_current->fsuid == 0) {
+            /* Root requires at least one execute bit, except root-owned #! scripts
+             * (official disk images package /musl/basic/run-all.sh as 0644). */
+            ok = ((vn->mode & 0111) != 0) || (is_shebang && vn->uid == 0);
+        } else if (vn->uid == g_current->fsuid) {
+            ok = ((vn->mode & 0100) != 0);
+        } else {
+            bool in_grp = (vn->gid == g_current->fsgid);
+            for (int gi = 0; !in_grp && gi < g_current->ngroups; gi++) {
+                if (g_current->groups[gi] == vn->gid) in_grp = true;
+            }
+            ok = in_grp ? ((vn->mode & 0010) != 0) : ((vn->mode & 0001) != 0);
+        }
+        if (!ok) {
+            vnode_unref(vn);
+            return -EACCES;
+        }
+    }
     vnode_unref(vn);
     if (n < 2) return -ENOEXEC;
 
@@ -174,10 +219,36 @@ static int prepare_script_exec(const char *path, const char *cwd,
             i++;
         }
         new_argv[i] = NULL;
+        /* Busybox does not ship a "bash" applet; rewrite bash -> sh */
+        if (i > 0 && strstr(real_path, "busybox")) {
+            const char *a0 = new_argv[0];
+            const char *base = strrchr(a0, '/');
+            base = base ? (base + 1) : a0;
+            if (strcmp(base, "bash") == 0) {
+                new_argv[0] = (char *)"sh";
+            }
+        }
         return 0;
     }
 
-    /* Script (#! shebang OR text .sh fallback) */
+    /* Script (#! shebang, or printable ASCII .sh text script without shebang) */
+    bool is_sh_text = false;
+    if (!is_shebang) {
+        size_t rlen = strlen(real_path);
+        if (rlen >= 3 && strcmp(real_path + rlen - 3, ".sh") == 0) {
+            is_sh_text = true;
+            for (ssize_t bi = 0; bi < n; bi++) {
+                uint8_t c = hdr[bi];
+                if (c == 0 || (c < 0x20 && c != '\t' && c != '\n' && c != '\r')) {
+                    is_sh_text = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (!is_shebang && !is_sh_text && g_current && g_current->mm) {
+        return -ENOEXEC;
+    }
     char *interp_buf = (char *)kzalloc(MAX_PATH);
     char *arg_buf    = (char *)kzalloc(128);
     if (!interp_buf || !arg_buf) {
@@ -203,6 +274,11 @@ static int prepare_script_exec(const char *path, const char *cwd,
             memcpy(arg_buf, as, alen);
             arg_buf[alen] = '\0';
         }
+    }
+
+    /* Map /bin/bash -> /bin/sh (busybox provides sh/ash, not bash) */
+    if (strcmp(interp_buf, "/bin/bash") == 0 || strcmp(interp_buf, "/usr/bin/bash") == 0) {
+        strcpy(interp_buf, "/bin/sh");
     }
 
     /* Map /bin/sh, /bin/bash, /busybox, /bin/busybox -> active busybox binary */
@@ -235,13 +311,14 @@ static int prepare_script_exec(const char *path, const char *cwd,
     new_argv[k++] = interp_arg;
     if (opt_arg && k + 1 < max_argv) new_argv[k++] = opt_arg;
     if (k + 1 < max_argv) new_argv[k++] = script_arg;
+    int alloc_cnt = k;
     for (int i = 1; orig_argv && orig_argv[i] && k + 1 < max_argv; i++) {
         new_argv[k++] = orig_argv[i];
     }
     new_argv[k] = NULL;
     strncpy(real_path, interp_arg, real_cap - 1);
     real_path[real_cap - 1] = '\0';
-    return 1;
+    return alloc_cnt;
 }
 
 pid_t proc_spawn_kernel_exec(const char *path, const char *const argv[],
@@ -298,12 +375,45 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
         child->exit_signal = 0;
     } else {
         child->tgid = child->pid;
-        child->ppid = parent->pid;
+        child->ppid = ((flags & CLONE_PARENT) && parent->pid != 1) ? parent->ppid : parent->pid;
         child->exit_signal = (int)(flags & 0xFF);
     }
     child->pgid = parent->pgid;
     child->sid  = parent->sid;
+    child->sched_group = parent->sched_group;
     child->umask = parent->umask;
+    child->uid   = parent->uid;
+    child->euid  = parent->euid;
+    child->suid  = parent->suid;
+    child->fsuid = parent->fsuid;
+    child->gid   = parent->gid;
+    child->egid  = parent->egid;
+    child->sgid  = parent->sgid;
+    child->fsgid = parent->fsgid;
+    child->ngroups = parent->ngroups;
+    memcpy(child->groups, parent->groups, sizeof(parent->groups));
+    child->personality = parent->personality;
+    child->oom_score_adj = parent->oom_score_adj;
+    child->timer_slack_ns = parent->timer_slack_ns;
+    child->dumpable = parent->dumpable;
+    child->no_new_privs = parent->no_new_privs;
+    child->sas_ss_sp = parent->sas_ss_sp;
+    child->sas_ss_size = parent->sas_ss_size;
+    child->sas_ss_flags = parent->sas_ss_flags;
+    if (!(flags & CLONE_THREAD) && (parent->sched_flags & 1ULL /* SCHED_FLAG_RESET_ON_FORK */)) {
+        child->sched_policy = 0;
+        child->sched_priority = 0;
+        child->sched_flags = 0;
+        child->nice = (parent->nice < 0) ? 0 : parent->nice;
+    } else {
+        child->sched_policy = parent->sched_policy;
+        child->sched_priority = parent->sched_priority;
+        child->sched_flags = parent->sched_flags;
+        child->sched_runtime = parent->sched_runtime;
+        child->sched_deadline = parent->sched_deadline;
+        child->sched_period = parent->sched_period;
+        child->nice = parent->nice;
+    }
     strcpy(child->cwd, parent->cwd);
     strcpy(child->exe_path, parent->exe_path);
     strcpy(child->comm, parent->comm);
@@ -375,9 +485,22 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     child->ctx.sp = (uint64_t)(uintptr_t)child->tf;
 
     /* Give child slight priority boost for fast fork+exec */
+    pid_t cpid = child->pid;
+    bool is_vfork = (flags & CLONE_VFORK) != 0;
+    if (is_vfork) {
+        child->vfork_parent = parent->pid;
+    }
     child->io_boost = true;
     sched_enqueue(child);
-    return child->pid;
+    if (is_vfork) {
+        while (child->pid == cpid &&
+               child->state != PROC_UNUSED &&
+               child->state != PROC_ZOMBIE &&
+               child->vfork_parent == parent->pid) {
+            sched_sleep(&child->vfork_parent, 10000000ULL);
+        }
+    }
+    return cpid;
 }
 
 int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
@@ -394,9 +517,8 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
 
     elf_load_info_t info;
     int rc = elf_load_binary(new_mm, real_path, p->cwd, new_argv, envp, &info);
-    if (script_rc == 1) {
-        int lim = (new_argv[1] && new_argv[2] && (!argv || new_argv[1] != argv[1])) ? 3 : 2;
-        for (int i = 0; i < lim && new_argv[i]; i++) kfree(new_argv[i]);
+    if (script_rc > 0) {
+        for (int i = 0; i < script_rc && new_argv[i]; i++) kfree(new_argv[i]);
     }
     if (rc < 0) {
         mm_destroy(new_mm);
@@ -411,6 +533,8 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     fd_close_cloexec(p->fdt);
     strncpy(p->exe_path, real_path, MAX_PATH - 1);
     set_comm_from_path(p, path);
+    p->sched_group = p->pid;
+    sched_sync_proc(p);
 
     /* Reset caught signal handlers to SIG_DFL on execve */
     for (int s = 1; s <= NSIG; s++) {
@@ -421,7 +545,15 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->robust_list_len = 0;
+    p->sas_ss_sp = 0;
+    p->sas_ss_size = 0;
+    p->sas_ss_flags = SS_DISABLE;
     memset(p->fpu_state, 0, sizeof(p->fpu_state));
+
+    if (p->vfork_parent) {
+        p->vfork_parent = 0;
+        sched_wake(&p->vfork_parent);
+    }
 
     vaddr_t ktop = (vaddr_t)(uintptr_t)(p->kstack + KSTACK_SIZE);
     arch_init_user_tf(p->tf, info.entry, info.user_sp, ktop);
@@ -497,17 +629,46 @@ void proc_exit(int exit_status, bool group_exit) {
                 t->exit_code = exit_status;
                 t->state = PROC_ZOMBIE;
                 t->ppid = 0;
+                sched_sync_proc(t);
                 if (t->mm) { mm_unref(t->mm); t->mm = NULL; }
                 if (t->fdt) { fd_table_unref(t->fdt); t->fdt = NULL; }
             }
         }
     }
 
-    /* Reparent any living children to PID 1 */
+    /* Reparent any living children to nearest subreaper ancestor (or PID 1) */
+    pid_t reaper_pid = 1;
+    {
+        pid_t cur_ppid = p->ppid;
+        for (int hop = 0; hop < 64 && cur_ppid > 1; hop++) {
+            proc_t *anc = proc_find(cur_ppid);
+            if (!anc || anc->state == PROC_ZOMBIE) break;
+            if (anc->is_subreaper) {
+                reaper_pid = anc->pid;
+                break;
+            }
+            cur_ppid = anc->ppid;
+        }
+    }
+    bool wake_reaper = false;
     for (int i = 0; i < MAX_PROCS; i++) {
         if (g_procs[i].state != PROC_UNUSED && g_procs[i].ppid == p->pid) {
-            g_procs[i].ppid = 1;
+            if (g_procs[i].state != PROC_ZOMBIE && g_procs[i].pdeath_sig > 0) {
+                proc_send_signal(&g_procs[i], g_procs[i].pdeath_sig);
+            }
+            g_procs[i].ppid = reaper_pid;
+            if (g_procs[i].state == PROC_ZOMBIE) wake_reaper = true;
         }
+    }
+    if (wake_reaper) {
+        proc_t *reaper = proc_find(reaper_pid);
+        if (reaper) sched_wake(reaper);
+    }
+
+    /* Release POSIX advisory file locks and SysV SEM_UNDO when the process exits */
+    if (group_exit || p->pid == p->tgid) {
+        flock_release_pid(p->tgid);
+        ipc_proc_exit(p->tgid);
     }
 
     /* Release resources early to reclaim memory before parent wait4 */
@@ -525,8 +686,10 @@ void proc_exit(int exit_status, bool group_exit) {
         /* Threads created with CLONE_THREAD are not waited on via wait4(); auto-reap! */
         p->state = PROC_ZOMBIE;
         p->ppid = 0; /* Mark for immediate reaping by scheduler/proc_alloc */
+        sched_sync_proc(p);
     } else {
         p->state = PROC_ZOMBIE;
+        sched_sync_proc(p);
         proc_t *parent = proc_find(p->ppid);
         if (parent) {
             if (p->exit_signal > 0) {
@@ -535,6 +698,10 @@ void proc_exit(int exit_status, bool group_exit) {
             sched_wake(parent);
         }
     }
+    if (p->vfork_parent) {
+        p->vfork_parent = 0;
+        sched_wake(&p->vfork_parent);
+    }
     sched_yield();
     for (;;) {}
 }
@@ -542,6 +709,8 @@ void proc_exit(int exit_status, bool group_exit) {
 int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_uptr) {
     proc_t *cur = g_current;
     if (!cur) return -ECHILD;
+    if (options & ~(1 | 2 | 8 | 0x20000000 | 0x40000000 | 0x80000000)) return -EINVAL;
+    if (pid == (-2147483647 - 1)) return -ESRCH;
 
     for (;;) {
         bool has_child = false;
@@ -559,7 +728,7 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
                 int status = c->exit_code;
                 if (status_uptr) {
                     if (cur->mm) {
-                        copy_to_user(status_uptr, &status, sizeof(status));
+                        if (copy_to_user(status_uptr, &status, sizeof(status)) < 0) return -EFAULT;
                     } else {
                         *(int *)(uintptr_t)status_uptr = status;
                     }
@@ -571,7 +740,7 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
                     ru.ru_utime.tv_usec = (int64_t)((c->utime_ns % 1000000000ULL) / 1000ULL);
                     ru.ru_stime.tv_sec  = (int64_t)(c->stime_ns / 1000000000ULL);
                     ru.ru_stime.tv_usec = (int64_t)((c->stime_ns % 1000000000ULL) / 1000ULL);
-                    copy_to_user(rusage_uptr, &ru, sizeof(ru));
+                    if (copy_to_user(rusage_uptr, &ru, sizeof(ru)) < 0) return -EFAULT;
                 }
                 proc_reap(c);
                 return cpid;
@@ -579,19 +748,56 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
         }
         if (!has_child) return -ECHILD;
         if (options & 1 /* WNOHANG */) return 0;
-        if (cur->mm && (cur->sig_pending & ~cur->sig_mask)) {
-            uint64_t pend = cur->sig_pending & ~cur->sig_mask;
-            for (int s = 1; s <= NSIG; s++) {
-                if ((pend & (1ULL << (s - 1))) && s != SIGCHLD) {
-                    return -EINTR;
-                }
+        if (cur->mm && proc_has_deliverable_signal(cur)) {
+            return -ERESTARTSYS;
+        }
+        sched_sleep(cur, 0); /* Pure event-driven wait; woken by proc_exit or signal */
+    }
+}
+
+int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns) {
+    proc_t *cur = g_current;
+    if (!cur) return -ECHILD;
+    uint64_t deadline = timeout_ns ? (arch_time_ns() + timeout_ns) : 0;
+    int saved_prio = cur->sched_priority;
+    if (timeout_ns && cur->sched_priority < 100) {
+        cur->sched_priority = 100;
+        sched_sync_proc(cur);
+    }
+
+    int64_t ret = -ECHILD;
+    for (;;) {
+        bool has_child = false;
+        for (int i = 0; i < MAX_PROCS; i++) {
+            proc_t *c = &g_procs[i];
+            if (c->state == PROC_UNUSED) continue;
+            if (c->ppid != cur->pid) continue;
+            if (pid > 0 && c->pid != pid) continue;
+
+            has_child = true;
+            if (c->state == PROC_ZOMBIE) {
+                pid_t cpid = c->pid;
+                if (status_out) *status_out = c->exit_code;
+                proc_reap(c);
+                ret = cpid;
+                goto done;
             }
         }
-        if (cur->sig_pending & (1ULL << (SIGKILL - 1))) {
-            return -EINTR;
+        if (!has_child) { ret = -ECHILD; goto done; }
+        uint64_t rem = 0;
+        if (deadline) {
+            uint64_t now = arch_time_ns();
+            if (now >= deadline) { ret = -ETIMEDOUT; goto done; }
+            rem = deadline - now;
         }
-        sched_sleep(cur, 10000000ULL); /* 10ms fallback wakeup */
+        sched_sleep(cur, rem);
     }
+done:
+    if (cur->sched_priority != saved_prio) {
+        cur->sched_priority = saved_prio;
+        sched_sync_proc(cur);
+    }
+    return ret;
 }
 
 void proc_kill_all_except(pid_t keep_pid) {
@@ -640,21 +846,93 @@ int proc_send_signal(proc_t *p, int sig) {
     return proc_send_signal_ex(p, sig, SI_USER, spid);
 }
 
-/* Exact Linux ABI siginfo_t (128 bytes) */
-typedef struct linux_siginfo {
-    int32_t  si_signo;   /* +0 */
-    int32_t  si_errno;   /* +4 */
-    int32_t  si_code;    /* +8 */
-    int32_t  _pad0;      /* +12 */
-    union {
-        struct {
-            int32_t  si_pid; /* +16 */
-            uint32_t si_uid; /* +20 */
-        };
-        uint64_t si_addr;    /* +16 (fault address for SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP) */
-    };
-    uint8_t  _pad1[104]; /* +24..127 */
-} linux_siginfo_t;
+bool proc_has_deliverable_signal(proc_t *p) {
+    if (!p) return false;
+    uint64_t unmask = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
+    uint64_t pend = p->sig_pending & (~p->sig_mask | unmask);
+    if (!pend) return false;
+    for (int s = 1; s <= NSIG; s++) {
+        if (!(pend & (1ULL << (s - 1)))) continue;
+        if (s == SIGKILL || s == SIGSTOP) return true;
+        uint64_t h = p->sig_actions[s].sa_handler;
+        if (h == SIG_IGN) continue;
+        if (h == SIG_DFL && (s == SIGCHLD || s == SIGCONT || s == 23 /* SIGURG */ || s == 28 /* SIGWINCH */)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t rusage_uptr) {
+    proc_t *cur = g_current;
+    if (!cur) return -ECHILD;
+    /* P_ALL=0, P_PID=1, P_PGID=2; WNOHANG=1, WSTOPPED=2, WEXITED=4, WCONTINUED=8, WNOWAIT=0x01000000 */
+    if (options & ~(1 | 2 | 4 | 8 | 0x01000000)) return -EINVAL;
+    if (!(options & (2 | 4 | 8))) return -EINVAL;
+    if (idtype != 0 && idtype != 1 && idtype != 2) return -EINVAL;
+    if ((idtype == 1 || idtype == 2) && id <= 0) return -EINVAL;
+
+    for (;;) {
+        bool has_child = false;
+        for (int i = 0; i < MAX_PROCS; i++) {
+            proc_t *c = &g_procs[i];
+            if (c->state == PROC_UNUSED) continue;
+            if (c->ppid != cur->pid) continue;
+            if (idtype == 1 && c->pid != id) continue;
+            if (idtype == 2 && c->pgid != id) continue;
+
+            has_child = true;
+            if (c->state == PROC_ZOMBIE && (options & 4 /* WEXITED */)) {
+                if (infop) {
+                    linux_siginfo_t si;
+                    memset(&si, 0, sizeof(si));
+                    si.si_signo = SIGCHLD;
+                    si.si_pid   = c->pid;
+                    si.si_uid   = c->uid;
+                    int code = c->exit_code;
+                    int sig  = code & 0x7F;
+                    if (sig == 0) {
+                        si.si_code   = 1; /* CLD_EXITED */
+                        si.si_status = (code >> 8) & 0xFF;
+                    } else {
+                        si.si_code   = (code & 0x80) ? 3 /* CLD_DUMPED */ : 2 /* CLD_KILLED */;
+                        si.si_status = sig;
+                    }
+                    si.si_utime = (int64_t)(c->utime_ns / 10000000ULL);
+                    si.si_stime = (int64_t)(c->stime_ns / 10000000ULL);
+                    if (copy_to_user(infop, &si, sizeof(si)) < 0) return -EFAULT;
+                }
+                if (rusage_uptr && cur->mm) {
+                    struct rusage ru;
+                    memset(&ru, 0, sizeof(ru));
+                    ru.ru_utime.tv_sec  = (int64_t)(c->utime_ns / 1000000000ULL);
+                    ru.ru_utime.tv_usec = (int64_t)((c->utime_ns % 1000000000ULL) / 1000ULL);
+                    ru.ru_stime.tv_sec  = (int64_t)(c->stime_ns / 1000000000ULL);
+                    ru.ru_stime.tv_usec = (int64_t)((c->stime_ns % 1000000000ULL) / 1000ULL);
+                    if (copy_to_user(rusage_uptr, &ru, sizeof(ru)) < 0) return -EFAULT;
+                }
+                if (!(options & 0x01000000 /* WNOWAIT */)) {
+                    proc_reap(c);
+                }
+                return 0;
+            }
+        }
+        if (!has_child) return -ECHILD;
+        if (options & 1 /* WNOHANG */) {
+            if (infop) {
+                linux_siginfo_t zero_si;
+                memset(&zero_si, 0, sizeof(zero_si));
+                if (copy_to_user(infop, &zero_si, sizeof(zero_si)) < 0) return -EFAULT;
+            }
+            return 0;
+        }
+        if (cur->mm && proc_has_deliverable_signal(cur)) {
+            return -ERESTARTSYS;
+        }
+        sched_sleep(cur, 0);
+    }
+}
 
 /* Exact Linux ABI ucontext_t for RISC-V64 and LoongArch64.
  * uc_mcontext starts at offset 176 (0xb0), so inside rt_sigframe (info[128] + uc)
@@ -699,6 +977,12 @@ _Static_assert(offsetof(sig_frame_t, uc.mc_gregs) == 312, "LA64 mc_gregs must be
 
 #define SIGFRAME_MAGIC 0x516F52614D452026ULL
 
+static bool sig_is_coredump(int sig) {
+    return sig == SIGQUIT || sig == SIGILL || sig == SIGTRAP || sig == SIGABRT ||
+           sig == SIGBUS  || sig == SIGFPE || sig == SIGSEGV ||
+           sig == 24 /* SIGXCPU */ || sig == 25 /* SIGXFSZ */ || sig == 31 /* SIGSYS */;
+}
+
 void proc_check_signals(trapframe_t *tf) {
     proc_t *p = g_current;
     if (!p || !p->mm) return;
@@ -706,7 +990,18 @@ void proc_check_signals(trapframe_t *tf) {
     /* Check if SIGSEGV/SIGILL/SIGBUS is ignored or masked: kill immediately to prevent infinite fault loop */
     uint64_t sync_fatal = p->sig_pending & ((1ULL << (SIGSEGV - 1)) | (1ULL << (SIGILL - 1)) | (1ULL << (SIGBUS - 1)));
     uint64_t deliverable = (p->sig_pending & ~p->sig_mask) | (p->sig_pending & (1ULL << (SIGKILL - 1))) | sync_fatal;
-    if (!deliverable) return;
+    if (!deliverable) {
+        if (p->has_saved_sigmask) {
+            p->sig_mask = p->saved_sigmask;
+            p->has_saved_sigmask = false;
+        }
+        if (p->syscall_restart) {
+            tf_set_pc(tf, tf_get_pc(tf) - 4);
+            tf_set_arg(tf, 0, p->syscall_orig_a0);
+            p->syscall_restart = false;
+        }
+        return;
+    }
 
     for (int sig = 1; sig <= NSIG; sig++) {
         uint64_t bit = 1ULL << (sig - 1);
@@ -727,20 +1022,43 @@ void proc_check_signals(trapframe_t *tf) {
         ksigaction_t *act = &p->sig_actions[sig];
         if ((sig == SIGSEGV || sig == SIGILL || sig == SIGBUS) &&
             (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN || (p->sig_mask & bit))) {
-            proc_exit(sig, true);
+            int code = sig | ((sig_is_coredump(sig) && p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
+            proc_exit(code, true);
             return;
         }
         if (act->sa_handler == SIG_IGN) continue;
         if (act->sa_handler == SIG_DFL) {
-            /* Default ignore for SIGCHLD, SIGCONT */
-            if (sig == SIGCHLD || sig == SIGCONT) continue;
-            /* Default terminate */
-            proc_exit(sig, true);
+            /* Default ignore for SIGCHLD, SIGCONT, SIGURG, SIGWINCH */
+            if (sig == SIGCHLD || sig == SIGCONT || sig == 23 || sig == 28) continue;
+            /* Default terminate (with WCOREDUMP bit when RLIMIT_CORE > 0) */
+            int code = sig | ((sig_is_coredump(sig) && p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
+            proc_exit(code, true);
             return;
         }
 
-        /* Deliver to user handler: push exact Linux rt_sigframe onto user stack */
-        vaddr_t usp = ALIGN_DOWN(tf_get_sp(tf) - sizeof(sig_frame_t) - 16, 16);
+        /* Handle restartable syscall before snapshotting trapframe into rt_sigframe */
+        if (p->syscall_restart) {
+            if (act->sa_flags & SA_RESTART) {
+                tf_set_pc(tf, tf_get_pc(tf) - 4);
+                tf_set_arg(tf, 0, p->syscall_orig_a0);
+            } else {
+                tf_set_ret(tf, (uint64_t)-EINTR);
+            }
+            p->syscall_restart = false;
+        }
+
+        /* Deliver to user handler: push exact Linux rt_sigframe onto user stack (or altstack) */
+        vaddr_t cur_sp = tf_get_sp(tf);
+        bool on_alt = (!(p->sas_ss_flags & SS_DISABLE) && p->sas_ss_size > 0 &&
+                       cur_sp >= p->sas_ss_sp && cur_sp < p->sas_ss_sp + p->sas_ss_size);
+        vaddr_t stack_top = cur_sp;
+        bool switched_alt = false;
+        if ((act->sa_flags & SA_ONSTACK) && !(p->sas_ss_flags & SS_DISABLE) &&
+            p->sas_ss_size > 0 && !on_alt) {
+            stack_top = p->sas_ss_sp + p->sas_ss_size;
+            switched_alt = true;
+        }
+        vaddr_t usp = ALIGN_DOWN(stack_top - sizeof(sig_frame_t) - 16, 16);
         sig_frame_t sf;
         memset(&sf, 0, sizeof(sf));
         sf.info.si_signo = sig;
@@ -749,50 +1067,60 @@ void proc_check_signals(trapframe_t *tf) {
         if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) {
             sf.info.si_addr = saddr;
         } else {
+            proc_t *sp = (spid > 0) ? proc_find(spid) : NULL;
             sf.info.si_pid   = spid;
-            sf.info.si_uid   = 0;
+            sf.info.si_uid   = sp ? sp->uid : p->uid;
         }
-        sf.uc.uc_sigmask[0] = p->sig_mask;
+        sf.uc.uc_stack_sp    = p->sas_ss_sp;
+        sf.uc.uc_stack_flags = (p->sas_ss_flags & SS_DISABLE) ? SS_DISABLE :
+                               ((on_alt ? SS_ONSTACK : 0) | (p->sas_ss_flags & (int)SS_AUTODISARM));
+        sf.uc.uc_stack_size  = p->sas_ss_size;
+        uint64_t base_mask = p->has_saved_sigmask ? p->saved_sigmask : p->sig_mask;
+        sf.uc.uc_sigmask[0] = base_mask;
         sf.magic    = SIGFRAME_MAGIC;
         sf.saved_tf = *tf;
 #if defined(ARCH_RISCV64)
         sf.uc.mc_gregs[0] = tf->sepc;
         for (int r = 1; r < 32; r++) sf.uc.mc_gregs[r] = tf->regs[r];
-        /* addi a7, zero, 139 (0x08b00893); ecall (0x00000073) */
-        sf.trampoline[0] = 0x08b00893U;
-        sf.trampoline[1] = 0x00000073U;
 #elif defined(ARCH_LOONGARCH64)
         sf.uc.mc_pc = tf->era;
         for (int r = 0; r < 32; r++) sf.uc.mc_gregs[r] = tf->regs[r];
-        /* ori $a7($r11), $zero, 139 (0x03822c0b); syscall 0 (0x002b0000) */
-        sf.trampoline[0] = 0x03822c0bU;
-        sf.trampoline[1] = 0x002b0000U;
 #endif
         if (copy_to_user(usp, &sf, sizeof(sf)) < 0) {
-            proc_exit(SIGSEGV, true);
+            int code = SIGSEGV | ((p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
+            proc_exit(code, true);
             return;
         }
 
-        vaddr_t tramp_va = usp + offsetof(sig_frame_t, trampoline);
-        for (vaddr_t pg = PAGE_ALIGN_DOWN(tramp_va); pg <= PAGE_ALIGN_DOWN(tramp_va + 8); pg += PAGE_SIZE) {
-            pte_t *pte = arch_mmu_walk(p->mm->pgtbl_pa, pg, false);
-            if (pte && arch_pte_is_valid(*pte)) {
-                *pte = arch_make_pte(arch_pte_to_pa(*pte), arch_pte_to_flags(*pte) | PTE_FLAG_X);
-                arch_tlb_flush_va(pg);
-            }
+        if (switched_alt && ((uint32_t)p->sas_ss_flags & SS_AUTODISARM)) {
+            p->sas_ss_sp    = 0;
+            p->sas_ss_size  = 0;
+            p->sas_ss_flags = SS_DISABLE;
         }
-        p->sig_mask |= act->sa_mask;
+
+        p->sig_mask = base_mask | act->sa_mask;
         if (!(act->sa_flags & SA_NODEFER)) p->sig_mask |= bit;
+        p->sig_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+        p->has_saved_sigmask = false;
+        vaddr_t handler = act->sa_handler;
         if (act->sa_flags & SA_RESETHAND) act->sa_handler = SIG_DFL;
 
         tf_set_sp(tf, usp);
-        tf_set_ra(tf, tramp_va);
+        tf_set_ra(tf, USER_SIGTRAMP_VA);
         tf_set_arg(tf, 0, (uint64_t)sig);
         tf_set_arg(tf, 1, usp + offsetof(sig_frame_t, info));
         tf_set_arg(tf, 2, usp + offsetof(sig_frame_t, uc));
-        tf_set_pc(tf, act->sa_handler);
-        arch_icache_flush();
+        tf_set_pc(tf, handler);
         return;
+    }
+    if (p->has_saved_sigmask) {
+        p->sig_mask = p->saved_sigmask;
+        p->has_saved_sigmask = false;
+    }
+    if (p->syscall_restart) {
+        tf_set_pc(tf, tf_get_pc(tf) - 4);
+        tf_set_arg(tf, 0, p->syscall_orig_a0);
+        p->syscall_restart = false;
     }
 }
 
@@ -805,6 +1133,15 @@ int64_t proc_sigreturn(trapframe_t *tf) {
         return -EFAULT;
     }
     p->sig_mask = sf.uc.uc_sigmask[0] & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+    if (sf.uc.uc_stack_flags & SS_DISABLE) {
+        p->sas_ss_sp    = 0;
+        p->sas_ss_size  = 0;
+        p->sas_ss_flags = SS_DISABLE;
+    } else if (sf.uc.uc_stack_size >= MINSIGSTKSZ) {
+        p->sas_ss_sp    = sf.uc.uc_stack_sp;
+        p->sas_ss_size  = sf.uc.uc_stack_size;
+        p->sas_ss_flags = (int)((uint32_t)sf.uc.uc_stack_flags & SS_AUTODISARM);
+    }
     uint64_t ksp = tf->kernel_sp;
     *tf = sf.saved_tf;
     tf->kernel_sp = ksp;
@@ -857,15 +1194,13 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
             uint64_t t = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
             if (cmd == FUTEX_WAIT_BITSET) {
                 bool is_rt = ((op & 256) != 0) || (t > 1000000000000000000ULL);
-                uint64_t now = is_rt
-                    ? (arch_rtc_epoch_sec() * 1000000000ULL + (arch_time_ns() % 1000000000ULL))
-                    : arch_time_ns();
+                uint64_t now = is_rt ? clock_realtime_ns() : arch_time_ns();
                 timeout_ns = (t > now) ? (t - now) : 1;
             } else {
                 timeout_ns = t ? t : 1;
             }
         }
-        if (p->sig_pending & ((1ULL << (SIGKILL - 1)) | ~p->sig_mask)) return -EINTR;
+        if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
         void *ch = futex_chan(p->mm, uaddr);
         uint64_t start = arch_time_ns();
         sched_sleep(ch, timeout_ns);
@@ -874,7 +1209,7 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
             proc_exit(SIGKILL, true);
             return -EINTR;
         }
-        if (p->sig_pending & ((1ULL << (SIGKILL - 1)) | ~p->sig_mask)) return -EINTR;
+        if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
         if (timeout_ns && arch_time_ns() >= start + timeout_ns) {
             return -ETIMEDOUT;
         }
@@ -921,6 +1256,7 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
                     woken++;
                 } else if (requeued < max_req) {
                     t->wait_chan = ch2;
+                    sched_sync_proc(t);
                     requeued++;
                 }
             }

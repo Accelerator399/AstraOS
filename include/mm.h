@@ -33,6 +33,8 @@ char   *kstrdup(const char *s);
 #define VMA_MAP_PRIVATE   0x02
 #define VMA_MAP_FIXED     0x10
 #define VMA_MAP_ANONYMOUS 0x20
+#define VMA_LOCKED        (1U << 28)
+#define VMA_WIPEONFORK    (1U << 29)
 
 struct vnode;
 
@@ -53,6 +55,8 @@ typedef struct mm_struct {
     vaddr_t  brk_start;
     vaddr_t  brk_cur;
     vaddr_t  mmap_cursor;
+    size_t   locked_pages;
+    bool     mlockall_future;
     uint32_t refcount;
 } mm_struct_t;
 
@@ -77,5 +81,8 @@ int          copy_to_user(vaddr_t udst, const void *ksrc, size_t len);
 int          copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen);
 int          mm_ensure_user_writable(mm_struct_t *mm, vaddr_t va, size_t len);
 int          mm_ensure_user_readable(mm_struct_t *mm, vaddr_t va, size_t len);
+void         shm_cleanup_all(void);
+void         shm_on_mm_clone(mm_struct_t *src, mm_struct_t *dst);
+void         shm_on_mm_destroy(mm_struct_t *mm);
 
 #endif /* ASTRA_MM_H */

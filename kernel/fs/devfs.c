@@ -15,10 +15,12 @@ enum dev_kind {
     DEV_ROOT = 0,
     DEV_NULL,
     DEV_ZERO,
+    DEV_FULL,
     DEV_URANDOM,
     DEV_CONSOLE,
     DEV_RTC,
     DEV_VDA2,
+    DEV_CPU_DMA_LATENCY,
 };
 
 static const struct {
@@ -27,15 +29,17 @@ static const struct {
     mode_t mode;
     dev_t rdev;
 } dev_entries[] = {
-    { "null",    DEV_NULL,    S_IFCHR | 0666, (1ULL << 8) | 3 },
-    { "zero",    DEV_ZERO,    S_IFCHR | 0666, (1ULL << 8) | 5 },
-    { "urandom", DEV_URANDOM, S_IFCHR | 0666, (1ULL << 8) | 9 },
-    { "random",  DEV_URANDOM, S_IFCHR | 0666, (1ULL << 8) | 8 },
-    { "console", DEV_CONSOLE, S_IFCHR | 0620, (5ULL << 8) | 1 },
-    { "tty",     DEV_CONSOLE, S_IFCHR | 0666, (5ULL << 8) | 0 },
-    { "rtc",     DEV_RTC,     S_IFCHR | 0644, (254ULL << 8) | 0 },
-    { "rtc0",    DEV_RTC,     S_IFCHR | 0644, (254ULL << 8) | 0 },
-    { "vda2",    DEV_VDA2,    S_IFBLK | 0660, (253ULL << 8) | 2 },
+    { "null",            DEV_NULL,            S_IFCHR | 0666, (1ULL << 8) | 3 },
+    { "zero",            DEV_ZERO,            S_IFCHR | 0666, (1ULL << 8) | 5 },
+    { "full",            DEV_FULL,            S_IFCHR | 0666, (1ULL << 8) | 7 },
+    { "urandom",         DEV_URANDOM,         S_IFCHR | 0666, (1ULL << 8) | 9 },
+    { "random",          DEV_URANDOM,         S_IFCHR | 0666, (1ULL << 8) | 8 },
+    { "console",         DEV_CONSOLE,         S_IFCHR | 0620, (5ULL << 8) | 1 },
+    { "tty",             DEV_CONSOLE,         S_IFCHR | 0666, (5ULL << 8) | 0 },
+    { "rtc",             DEV_RTC,             S_IFCHR | 0644, (254ULL << 8) | 0 },
+    { "rtc0",            DEV_RTC,             S_IFCHR | 0644, (254ULL << 8) | 0 },
+    { "vda2",            DEV_VDA2,            S_IFBLK | 0660, (253ULL << 8) | 2 },
+    { "cpu_dma_latency", DEV_CPU_DMA_LATENCY, S_IFCHR | 0666, (10ULL << 8) | 59 },
 };
 
 static uint64_t rng_state = 0x5A17A57A12345678ULL;
@@ -71,8 +75,14 @@ static ssize_t devfs_read(vnode_t *vn, void *buf, size_t len, off_t off) {
     case DEV_NULL:
         return 0;
     case DEV_ZERO:
+    case DEV_FULL:
         memset(buf, 0, len);
         return (ssize_t)len;
+    case DEV_CPU_DMA_LATENCY: {
+        size_t n = MIN(len, 4ULL);
+        memset(buf, 0, n);
+        return (ssize_t)n;
+    }
     case DEV_URANDOM: {
         uint8_t *p = (uint8_t *)buf;
         for (size_t i = 0; i < len; ) {
@@ -100,7 +110,10 @@ static ssize_t devfs_write(vnode_t *vn, const void *buf, size_t len, off_t off) 
     case DEV_NULL:
     case DEV_ZERO:
     case DEV_URANDOM:
+    case DEV_CPU_DMA_LATENCY:
         return (ssize_t)len;
+    case DEV_FULL:
+        return -ENOSPC;
     case DEV_CONSOLE:
         console_write((const char *)buf, len);
         return (ssize_t)len;

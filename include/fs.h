@@ -49,11 +49,13 @@
 #define O_NOFOLLOW  00400000
 #define O_NOATIME   01000000
 #define O_CLOEXEC   02000000
+#define O_PATH      010000000
 #define O_TMPFILE   020200000 /* 0x410000 (includes O_DIRECTORY) */
 
 #define AT_FDCWD            (-100)
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR        0x200
+#define AT_EACCESS          0x200
 #define AT_SYMLINK_FOLLOW   0x400
 #define AT_EMPTY_PATH       0x1000
 
@@ -182,13 +184,17 @@ typedef struct vnode {
     const vnode_ops_t *ops;
     struct vfs_mount  *mnt;
     void              *fs_data;
+    uint8_t            lease_state; /* 0=none(F_UNLCK), 1=F_RDLCK, 2=F_WRLCK */
+    struct file       *lease_file;
 } vnode_t;
 
-#define FILE_TYPE_VNODE   0
-#define FILE_TYPE_PIPE    1
-#define FILE_TYPE_SOCKET  2
-#define FILE_TYPE_EPOLL   3
-#define FILE_TYPE_EVENTFD 4
+#define FILE_TYPE_VNODE    0
+#define FILE_TYPE_PIPE     1
+#define FILE_TYPE_SOCKET   2
+#define FILE_TYPE_EPOLL    3
+#define FILE_TYPE_EVENTFD  4
+#define FILE_TYPE_TIMERFD  5
+#define FILE_TYPE_SIGNALFD 6
 
 typedef struct pipe_buf pipe_buf_t;
 typedef struct ksocket  ksocket_t;
@@ -205,6 +211,13 @@ typedef struct file {
     ksocket_t  *sock;
     kepoll_t   *epoll;
     uint64_t    eventfd_val;
+    bool        eventfd_sem;
+    uint64_t    timerfd_expire_ns;
+    uint64_t    timerfd_interval_ns;
+    int         timerfd_clockid;
+    uint64_t    signalfd_mask;
+    uint32_t    memfd_seals;
+    bool        is_memfd;
     char        path[MAX_PATH];
 } file_t;
 
@@ -252,6 +265,22 @@ void        fd_close_cloexec(fd_table_t *t);
 int         pipe_create(file_t **rfile, file_t **wfile, uint32_t flags);
 bool        pipe_can_read(pipe_buf_t *p);
 bool        pipe_can_write(pipe_buf_t *p);
+size_t      pipe_count(pipe_buf_t *p);
+size_t      pipe_get_cap(pipe_buf_t *p);
+int         pipe_set_cap(pipe_buf_t *p, size_t new_cap);
+uint32_t    pipe_poll_mask(file_t *f);
+
+/* Epoll / EventFD / TimerFD / SignalFD helpers */
+void        epoll_free(kepoll_t *ep);
+ssize_t     eventfd_read(file_t *f, void *buf, size_t len);
+ssize_t     eventfd_write(file_t *f, const void *buf, size_t len);
+ssize_t     timerfd_read(file_t *f, void *buf, size_t len);
+ssize_t     signalfd_read(file_t *f, void *buf, size_t len);
+
+/* POSIX, OFD & BSD advisory file locks (fcntl / flock) */
+void        flock_release_posix(pid_t tgid, dev_t dev, ino_t ino);
+void        flock_release_ofd(file_t *f);
+void        flock_release_pid(pid_t tgid);
 
 /* Built-in filesystems */
 vnode_t    *devfs_create_root(void);
@@ -260,6 +289,7 @@ vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);
 vnode_t    *runtimefs_create_locale_root(void);
 vnode_t    *runtimefs_create_etc_root(void);
+vnode_t    *runtimefs_create_bin_root(const char *busybox_path);
 int         runtimefs_lookup_libgcc(vnode_t **out_vn);
 int         runtimefs_lookup_sched_compat(vnode_t **out_vn);
 

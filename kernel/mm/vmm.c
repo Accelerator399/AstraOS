@@ -23,6 +23,29 @@ static uint32_t prot_to_pte_flags(uint32_t prot) {
     return f;
 }
 
+static paddr_t g_sigtramp_pa = 0;
+
+static paddr_t mm_get_sigtramp_pa(void) {
+    if (!g_sigtramp_pa) {
+        paddr_t pa = pmm_alloc_page();
+        if (!pa) return 0;
+        uint32_t *code = (uint32_t *)pa_to_va(pa);
+        memset(code, 0, PAGE_SIZE);
+#if defined(ARCH_RISCV64)
+        /* addi a7, zero, 139 (SYS_rt_sigreturn); ecall */
+        code[0] = 0x08b00893U;
+        code[1] = 0x00000073U;
+#elif defined(ARCH_LOONGARCH64)
+        /* ori $a7($r11), $zero, 139 (SYS_rt_sigreturn); syscall 0 */
+        code[0] = 0x03822c0bU;
+        code[1] = 0x002b0000U;
+#endif
+        arch_icache_flush();
+        g_sigtramp_pa = pa;
+    }
+    return g_sigtramp_pa;
+}
+
 mm_struct_t *mm_create(void) {
     mm_struct_t *mm = (mm_struct_t *)kzalloc(sizeof(mm_struct_t));
     if (!mm) return NULL;
@@ -31,6 +54,13 @@ mm_struct_t *mm_create(void) {
         kfree(mm);
         return NULL;
     }
+    paddr_t tramp = mm_get_sigtramp_pa();
+    if (!tramp || arch_mmu_map(mm->pgtbl_pa, USER_SIGTRAMP_VA, tramp,
+                               PTE_FLAG_U | PTE_FLAG_R | PTE_FLAG_X) < 0) {
+        mm_destroy(mm);
+        return NULL;
+    }
+    pmm_ref_inc(tramp);
     mm->mmap_cursor = USER_MMAP_BASE;
     mm->refcount = 1;
     return mm;
@@ -42,6 +72,7 @@ void mm_ref(mm_struct_t *mm) {
 
 void mm_destroy(mm_struct_t *mm) {
     if (!mm) return;
+    shm_on_mm_destroy(mm);
     vma_t *v = mm->vmas;
     while (v) {
         vma_t *next = v->next;
@@ -77,6 +108,8 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
     start = PAGE_ALIGN_DOWN(start);
     end   = PAGE_ALIGN_UP(end);
     if (end <= start) return 0;
+    if (start >= USER_VA_MAX) return 0;
+    if (end > USER_VA_MAX) end = USER_VA_MAX;
 
     /* Unmap and unref physical pages in range */
     for (vaddr_t va = start; va < end; va += PAGE_SIZE) {
@@ -142,6 +175,12 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
             pp = &v->next;
         }
     }
+    /* Keep locked_pages in sync with VMA list */
+    size_t lck = 0;
+    for (vma_t *v = mm->vmas; v; v = v->next) {
+        if (v->flags & VMA_LOCKED) lck += (size_t)(v->end - v->start) >> PAGE_SHIFT;
+    }
+    mm->locked_pages = lck;
     return 0;
 }
 
@@ -268,10 +307,17 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
     dst->mmap_cursor = src->mmap_cursor;
 
     for (vma_t *v = src->vmas; v; v = v->next) {
-        if (mm_add_vma(dst, v->start, v->end, v->prot, v->flags,
+        /* mlock() is not inherited across fork(); VMA_WIPEONFORK is inherited */
+        uint32_t child_flags = v->flags & ~VMA_LOCKED;
+        if (mm_add_vma(dst, v->start, v->end, v->prot, child_flags,
                        v->vn, v->file_off, v->file_size) < 0) {
             mm_destroy(dst);
             return NULL;
+        }
+
+        if (v->flags & VMA_WIPEONFORK) {
+            /* Child faults fresh zero pages instead of inheriting parent data */
+            continue;
         }
 
         bool is_shared = (v->flags & VMA_MAP_SHARED) != 0;
@@ -302,6 +348,7 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
             }
         }
     }
+    shm_on_mm_clone(src, dst);
     arch_tlb_flush_all();
     return dst;
 }
@@ -406,7 +453,7 @@ int mm_ensure_user_readable(mm_struct_t *mm, vaddr_t va, size_t len) {
     vaddr_t end = PAGE_ALIGN_UP(va + len);
     for (; p < end; p += PAGE_SIZE) {
         pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, p, false);
-        if (!pte || !arch_pte_is_valid(*pte)) {
+        if (!pte || !arch_pte_is_valid(*pte) || !(arch_pte_to_flags(*pte) & PTE_FLAG_R)) {
             int rc = mm_handle_fault(mm, p, false, false);
             if (rc < 0) return -EFAULT;
         }

@@ -40,6 +40,7 @@ CORE_SRCS := \
 	kernel/syscall/syscall.c \
 	kernel/syscall/sys_fs.c \
 	kernel/syscall/sys_mm.c \
+	kernel/syscall/sys_ipc.c \
 	kernel/syscall/sys_proc.c \
 	kernel/syscall/sys_net.c
 

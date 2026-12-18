@@ -263,7 +263,7 @@ paddr_t arch_pgtbl_current(void) {
 }
 
 bool arch_pte_is_valid(pte_t pte) {
-    return (pte & LA_PTE_V) != 0;
+    return (pte & LA_PTE_P) != 0;
 }
 
 paddr_t arch_pte_to_pa(pte_t pte) {
@@ -282,7 +282,8 @@ uint32_t arch_pte_to_flags(pte_t pte) {
 }
 
 pte_t arch_make_pte(paddr_t pa, uint32_t flags) {
-    uint64_t pte = (pa & 0x0000FFFFFFFFF000ULL) | LA_PTE_V | LA_PTE_P | LA_PTE_MAT_CC;
+    uint64_t pte = (pa & 0x0000FFFFFFFFF000ULL) | LA_PTE_P | LA_PTE_MAT_CC;
+    if (flags & (PTE_FLAG_R | PTE_FLAG_W | PTE_FLAG_X)) pte |= LA_PTE_V;
     if (flags & PTE_FLAG_U)  pte |= LA_PTE_PLV3;
     if (flags & PTE_FLAG_W)  pte |= LA_PTE_D | LA_PTE_W;
     if (!(flags & PTE_FLAG_R)) pte |= LA_PTE_NR;
@@ -316,7 +317,7 @@ int arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags) {
     pte_t *pte = arch_mmu_walk(root_pa, va, true);
     if (!pte) return -1;
     *pte = arch_make_pte(pa, flags);
-    arch_tlb_flush_va(va);
+    if (root_pa == current_pgdl) arch_tlb_flush_va(va);
     return 0;
 }
 
@@ -325,7 +326,7 @@ int arch_mmu_unmap(paddr_t root_pa, vaddr_t va, paddr_t *old_pa) {
     if (!pte || !(*pte & LA_PTE_P)) return -1;
     if (old_pa) *old_pa = arch_pte_to_pa(*pte);
     *pte = 0;
-    arch_tlb_flush_va(va);
+    if (root_pa == current_pgdl) arch_tlb_flush_va(va);
     return 0;
 }
 
@@ -354,7 +355,6 @@ void la_trap_handler(trapframe_t *tf) {
         if (estat & (1ULL << 11)) { /* Timer interrupt */
             CSR_WRITE(0x44, 1ULL); /* Clear TI via CSR_TICLR */
             g_stats.timer_irqs++;
-            arch_timer_set_next(TICK_INTERVAL_NS);
             sched_tick(arch_time_ns());
             if (from_user && g_current && g_current->need_resched) {
                 g_current->need_resched = false;

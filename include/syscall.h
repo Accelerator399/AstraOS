@@ -15,6 +15,7 @@
 #define SYS_dup3            24
 #define SYS_fcntl           25
 #define SYS_ioctl           29
+#define SYS_flock           32
 #define SYS_mknodat         33
 #define SYS_mkdirat         34
 #define SYS_unlinkat        35
@@ -52,13 +53,21 @@
 #define SYS_sendfile        71
 #define SYS_pselect6        72
 #define SYS_ppoll           73
+#define SYS_signalfd4       74
+#define SYS_splice          76
 #define SYS_readlinkat      78
 #define SYS_fstatat         79
 #define SYS_fstat           80
 #define SYS_sync            81
 #define SYS_fsync           82
 #define SYS_fdatasync       83
+#define SYS_timerfd_create  85
+#define SYS_timerfd_settime 86
+#define SYS_timerfd_gettime 87
 #define SYS_utimensat       88
+#define SYS_capget          90
+#define SYS_capset          91
+#define SYS_personality     92
 #define SYS_exit            93
 #define SYS_exit_group      94
 #define SYS_waitid          95
@@ -81,6 +90,9 @@
 #define SYS_sched_setaffinity 122
 #define SYS_sched_getaffinity 123
 #define SYS_sched_yield     124
+#define SYS_sched_get_priority_max 125
+#define SYS_sched_get_priority_min 126
+#define SYS_sched_rr_get_interval  127
 #define SYS_kill            129
 #define SYS_tkill           130
 #define SYS_tgkill          131
@@ -101,6 +113,8 @@
 #define SYS_getresuid       148
 #define SYS_setresgid       149
 #define SYS_getresgid       150
+#define SYS_setfsuid        151
+#define SYS_setfsgid        152
 #define SYS_times           153
 #define SYS_setpgid         154
 #define SYS_getpgid         155
@@ -123,6 +137,14 @@
 #define SYS_getegid         177
 #define SYS_gettid          178
 #define SYS_sysinfo         179
+#define SYS_msgget          186
+#define SYS_msgctl          187
+#define SYS_msgrcv          188
+#define SYS_msgsnd          189
+#define SYS_semget          190
+#define SYS_semctl          191
+#define SYS_semtimedop      192
+#define SYS_semop           193
 #define SYS_shmget          194
 #define SYS_shmctl          195
 #define SYS_shmat           196
@@ -155,30 +177,48 @@
 #define SYS_munlock         229
 #define SYS_mlockall        230
 #define SYS_munlockall      231
+#define SYS_mincore         232
 #define SYS_madvise         233
 #define SYS_accept4         242
 #define SYS_wait4           260
 #define SYS_prlimit64       261
+#define SYS_sched_setattr   274
+#define SYS_sched_getattr   275
 #define SYS_renameat2       276
 #define SYS_getrandom       278
+#define SYS_memfd_create    279
 #define SYS_membarrier      283
+#define SYS_mlock2          284
 #define SYS_copy_file_range 285
+#define SYS_preadv2         286
+#define SYS_pwritev2        287
 #define SYS_statx           291
 #define SYS_rseq            293
 #define SYS_clone3          435
 #define SYS_faccessat2      439
+#define SYS_epoll_pwait2    441
 
 void syscall_dispatch(trapframe_t *tf);
+uint64_t clock_realtime_ns(void);
 
 /* Subsystem syscall handlers */
 int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
 int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
+int64_t sys_ipc_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                         uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
 int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1,
                           uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
 int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                          uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
+
+/* SysV IPC helpers */
+void    ipc_cleanup_all(void);
+void    ipc_proc_exit(pid_t tgid);
+size_t  procfs_dump_sysvipc_shm(char *buf, size_t cap);
+size_t  procfs_dump_sysvipc_sem(char *buf, size_t cap);
+size_t  procfs_dump_sysvipc_msg(char *buf, size_t cap);
 
 /* Loopback socket helpers */
 ssize_t ksocket_read(ksocket_t *s, void *buf, size_t len);

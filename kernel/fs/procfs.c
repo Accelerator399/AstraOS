@@ -1,6 +1,7 @@
 #include "fs.h"
 #include "mm.h"
 #include "proc.h"
+#include "syscall.h"
 #include "arch.h"
 #include "console.h"
 #include "string.h"
@@ -10,7 +11,9 @@
 /*
  * /proc Virtual Filesystem (procfs)
  * Exposes Linux-compatible /proc entries (meminfo, cpuinfo, uptime, mounts, stat,
- * self/exe, self/maps, self/stat) AND AstraOS innovation telemetry (/proc/astra_stats).
+ * cmdline, filesystems, loadavg, version, swaps, config, sys/{kernel,fs,vm}, sysvipc,
+ * self, <pid>/{exe,maps,smaps,stat,status,cmdline,comm,mounts,cwd,root,oom_score_adj,fd})
+ * AND AstraOS innovation telemetry (/proc/astra_stats).
  */
 
 enum proc_kind {
@@ -21,15 +24,95 @@ enum proc_kind {
     PROC_MOUNTS,
     PROC_STAT,
     PROC_ASTRA_STATS,
-    PROC_SELF_DIR,
-    PROC_SELF_EXE,
-    PROC_SELF_MAPS,
-    PROC_SELF_STAT,
+    PROC_CMDLINE,
+    PROC_FILESYSTEMS,
+    PROC_LOADAVG,
+    PROC_VERSION,
+    PROC_SWAPS,
+    PROC_CONFIG,
+    PROC_SYS_DIR,
+    PROC_SYS_KERNEL_DIR,
+    PROC_SYS_FS_DIR,
+    PROC_SYS_VM_DIR,
+    PROC_SYSCTL_FILE,
+    PROC_SYSVIPC_DIR,
+    PROC_SYSVIPC_SHM,
+    PROC_SYSVIPC_SEM,
+    PROC_SYSVIPC_MSG,
+    PROC_SELF_LINK,
+    PROC_THREAD_SELF_LINK,
+    PROC_PID_DIR,
+    PROC_PID_EXE,
+    PROC_PID_MAPS,
+    PROC_PID_SMAPS,
+    PROC_PID_STAT,
+    PROC_PID_STATUS,
+    PROC_PID_CMDLINE,
+    PROC_PID_COMM,
+    PROC_PID_MOUNTS,
+    PROC_PID_CWD,
+    PROC_PID_ROOT,
+    PROC_PID_OOM_ADJ,
+    PROC_PID_FD_DIR,
+    PROC_PID_FD_LINK,
+};
+
+#define PROC_ENCODE(k, pid, arg) \
+    ((void *)(uintptr_t)(((uint64_t)(uint8_t)(k) << 56) | \
+                         ((uint64_t)(uint32_t)(pid) << 24) | \
+                         ((uint64_t)(uint32_t)(arg) & 0xFFFFFFULL)))
+#define PROC_KIND(vn) ((enum proc_kind)(((uintptr_t)(vn)->fs_data) >> 56))
+#define PROC_PID(vn)  ((pid_t)((((uintptr_t)(vn)->fs_data) >> 24) & 0xFFFFFFFFULL))
+#define PROC_ARG(vn)  ((uint32_t)(((uintptr_t)(vn)->fs_data) & 0xFFFFFFULL))
+
+typedef struct sysctl_item {
+    enum proc_kind dir_kind;
+    const char    *name;
+    char           val[64];
+} sysctl_item_t;
+
+static sysctl_item_t g_sysctls[] = {
+    /* /proc/sys/kernel/ */
+    { PROC_SYS_KERNEL_DIR, "pid_max",            "32768\n" },
+    { PROC_SYS_KERNEL_DIR, "tainted",            "0\n" },
+    { PROC_SYS_KERNEL_DIR, "threads-max",        "512\n" },
+    { PROC_SYS_KERNEL_DIR, "msgmni",             "64\n" },
+    { PROC_SYS_KERNEL_DIR, "msgmax",             "8192\n" },
+    { PROC_SYS_KERNEL_DIR, "msgmnb",             "16384\n" },
+    { PROC_SYS_KERNEL_DIR, "shmmax",             "33554432\n" },
+    { PROC_SYS_KERNEL_DIR, "shmall",             "8192\n" },
+    { PROC_SYS_KERNEL_DIR, "shmmni",             "64\n" },
+    { PROC_SYS_KERNEL_DIR, "sem",                "250\t32000\t32\t128\n" },
+    { PROC_SYS_KERNEL_DIR, "core_pattern",       "core\n" },
+    { PROC_SYS_KERNEL_DIR, "overflowuid",        "65534\n" },
+    { PROC_SYS_KERNEL_DIR, "overflowgid",        "65534\n" },
+    { PROC_SYS_KERNEL_DIR, "osrelease",          "6.1.0-astra\n" },
+    { PROC_SYS_KERNEL_DIR, "ostype",             "Linux\n" },
+    { PROC_SYS_KERNEL_DIR, "hostname",           "astra-os\n" },
+    { PROC_SYS_KERNEL_DIR, "randomize_va_space", "0\n" },
+    { PROC_SYS_KERNEL_DIR, "cap_last_cap",       "40\n" },
+    { PROC_SYS_KERNEL_DIR, "sched_rr_timeslice_ms", "100\n" },
+    /* /proc/sys/fs/ */
+    { PROC_SYS_FS_DIR, "pipe-max-size",          "65536\n" },
+    { PROC_SYS_FS_DIR, "file-max",               "65536\n" },
+    { PROC_SYS_FS_DIR, "nr_open",                "512\n" },
+    { PROC_SYS_FS_DIR, "lease-break-time",       "45\n" },
+    { PROC_SYS_FS_DIR, "pipe-user-pages-soft",   "16384\n" },
+    { PROC_SYS_FS_DIR, "protected_hardlinks",    "0\n" },
+    { PROC_SYS_FS_DIR, "protected_symlinks",     "0\n" },
+    { PROC_SYS_FS_DIR, "suid_dumpable",          "1\n" },
+    /* /proc/sys/vm/ */
+    { PROC_SYS_VM_DIR, "overcommit_memory",      "0\n" },
+    { PROC_SYS_VM_DIR, "overcommit_ratio",       "50\n" },
+    { PROC_SYS_VM_DIR, "swappiness",             "60\n" },
+    { PROC_SYS_VM_DIR, "max_map_count",          "65530\n" },
+    { PROC_SYS_VM_DIR, "mmap_min_addr",          "4096\n" },
+    { PROC_SYS_VM_DIR, "nr_hugepages",           "0\n" },
 };
 
 static const vnode_ops_t procfs_ops;
 
-static vnode_t *proc_make_vnode(enum proc_kind k, mode_t mode, ino_t ino) {
+static vnode_t *proc_make_vnode_ex(enum proc_kind k, pid_t pid, uint32_t arg, mode_t mode, ino_t ino) {
     vnode_t *vn = (vnode_t *)kzalloc(sizeof(vnode_t));
     if (!vn) return NULL;
     vn->ino = ino;
@@ -38,11 +121,33 @@ static vnode_t *proc_make_vnode(enum proc_kind k, mode_t mode, ino_t ino) {
     vn->dev = 3;
     vn->refcount = 1;
     vn->ops = &procfs_ops;
-    vn->fs_data = (void *)(uintptr_t)k;
+    vn->fs_data = PROC_ENCODE(k, pid, arg);
     return vn;
 }
 
-static size_t procfs_generate(enum proc_kind k, char *buf, size_t cap) {
+static vnode_t *proc_make_vnode(enum proc_kind k, mode_t mode, ino_t ino) {
+    return proc_make_vnode_ex(k, 0, 0, mode, ino);
+}
+
+static proc_t *proc_resolve_target(vnode_t *vn) {
+    pid_t pid = PROC_PID(vn);
+    return (pid > 0) ? proc_find(pid) : proc_current();
+}
+
+static bool parse_uint_str(const char *s, uint32_t *out) {
+    if (!s || !*s) return false;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + (uint64_t)(*p - '0');
+        if (v > 0x7FFFFFFFULL) return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
+    enum proc_kind k = PROC_KIND(vn);
     switch (k) {
     case PROC_MEMINFO: {
         size_t total_kb = (pmm_total_pages() * PAGE_SIZE) / 1024;
@@ -53,9 +158,14 @@ static size_t procfs_generate(enum proc_kind k, char *buf, size_t cap) {
             "MemAvailable:   %8lu kB\n"
             "Buffers:            4096 kB\n"
             "Cached:             4096 kB\n"
+            "SwapCached:            0 kB\n"
+            "Active:             8192 kB\n"
+            "Inactive:           4096 kB\n"
             "SwapTotal:             0 kB\n"
-            "SwapFree:              0 kB\n",
-            total_kb, free_kb, free_kb);
+            "SwapFree:              0 kB\n"
+            "CommitLimit:    %8lu kB\n"
+            "Committed_AS:       4096 kB\n",
+            total_kb, free_kb, free_kb, total_kb);
     }
     case PROC_CPUINFO:
         return (size_t)ksnprintf(buf, cap,
@@ -71,21 +181,74 @@ static size_t procfs_generate(enum proc_kind k, char *buf, size_t cap) {
         return (size_t)ksnprintf(buf, cap, "%lu.%02lu %lu.%02lu\n", sec, cs, sec, cs);
     }
     case PROC_MOUNTS:
+    case PROC_PID_MOUNTS:
         return (size_t)ksnprintf(buf, cap,
             "/dev/vda / ext4 rw,relatime 0 0\n"
             "devfs /dev devtmpfs rw 0 0\n"
             "tmpfs /dev/shm tmpfs rw 0 0\n"
             "proc /proc proc rw 0 0\n"
-            "tmpfs /tmp tmpfs rw 0 0\n");
+            "tmpfs /tmp tmpfs rw 0 0\n"
+            "tmpfs /var/tmp tmpfs rw 0 0\n");
     case PROC_STAT:
         return (size_t)ksnprintf(buf, cap,
             "cpu  100 0 50 1000 0 0 0 0 0 0\n"
             "cpu0 100 0 50 1000 0 0 0 0 0 0\n"
             "ctxt %lu\n"
+            "btime 1765900000\n"
             "processes %lu\n"
             "procs_running 1\n"
             "procs_blocked 0\n",
             g_stats.sched_switches, g_stats.procs_created);
+    case PROC_CMDLINE:
+        return (size_t)ksnprintf(buf, cap, "console=ttyS0 root=/dev/vda rw\n");
+    case PROC_FILESYSTEMS:
+        return (size_t)ksnprintf(buf, cap,
+            "nodev\ttmpfs\n"
+            "nodev\tproc\n"
+            "nodev\tdevtmpfs\n"
+            "\text4\n");
+    case PROC_LOADAVG:
+        return (size_t)ksnprintf(buf, cap, "0.00 0.00 0.00 1/4 10\n");
+    case PROC_VERSION:
+        return (size_t)ksnprintf(buf, cap, "Linux version 6.1.0-astra (gcc) #1 AstraOS 2026\n");
+    case PROC_SWAPS:
+        return (size_t)ksnprintf(buf, cap, "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");
+    case PROC_CONFIG:
+        return (size_t)ksnprintf(buf, cap,
+            "CONFIG_64BIT=y\n"
+            "CONFIG_MMU=y\n"
+            "CONFIG_POSIX_TIMERS=y\n"
+            "CONFIG_FUTEX=y\n"
+            "CONFIG_EPOLL=y\n"
+            "CONFIG_SIGNALFD=y\n"
+            "CONFIG_TIMERFD=y\n"
+            "CONFIG_EVENTFD=y\n"
+            "CONFIG_SYSVIPC=y\n"
+            "CONFIG_SHMEM=y\n"
+            "CONFIG_TMPFS=y\n"
+            "CONFIG_MEMFD_CREATE=y\n"
+            "CONFIG_PROC_FS=y\n"
+            "CONFIG_EXT4_FS=y\n"
+            "CONFIG_FILE_LOCKING=y\n"
+            "CONFIG_UNIX=y\n"
+            "CONFIG_INET=y\n"
+            "CONFIG_NET=y\n"
+            "CONFIG_MULTIUSER=y\n");
+    case PROC_SYSVIPC_SHM:
+        return procfs_dump_sysvipc_shm(buf, cap);
+    case PROC_SYSVIPC_SEM:
+        return procfs_dump_sysvipc_sem(buf, cap);
+    case PROC_SYSVIPC_MSG:
+        return procfs_dump_sysvipc_msg(buf, cap);
+    case PROC_SYSCTL_FILE: {
+        uint32_t idx = PROC_ARG(vn);
+        if (idx >= ARRAY_SIZE(g_sysctls)) return 0;
+        size_t n = strlen(g_sysctls[idx].val);
+        if (n >= cap) n = cap - 1;
+        memcpy(buf, g_sysctls[idx].val, n);
+        buf[n] = '\0';
+        return n;
+    }
     case PROC_ASTRA_STATS: {
         uint64_t bc_total = g_stats.bcache_hits + g_stats.bcache_misses;
         uint64_t bc_pct   = bc_total ? (g_stats.bcache_hits * 100ULL) / bc_total : 0;
@@ -115,19 +278,93 @@ static size_t procfs_generate(enum proc_kind k, char *buf, size_t cap) {
             g_stats.bcache_writebacks, g_stats.sched_switches,
             g_stats.sched_eevdf_picks, g_stats.sched_io_boosts, g_stats.syscalls_total);
     }
-    case PROC_SELF_STAT: {
-        proc_t *p = proc_current();
+    case PROC_PID_STAT: {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p) return 0;
+        char st_ch = (p->state == PROC_ZOMBIE) ? 'Z' : (p->state == PROC_SLEEPING ? 'S' : 'R');
         return (size_t)ksnprintf(buf, cap,
-            "%d (%s) R %d %d %d 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 1 4096 10 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n",
-            p ? p->pid : 1, p ? p->comm : "init", p ? p->ppid : 0, p ? p->pgid : 1, p ? p->sid : 1);
+            "%d (%s) %c %d %d %d 0 -1 0 0 0 0 0 %lu %lu 0 0 %d %d 1 0 1 4096 10 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0\n",
+            p->pid, p->comm[0] ? p->comm : "task", st_ch, p->ppid, p->pgid, p->sid,
+            (unsigned long)(p->utime_ns / 10000000ULL),
+            (unsigned long)(p->stime_ns / 10000000ULL),
+            20 + p->nice, p->nice);
     }
-    case PROC_SELF_MAPS: {
-        proc_t *p = proc_current();
+    case PROC_PID_STATUS: {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p) return 0;
+        const char *st_str = (p->state == PROC_ZOMBIE) ? "Z (zombie)"
+                           : (p->state == PROC_SLEEPING ? "S (sleeping)" : "R (running)");
+        size_t vm_kb = 0;
+        if (p->mm) {
+            for (vma_t *v = p->mm->vmas; v; v = v->next) {
+                vm_kb += (size_t)(v->end - v->start) / 1024;
+            }
+        }
+        int threads = 0;
+        for (int i = 0; i < MAX_PROCS; i++) {
+            if (g_procs[i].state != PROC_UNUSED && g_procs[i].state != PROC_ZOMBIE &&
+                g_procs[i].tgid == p->tgid) {
+                threads++;
+            }
+        }
+        if (threads < 1) threads = 1;
+        size_t vm_lck_kb = p->mm ? (p->mm->locked_pages * PAGE_SIZE) / 1024 : 0;
+        uint64_t cap_hex = (p->euid == 0) ? 0x000001ffffffffffULL : 0ULL;
+        return (size_t)ksnprintf(buf, cap,
+            "Name:\t%s\n"
+            "State:\t%s\n"
+            "Tgid:\t%d\n"
+            "Pid:\t%d\n"
+            "PPid:\t%d\n"
+            "TracerPid:\t0\n"
+            "Uid:\t%u\t%u\t%u\t%u\n"
+            "Gid:\t%u\t%u\t%u\t%u\n"
+            "FDSize:\t%d\n"
+            "VmSize:\t%8lu kB\n"
+            "VmLck:\t%8lu kB\n"
+            "VmRSS:\t%8lu kB\n"
+            "Threads:\t%d\n"
+            "SigPnd:\t%016lx\n"
+            "SigBlk:\t%016lx\n"
+            "CapInh:\t%016lx\n"
+            "CapPrm:\t%016lx\n"
+            "CapEff:\t%016lx\n"
+            "CapBnd:\t000001ffffffffff\n",
+            p->comm[0] ? p->comm : "task", st_str,
+            p->tgid, p->pid, p->ppid,
+            p->uid, p->euid, p->suid, p->fsuid,
+            p->gid, p->egid, p->sgid, p->fsgid,
+            MAX_FD, vm_kb, vm_lck_kb, vm_kb, threads,
+            p->sig_pending, p->sig_mask,
+            0ULL, cap_hex, cap_hex);
+    }
+    case PROC_PID_CMDLINE: {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p) return 0;
+        const char *s = p->exe_path[0] ? p->exe_path : p->comm;
+        size_t n = strlen(s);
+        if (n + 1 >= cap) n = cap - 2;
+        memcpy(buf, s, n);
+        buf[n] = '\0';
+        return n + 1;
+    }
+    case PROC_PID_COMM: {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p) return 0;
+        return (size_t)ksnprintf(buf, cap, "%s\n", p->comm[0] ? p->comm : "task");
+    }
+    case PROC_PID_OOM_ADJ: {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p) return 0;
+        return (size_t)ksnprintf(buf, cap, "%d\n", p->oom_score_adj);
+    }
+    case PROC_PID_MAPS: {
+        proc_t *p = proc_resolve_target(vn);
         size_t pos = 0;
         if (p && p->mm) {
             for (vma_t *v = p->mm->vmas; v && pos + 80 < cap; v = v->next) {
                 pos += (size_t)ksnprintf(buf + pos, cap - pos,
-                    "%012lx-%012lx %c%c%c%c %08lx 00:00 0\n",
+                    "%08lx-%08lx %c%c%c%c %08lx 00:00 0\n",
                     v->start, v->end,
                     (v->prot & VMA_PROT_READ) ? 'r' : '-',
                     (v->prot & VMA_PROT_WRITE) ? 'w' : '-',
@@ -138,38 +375,154 @@ static size_t procfs_generate(enum proc_kind k, char *buf, size_t cap) {
         }
         return pos;
     }
+    case PROC_PID_SMAPS: {
+        proc_t *p = proc_resolve_target(vn);
+        size_t pos = 0;
+        if (p && p->mm) {
+            for (vma_t *v = p->mm->vmas; v && pos + 200 < cap; v = v->next) {
+                size_t sz_kb = (size_t)(v->end - v->start) / 1024;
+                size_t rss_pages = 0;
+                for (vaddr_t va = v->start; va < v->end; va += PAGE_SIZE) {
+                    pte_t *pte = arch_mmu_walk(p->mm->pgtbl_pa, va, false);
+                    if (pte && arch_pte_is_valid(*pte)) rss_pages++;
+                }
+                size_t rss_kb = (rss_pages * PAGE_SIZE) / 1024;
+                size_t lck_kb = (v->flags & VMA_LOCKED) ? rss_kb : 0;
+                pos += (size_t)ksnprintf(buf + pos, cap - pos,
+                    "%08lx-%08lx %c%c%c%c %08lx 00:00 0\n"
+                    "Size:           %8lu kB\n"
+                    "Rss:            %8lu kB\n"
+                    "Pss:            %8lu kB\n"
+                    "Locked:         %8lu kB\n",
+                    v->start, v->end,
+                    (v->prot & VMA_PROT_READ) ? 'r' : '-',
+                    (v->prot & VMA_PROT_WRITE) ? 'w' : '-',
+                    (v->prot & VMA_PROT_EXEC) ? 'x' : '-',
+                    (v->flags & VMA_MAP_SHARED) ? 's' : 'p',
+                    (uint64_t)v->file_off,
+                    sz_kb, rss_kb, rss_kb, lck_kb);
+            }
+        }
+        return pos;
+    }
     default:
         return 0;
     }
 }
 
 static ssize_t procfs_read(vnode_t *vn, void *buf, size_t len, off_t off) {
-    enum proc_kind k = (enum proc_kind)(uintptr_t)vn->fs_data;
-    char tmp[2048];
-    size_t total = procfs_generate(k, tmp, sizeof(tmp));
-    if (off < 0 || (size_t)off >= total) return 0;
+    size_t buf_cap = 16384;
+    char *tmp = (char *)kmalloc(buf_cap);
+    if (!tmp) return -ENOMEM;
+    size_t total = procfs_generate(vn, tmp, buf_cap);
+    if (off < 0 || (size_t)off >= total) {
+        kfree(tmp);
+        return 0;
+    }
     size_t n = MIN(len, total - (size_t)off);
     memcpy(buf, tmp + off, n);
+    kfree(tmp);
     return (ssize_t)n;
 }
 
+static ssize_t procfs_write(vnode_t *vn, const void *buf, size_t len, off_t off) {
+    (void)off;
+    enum proc_kind k = PROC_KIND(vn);
+    proc_t *cur = proc_current();
+    if (k == PROC_PID_OOM_ADJ) {
+        proc_t *t = proc_resolve_target(vn);
+        if (!t) return -ESRCH;
+        char s[32];
+        size_t n = MIN(len, sizeof(s) - 1);
+        memcpy(s, buf, n);
+        s[n] = '\0';
+        char *p = s;
+        while (*p == ' ' || *p == '\t') p++;
+        bool neg = false;
+        if (*p == '-') { neg = true; p++; }
+        else if (*p == '+') p++;
+        if (*p < '0' || *p > '9') return -EINVAL;
+        int val = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10 + (*p - '0');
+            p++;
+        }
+        if (neg) val = -val;
+        if (val < -1000 || val > 1000) return -EINVAL;
+        if (val < t->oom_score_adj && cur && cur->euid != 0) return -EACCES;
+        t->oom_score_adj = val;
+        return (ssize_t)len;
+    }
+    if (k == PROC_SYSCTL_FILE) {
+        if (cur && cur->euid != 0) return -EACCES;
+        uint32_t idx = PROC_ARG(vn);
+        if (idx >= ARRAY_SIZE(g_sysctls)) return -EINVAL;
+        size_t n = MIN(len, sizeof(g_sysctls[idx].val) - 2);
+        memcpy(g_sysctls[idx].val, buf, n);
+        if (n == 0 || g_sysctls[idx].val[n - 1] != '\n') {
+            g_sysctls[idx].val[n++] = '\n';
+        }
+        g_sysctls[idx].val[n] = '\0';
+        return (ssize_t)len;
+    }
+    return -EACCES;
+}
+
 static int procfs_readlink(vnode_t *vn, char *buf, size_t max_len) {
-    enum proc_kind k = (enum proc_kind)(uintptr_t)vn->fs_data;
-    if (k == PROC_SELF_EXE) {
+    enum proc_kind k = PROC_KIND(vn);
+    if (k == PROC_SELF_LINK || k == PROC_THREAD_SELF_LINK) {
         proc_t *p = proc_current();
-        const char *exe = (p && p->exe_path[0]) ? p->exe_path : "/init";
+        char s[32];
+        pid_t id = p ? ((k == PROC_SELF_LINK) ? p->tgid : p->pid) : 1;
+        int n = ksnprintf(s, sizeof(s), "%d", id);
+        size_t c = MIN((size_t)n, max_len);
+        memcpy(buf, s, c);
+        return (int)c;
+    }
+    if (k == PROC_PID_EXE) {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p) return -ENOENT;
+        const char *exe = p->exe_path[0] ? p->exe_path : "/init";
         size_t n = MIN(strlen(exe), max_len);
         memcpy(buf, exe, n);
+        return (int)n;
+    }
+    if (k == PROC_PID_CWD) {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p) return -ENOENT;
+        const char *cwd = p->cwd[0] ? p->cwd : "/";
+        size_t n = MIN(strlen(cwd), max_len);
+        memcpy(buf, cwd, n);
+        return (int)n;
+    }
+    if (k == PROC_PID_ROOT) {
+        size_t n = MIN(1ULL, max_len);
+        if (n) buf[0] = '/';
+        return (int)n;
+    }
+    if (k == PROC_PID_FD_LINK) {
+        proc_t *p = proc_resolve_target(vn);
+        if (!p || !p->fdt) return -ENOENT;
+        file_t *f = fd_get(p->fdt, (int)PROC_ARG(vn));
+        if (!f) return -ENOENT;
+        const char *fp = f->path[0] ? f->path : "/dev/null";
+        size_t n = MIN(strlen(fp), max_len);
+        memcpy(buf, fp, n);
         return (int)n;
     }
     return -EINVAL;
 }
 
 static int procfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
-    enum proc_kind k = (enum proc_kind)(uintptr_t)dir->fs_data;
+    enum proc_kind k = PROC_KIND(dir);
+    pid_t pid = PROC_PID(dir);
+
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
-        vnode_ref(dir); *out = dir; return 0;
+        vnode_ref(dir);
+        *out = dir;
+        return 0;
     }
+
     if (k == PROC_ROOT) {
         if (strcmp(name, "meminfo") == 0)     { *out = proc_make_vnode(PROC_MEMINFO, S_IFREG | 0444, 10); return 0; }
         if (strcmp(name, "cpuinfo") == 0)     { *out = proc_make_vnode(PROC_CPUINFO, S_IFREG | 0444, 11); return 0; }
@@ -177,33 +530,172 @@ static int procfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
         if (strcmp(name, "mounts") == 0)      { *out = proc_make_vnode(PROC_MOUNTS, S_IFREG | 0444, 13); return 0; }
         if (strcmp(name, "stat") == 0)        { *out = proc_make_vnode(PROC_STAT, S_IFREG | 0444, 14); return 0; }
         if (strcmp(name, "astra_stats") == 0) { *out = proc_make_vnode(PROC_ASTRA_STATS, S_IFREG | 0444, 15); return 0; }
-        if (strcmp(name, "self") == 0 || (name[0] >= '1' && name[0] <= '9')) {
-            *out = proc_make_vnode(PROC_SELF_DIR, S_IFDIR | 0555, 20);
-            return 0;
+        if (strcmp(name, "cmdline") == 0)     { *out = proc_make_vnode(PROC_CMDLINE, S_IFREG | 0444, 16); return 0; }
+        if (strcmp(name, "filesystems") == 0) { *out = proc_make_vnode(PROC_FILESYSTEMS, S_IFREG | 0444, 17); return 0; }
+        if (strcmp(name, "loadavg") == 0)     { *out = proc_make_vnode(PROC_LOADAVG, S_IFREG | 0444, 18); return 0; }
+        if (strcmp(name, "version") == 0)     { *out = proc_make_vnode(PROC_VERSION, S_IFREG | 0444, 19); return 0; }
+        if (strcmp(name, "swaps") == 0)       { *out = proc_make_vnode(PROC_SWAPS, S_IFREG | 0444, 20); return 0; }
+        if (strcmp(name, "config") == 0)      { *out = proc_make_vnode(PROC_CONFIG, S_IFREG | 0444, 25); return 0; }
+        if (strcmp(name, "sys") == 0)         { *out = proc_make_vnode(PROC_SYS_DIR, S_IFDIR | 0555, 21); return 0; }
+        if (strcmp(name, "sysvipc") == 0)     { *out = proc_make_vnode(PROC_SYSVIPC_DIR, S_IFDIR | 0555, 22); return 0; }
+        if (strcmp(name, "self") == 0)        { *out = proc_make_vnode(PROC_SELF_LINK, S_IFLNK | 0777, 23); return 0; }
+        if (strcmp(name, "thread-self") == 0) { *out = proc_make_vnode(PROC_THREAD_SELF_LINK, S_IFLNK | 0777, 24); return 0; }
+
+        uint32_t npid = 0;
+        if (parse_uint_str(name, &npid) && npid > 0) {
+            proc_t *t = proc_find((pid_t)npid);
+            if (!t) return -ENOENT;
+            *out = proc_make_vnode_ex(PROC_PID_DIR, (pid_t)npid, 0, S_IFDIR | 0555, 10000 + npid);
+            return *out ? 0 : -ENOMEM;
         }
-    } else if (k == PROC_SELF_DIR) {
-        if (strcmp(name, "exe") == 0)  { *out = proc_make_vnode(PROC_SELF_EXE, S_IFLNK | 0777, 21); return 0; }
-        if (strcmp(name, "maps") == 0) { *out = proc_make_vnode(PROC_SELF_MAPS, S_IFREG | 0444, 22); return 0; }
-        if (strcmp(name, "stat") == 0) { *out = proc_make_vnode(PROC_SELF_STAT, S_IFREG | 0444, 23); return 0; }
-        if (strcmp(name, "cmdline") == 0) { *out = proc_make_vnode(PROC_SELF_STAT, S_IFREG | 0444, 24); return 0; }
+        return -ENOENT;
     }
+
+    if (k == PROC_SYS_DIR) {
+        if (strcmp(name, "kernel") == 0) { *out = proc_make_vnode(PROC_SYS_KERNEL_DIR, S_IFDIR | 0555, 101); return 0; }
+        if (strcmp(name, "fs") == 0)     { *out = proc_make_vnode(PROC_SYS_FS_DIR, S_IFDIR | 0555, 102); return 0; }
+        if (strcmp(name, "vm") == 0)     { *out = proc_make_vnode(PROC_SYS_VM_DIR, S_IFDIR | 0555, 103); return 0; }
+        return -ENOENT;
+    }
+
+    if (k == PROC_SYS_KERNEL_DIR || k == PROC_SYS_FS_DIR || k == PROC_SYS_VM_DIR) {
+        for (uint32_t i = 0; i < ARRAY_SIZE(g_sysctls); i++) {
+            if (g_sysctls[i].dir_kind == k && strcmp(g_sysctls[i].name, name) == 0) {
+                *out = proc_make_vnode_ex(PROC_SYSCTL_FILE, 0, i, S_IFREG | 0644, 200 + i);
+                return *out ? 0 : -ENOMEM;
+            }
+        }
+        return -ENOENT;
+    }
+
+    if (k == PROC_SYSVIPC_DIR) {
+        if (strcmp(name, "shm") == 0) { *out = proc_make_vnode(PROC_SYSVIPC_SHM, S_IFREG | 0444, 301); return 0; }
+        if (strcmp(name, "sem") == 0) { *out = proc_make_vnode(PROC_SYSVIPC_SEM, S_IFREG | 0444, 302); return 0; }
+        if (strcmp(name, "msg") == 0) { *out = proc_make_vnode(PROC_SYSVIPC_MSG, S_IFREG | 0444, 303); return 0; }
+        return -ENOENT;
+    }
+
+    if (k == PROC_PID_DIR) {
+        proc_t *t = proc_resolve_target(dir);
+        if (!t) return -ENOENT;
+        ino_t base_ino = (ino_t)(20000 + pid * 32);
+        if (strcmp(name, "exe") == 0)           { *out = proc_make_vnode_ex(PROC_PID_EXE, pid, 0, S_IFLNK | 0777, base_ino + 1); return 0; }
+        if (strcmp(name, "maps") == 0)          { *out = proc_make_vnode_ex(PROC_PID_MAPS, pid, 0, S_IFREG | 0444, base_ino + 2); return 0; }
+        if (strcmp(name, "smaps") == 0)         { *out = proc_make_vnode_ex(PROC_PID_SMAPS, pid, 0, S_IFREG | 0444, base_ino + 12); return 0; }
+        if (strcmp(name, "stat") == 0)          { *out = proc_make_vnode_ex(PROC_PID_STAT, pid, 0, S_IFREG | 0444, base_ino + 3); return 0; }
+        if (strcmp(name, "status") == 0)        { *out = proc_make_vnode_ex(PROC_PID_STATUS, pid, 0, S_IFREG | 0444, base_ino + 4); return 0; }
+        if (strcmp(name, "cmdline") == 0)       { *out = proc_make_vnode_ex(PROC_PID_CMDLINE, pid, 0, S_IFREG | 0444, base_ino + 5); return 0; }
+        if (strcmp(name, "comm") == 0)          { *out = proc_make_vnode_ex(PROC_PID_COMM, pid, 0, S_IFREG | 0644, base_ino + 6); return 0; }
+        if (strcmp(name, "mounts") == 0)        { *out = proc_make_vnode_ex(PROC_PID_MOUNTS, pid, 0, S_IFREG | 0444, base_ino + 7); return 0; }
+        if (strcmp(name, "cwd") == 0)           { *out = proc_make_vnode_ex(PROC_PID_CWD, pid, 0, S_IFLNK | 0777, base_ino + 8); return 0; }
+        if (strcmp(name, "root") == 0)          { *out = proc_make_vnode_ex(PROC_PID_ROOT, pid, 0, S_IFLNK | 0777, base_ino + 9); return 0; }
+        if (strcmp(name, "oom_score_adj") == 0) { *out = proc_make_vnode_ex(PROC_PID_OOM_ADJ, pid, 0, S_IFREG | 0644, base_ino + 10); return 0; }
+        if (strcmp(name, "fd") == 0)            { *out = proc_make_vnode_ex(PROC_PID_FD_DIR, pid, 0, S_IFDIR | 0500, base_ino + 11); return 0; }
+        return -ENOENT;
+    }
+
+    if (k == PROC_PID_FD_DIR) {
+        proc_t *t = proc_resolve_target(dir);
+        if (!t || !t->fdt) return -ENOENT;
+        uint32_t fd = 0;
+        if (!parse_uint_str(name, &fd) || fd >= MAX_FD) return -ENOENT;
+        if (!fd_get(t->fdt, (int)fd)) return -ENOENT;
+        *out = proc_make_vnode_ex(PROC_PID_FD_LINK, pid, fd, S_IFLNK | 0700, 100000 + pid * 1024 + fd);
+        return *out ? 0 : -ENOMEM;
+    }
+
     return -ENOENT;
 }
 
 static int procfs_readdir(vnode_t *dir, off_t *off, char *name_out, size_t name_max,
                           ino_t *ino_out, uint8_t *type_out) {
-    static const char *root_names[] = { ".", "..", "meminfo", "cpuinfo", "uptime", "mounts", "stat", "astra_stats", "self" };
-    enum proc_kind k = (enum proc_kind)(uintptr_t)dir->fs_data;
+    static const char *root_names[] = {
+        ".", "..", "meminfo", "cpuinfo", "uptime", "mounts", "stat",
+        "astra_stats", "cmdline", "filesystems", "loadavg", "version",
+        "swaps", "sys", "sysvipc", "self"
+    };
+    static const uint8_t root_types[] = {
+        DT_DIR, DT_DIR, DT_REG, DT_REG, DT_REG, DT_REG, DT_REG,
+        DT_REG, DT_REG, DT_REG, DT_REG, DT_REG,
+        DT_REG, DT_DIR, DT_DIR, DT_LNK
+    };
+    enum proc_kind k = PROC_KIND(dir);
+    size_t idx = (size_t)*off;
+
     if (k == PROC_ROOT) {
-        size_t idx = (size_t)*off;
-        if (idx >= ARRAY_SIZE(root_names)) return 0;
-        strncpy(name_out, root_names[idx], name_max - 1);
+        if (idx < ARRAY_SIZE(root_names)) {
+            strncpy(name_out, root_names[idx], name_max - 1);
+            name_out[name_max - 1] = '\0';
+            *ino_out = 10 + idx;
+            *type_out = root_types[idx];
+            *off = (off_t)(idx + 1);
+            return 1;
+        }
+        /* List live PIDs after static entries */
+        size_t pi = idx - ARRAY_SIZE(root_names);
+        while (pi < MAX_PROCS) {
+            if (g_procs[pi].state != PROC_UNUSED && g_procs[pi].pid > 0) {
+                ksnprintf(name_out, name_max, "%d", g_procs[pi].pid);
+                *ino_out = 10000 + (ino_t)g_procs[pi].pid;
+                *type_out = DT_DIR;
+                *off = (off_t)(ARRAY_SIZE(root_names) + pi + 1);
+                return 1;
+            }
+            pi++;
+        }
+        return 0;
+    }
+
+    if (k == PROC_SYS_DIR) {
+        static const char *sys_names[] = { ".", "..", "kernel", "fs", "vm" };
+        if (idx >= ARRAY_SIZE(sys_names)) return 0;
+        strncpy(name_out, sys_names[idx], name_max - 1);
         name_out[name_max - 1] = '\0';
-        *ino_out = 10 + idx;
-        *type_out = (idx < 2 || idx == 8) ? DT_DIR : DT_REG;
+        *ino_out = 100 + idx;
+        *type_out = DT_DIR;
         *off = (off_t)(idx + 1);
         return 1;
     }
+
+    if (k == PROC_SYS_KERNEL_DIR || k == PROC_SYS_FS_DIR || k == PROC_SYS_VM_DIR) {
+        if (idx == 0) { strncpy(name_out, ".", name_max); *ino_out = dir->ino; *type_out = DT_DIR; *off = 1; return 1; }
+        if (idx == 1) { strncpy(name_out, "..", name_max); *ino_out = 21; *type_out = DT_DIR; *off = 2; return 1; }
+        size_t cur = 2;
+        for (size_t i = 0; i < ARRAY_SIZE(g_sysctls); i++) {
+            if (g_sysctls[i].dir_kind == k) {
+                if (cur == idx) {
+                    strncpy(name_out, g_sysctls[i].name, name_max - 1);
+                    name_out[name_max - 1] = '\0';
+                    *ino_out = 200 + i;
+                    *type_out = DT_REG;
+                    *off = (off_t)(idx + 1);
+                    return 1;
+                }
+                cur++;
+            }
+        }
+        return 0;
+    }
+
+    if (k == PROC_PID_FD_DIR) {
+        proc_t *t = proc_resolve_target(dir);
+        if (!t || !t->fdt) return 0;
+        if (idx == 0) { strncpy(name_out, ".", name_max); *ino_out = dir->ino; *type_out = DT_DIR; *off = 1; return 1; }
+        if (idx == 1) { strncpy(name_out, "..", name_max); *ino_out = dir->ino - 11; *type_out = DT_DIR; *off = 2; return 1; }
+        int fd = (int)(idx - 2);
+        while (fd < MAX_FD) {
+            if (t->fdt->entries[fd].file) {
+                ksnprintf(name_out, name_max, "%d", fd);
+                *ino_out = 100000 + (ino_t)t->pid * 1024 + (ino_t)fd;
+                *type_out = DT_LNK;
+                *off = (off_t)(fd + 3);
+                return 1;
+            }
+            fd++;
+        }
+        return 0;
+    }
+
     return 0;
 }
 
@@ -221,6 +713,7 @@ static void procfs_release(vnode_t *vn) { kfree(vn); }
 
 static const vnode_ops_t procfs_ops = {
     .read     = procfs_read,
+    .write    = procfs_write,
     .lookup   = procfs_lookup,
     .readdir  = procfs_readdir,
     .readlink = procfs_readlink,

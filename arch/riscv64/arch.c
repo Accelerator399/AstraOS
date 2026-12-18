@@ -23,6 +23,7 @@ extern void rv_trap_vector(void);
 #define RV_PTE_X    (1ULL << 3)
 #define RV_PTE_U    (1ULL << 4)
 #define RV_PTE_G    (1ULL << 5)
+#define RV_PTE_PROTNONE RV_PTE_G /* Software PROT_NONE marker (V=0, G=1; Linux RISC-V convention) */
 #define RV_PTE_A    (1ULL << 6)
 #define RV_PTE_D    (1ULL << 7)
 #define RV_PTE_COW  (1ULL << 8)   /* RSW bit 0 */
@@ -186,9 +187,9 @@ static void free_pgtbl_level(paddr_t pa, int level) {
     int limit = (level == 2) ? 256 : 512;
     for (int i = 0; i < limit; i++) {
         uint64_t e = pt[i];
-        if (!(e & RV_PTE_V)) continue;
+        if (!(e & (RV_PTE_V | RV_PTE_PROTNONE))) continue;
         paddr_t child_pa = ((e >> 10) & 0xFFFFFFFFFFFULL) << 12;
-        bool is_leaf = (e & (RV_PTE_R | RV_PTE_W | RV_PTE_X)) != 0;
+        bool is_leaf = (e & (RV_PTE_R | RV_PTE_W | RV_PTE_X | RV_PTE_PROTNONE)) != 0;
         if (is_leaf || level == 0) {
             pmm_ref_dec(child_pa);
         } else {
@@ -220,7 +221,7 @@ paddr_t arch_pgtbl_current(void) {
 }
 
 bool arch_pte_is_valid(pte_t pte) {
-    return (pte & RV_PTE_V) != 0;
+    return (pte & (RV_PTE_V | RV_PTE_PROTNONE)) != 0;
 }
 
 paddr_t arch_pte_to_pa(pte_t pte) {
@@ -239,6 +240,14 @@ uint32_t arch_pte_to_flags(pte_t pte) {
 }
 
 pte_t arch_make_pte(paddr_t pa, uint32_t flags) {
+    if (!(flags & (PTE_FLAG_R | PTE_FLAG_W | PTE_FLAG_X))) {
+        /* Sv39 prohibits V=1 leaf PTEs without R/W/X; encode PROT_NONE with V=0, PROTNONE=1 */
+        uint64_t pte = ((pa >> 12) << 10) | RV_PTE_PROTNONE;
+        if (flags & PTE_FLAG_U) pte |= RV_PTE_U;
+        if (flags & PTE_FLAG_COW) pte |= RV_PTE_COW;
+        if (flags & PTE_FLAG_SHARED) pte |= RV_PTE_SH;
+        return pte;
+    }
     uint64_t pte = ((pa >> 12) << 10) | RV_PTE_V | RV_PTE_A | RV_PTE_D;
     if (flags & PTE_FLAG_R) pte |= RV_PTE_R;
     if (flags & PTE_FLAG_W) pte |= RV_PTE_W;
@@ -274,16 +283,16 @@ int arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags) {
     pte_t *pte = arch_mmu_walk(root_pa, va, true);
     if (!pte) return -1;
     *pte = arch_make_pte(pa, flags);
-    arch_tlb_flush_va(va);
+    if (root_pa == arch_pgtbl_current()) arch_tlb_flush_va(va);
     return 0;
 }
 
 int arch_mmu_unmap(paddr_t root_pa, vaddr_t va, paddr_t *old_pa) {
     pte_t *pte = arch_mmu_walk(root_pa, va, false);
-    if (!pte || !(*pte & RV_PTE_V)) return -1;
+    if (!pte || !(*pte & (RV_PTE_V | RV_PTE_PROTNONE))) return -1;
     if (old_pa) *old_pa = arch_pte_to_pa(*pte);
     *pte = 0;
-    arch_tlb_flush_va(va);
+    if (root_pa == arch_pgtbl_current()) arch_tlb_flush_va(va);
     return 0;
 }
 
@@ -311,7 +320,6 @@ void rv_trap_handler(trapframe_t *tf) {
     if (is_irq) {
         if (code == 5) { /* Supervisor timer interrupt */
             g_stats.timer_irqs++;
-            arch_timer_set_next(TICK_INTERVAL_NS);
             sched_tick(arch_time_ns());
             if (from_user && g_current && g_current->need_resched) {
                 g_current->need_resched = false;

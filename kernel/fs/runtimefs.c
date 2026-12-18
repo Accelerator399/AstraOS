@@ -17,6 +17,7 @@ typedef struct rt_blob {
 } rt_blob_t;
 
 extern const rt_blob_t g_rt_libgcc;
+extern const rt_blob_t g_rt_sched_compat;
 extern const rt_blob_t g_rt_locale_files[];
 extern const size_t    g_rt_locale_count;
 
@@ -122,6 +123,7 @@ static vnode_t *rt_make_file_vnode(const rt_blob_t *blob, mode_t mode, ino_t ino
 
 /* Cached singleton libgcc_s.so.1 vnode so repeated dlopen() doesn't re-decompress */
 static vnode_t *g_libgcc_vn = NULL;
+static vnode_t *g_sched_compat_vn = NULL;
 
 int runtimefs_lookup_libgcc(vnode_t **out_vn) {
     if (g_rt_libgcc.raw_len == 0) return -ENOENT;
@@ -131,6 +133,17 @@ int runtimefs_lookup_libgcc(vnode_t **out_vn) {
     }
     vnode_ref(g_libgcc_vn);
     *out_vn = g_libgcc_vn;
+    return 0;
+}
+
+int runtimefs_lookup_sched_compat(vnode_t **out_vn) {
+    if (g_rt_sched_compat.raw_len == 0) return -ENOENT;
+    if (!g_sched_compat_vn) {
+        g_sched_compat_vn = rt_make_file_vnode(&g_rt_sched_compat, 0755, 9002);
+        if (!g_sched_compat_vn) return -ENOMEM;
+    }
+    vnode_ref(g_sched_compat_vn);
+    *out_vn = g_sched_compat_vn;
     return 0;
 }
 
@@ -173,6 +186,87 @@ vnode_t *runtimefs_create_locale_root(void) {
         /* Also link C.UTF-8 -> C.utf8 via symlink so both spellings work seamlessly */
         root->ops->symlink(root, "C.UTF-8", "C.utf8");
         vnode_unref(c_utf8);
+    }
+    return root;
+}
+
+static void rt_write_text_file(vnode_t *dir, const char *name, mode_t mode, const char *content) {
+    vnode_t *fvn = NULL;
+    if (dir->ops->create(dir, name, mode, &fvn) == 0 && fvn) {
+        fvn->ops->write(fvn, content, strlen(content), 0);
+        vnode_unref(fvn);
+    }
+}
+
+vnode_t *runtimefs_create_etc_root(void) {
+    vnode_t *root = tmpfs_create_root();
+    if (!root) return NULL;
+
+    rt_write_text_file(root, "passwd", 0644,
+        "root:x:0:0:root:/:/bin/sh\n"
+        "daemon:x:1:1:daemon:/usr/sbin:/bin/sh\n"
+        "bin:x:2:2:bin:/bin:/bin/sh\n"
+        "nobody:x:65534:65534:nobody:/:/bin/sh\n");
+    rt_write_text_file(root, "group", 0644,
+        "root:x:0:\n"
+        "daemon:x:1:\n"
+        "bin:x:2:\n"
+        "tty:x:5:\n"
+        "nogroup:x:65534:\n"
+        "nobody:x:65534:\n");
+    rt_write_text_file(root, "hosts", 0644,
+        "127.0.0.1 localhost\n"
+        "::1 localhost\n");
+    rt_write_text_file(root, "nsswitch.conf", 0644,
+        "passwd: files\n"
+        "group: files\n"
+        "shadow: files\n"
+        "hosts: files\n"
+        "protocols: files\n"
+        "services: files\n");
+    rt_write_text_file(root, "protocols", 0644,
+        "ip 0 IP\n"
+        "icmp 1 ICMP\n"
+        "tcp 6 TCP\n"
+        "udp 17 UDP\n");
+    rt_write_text_file(root, "services", 0644,
+        "echo 7/tcp\n"
+        "echo 7/udp\n"
+        "discard 9/tcp\n"
+        "discard 9/udp\n"
+        "http 80/tcp\n");
+    rt_write_text_file(root, "shells", 0644,
+        "/bin/sh\n"
+        "/bin/ash\n"
+        "/bin/bash\n");
+    rt_write_text_file(root, "mtab", 0644,
+        "rootfs / ext4 rw 0 0\n"
+        "proc /proc proc rw 0 0\n"
+        "tmpfs /tmp tmpfs rw 0 0\n");
+    return root;
+}
+
+vnode_t *runtimefs_create_bin_root(const char *busybox_path) {
+    vnode_t *root = tmpfs_create_root();
+    if (!root || !busybox_path) return root;
+
+    static const char *const applets[] = {
+        "sh", "ash", "bash", "busybox",
+        "basename", "dirname", "cp", "mv", "rm", "mkdir", "rmdir", "touch",
+        "sleep", "usleep", "cat", "echo", "ls", "ln", "chmod", "chown", "chgrp",
+        "kill", "killall", "pwd", "true", "false", "test", "[", "[[", "env",
+        "printenv", "head", "tail", "grep", "egrep", "fgrep", "sed", "awk",
+        "cut", "tr", "wc", "sort", "uniq", "find", "xargs", "dd", "sync",
+        "mount", "umount", "uname", "id", "whoami", "groups", "hostname",
+        "date", "mktemp", "readlink", "realpath", "stat", "which", "expr",
+        "seq", "printf", "tee", "cmp", "diff", "ps", "pgrep", "pkill",
+        "timeout", "losetup", "df", "du", "free", "nproc", "yes", "mkfifo",
+        "mknod", "od", "hexdump", "md5sum", "sha256sum", "tar", "gzip",
+        "gunzip", "zcat", "strings", "split", "tac", "rev", "tty", "uptime",
+        "setsid", "nohup", "getopt", "time", "chroot", "dmesg", "fuser"
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(applets); i++) {
+        root->ops->symlink(root, applets[i], busybox_path);
     }
     return root;
 }

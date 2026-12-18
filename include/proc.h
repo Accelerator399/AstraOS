@@ -18,6 +18,26 @@ typedef enum proc_state {
     PROC_ZOMBIE
 } proc_state_t;
 
+/* Exact Linux ABI siginfo_t (128 bytes) */
+typedef struct linux_siginfo {
+    int32_t  si_signo;   /* +0 */
+    int32_t  si_errno;   /* +4 */
+    int32_t  si_code;    /* +8 */
+    int32_t  _pad0;      /* +12 */
+    union {
+        struct {
+            int32_t  si_pid;    /* +16 */
+            uint32_t si_uid;    /* +20 */
+            int32_t  si_status; /* +24 */
+            int32_t  _chld_pad; /* +28 */
+            int64_t  si_utime;  /* +32 */
+            int64_t  si_stime;  /* +40 */
+        };
+        uint64_t si_addr;        /* +16 (fault address for SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP) */
+        uint8_t  _sifields[112]; /* +16..127 */
+    };
+} linux_siginfo_t;
+
 /* POSIX signal action (Linux asm-generic/signal.h layout for RV64 & LA64: NO sa_restorer!) */
 typedef struct ksigaction {
     uint64_t sa_handler;
@@ -47,6 +67,8 @@ typedef struct ksigaction {
 #define SIGCONT   18
 #define SIGSTOP   19
 #define SIGTSTP   20
+#define SIGVTALRM 26
+#define SIGPROF   27
 
 #define SA_NOCLDSTOP 0x00000001
 #define SA_NOCLDWAIT 0x00000002
@@ -59,11 +81,17 @@ typedef struct ksigaction {
 #define SI_USER      0
 #define SI_TKILL     (-6)
 
+#define SS_ONSTACK    1
+#define SS_DISABLE    2
+#define SS_AUTODISARM 0x80000000U
+#define MINSIGSTKSZ   2048
+
 /* Clone flags */
 #define CLONE_VM             0x00000100
 #define CLONE_FS             0x00000200
 #define CLONE_FILES          0x00000400
 #define CLONE_SIGHAND        0x00000800
+#define CLONE_VFORK          0x00004000
 #define CLONE_PARENT         0x00008000
 #define CLONE_THREAD         0x00010000
 #define CLONE_SETTLS         0x00080000
@@ -103,17 +131,45 @@ typedef struct proc {
     void        *wait_chan;       /* Sleep channel (futex addr, pipe, proc, etc.) */
     uint64_t     sleep_until_ns;  /* 0 = indefinite sleep */
 
+    /* Credentials & personality */
+    uid_t        uid, euid, suid, fsuid;
+    gid_t        gid, egid, sgid, fsgid;
+    int          ngroups;
+    gid_t        groups[32];
+    uint32_t     personality;
+    int          oom_score_adj;
+    int          pdeath_sig;
+    uint64_t     timer_slack_ns;
+    bool         is_subreaper;
+    bool         no_new_privs;
+    uint8_t      dumpable;
+    pid_t        vfork_parent;
+
     /* Signals */
     uint64_t     sig_pending;
     uint64_t     sig_mask;
+    uint64_t     saved_sigmask;
+    bool         has_saved_sigmask;
+    vaddr_t      sas_ss_sp;
+    size_t       sas_ss_size;
+    int          sas_ss_flags;
     ksigaction_t sig_actions[NSIG + 1];
     int32_t      sig_code[NSIG + 1];
     pid_t        sig_pid[NSIG + 1];
     uint64_t     sig_addr[NSIG + 1];
-    uint64_t     itimer_real_expire_ns;
-    uint64_t     itimer_real_interval_ns;
+    uint64_t     itimer_expire_ns[3];
+    uint64_t     itimer_interval_ns[3];
+    bool         syscall_restart;
+    uint64_t     syscall_orig_a0;
 
     /* EEVDF Virtual-Deadline Scheduler Fields */
+    pid_t        sched_group;    /* Workload fair-share group (new on execve, inherited on clone) */
+    int          sched_policy;   /* 0=SCHED_OTHER, 1=SCHED_FIFO, 2=SCHED_RR, 6=SCHED_DEADLINE */
+    int          sched_priority; /* 0 for OTHER, 1..99 for FIFO/RR */
+    uint64_t     sched_flags;
+    uint64_t     sched_runtime;
+    uint64_t     sched_deadline;
+    uint64_t     sched_period;
     int          nice;           /* -20 .. +19 */
     uint32_t     weight;         /* Scheduler weight derived from nice */
     uint64_t     slice_ns;       /* Requested latency slice (default 4ms) */
@@ -143,17 +199,22 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
 int64_t proc_execve(const char *path, char *const argv[], char *const envp[]);
 void    proc_exit(int exit_status, bool group_exit);
 int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_uptr);
+int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t rusage_uptr);
+int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns);
 void    proc_kill_all_except(pid_t keep_pid);
 
 /* Signals */
 int     proc_send_signal(proc_t *p, int sig);
 int     proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid);
 int     proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr);
+bool    proc_has_deliverable_signal(proc_t *p);
 void    proc_check_signals(trapframe_t *tf);
 int64_t proc_sigreturn(trapframe_t *tf);
 
 /* EEVDF Scheduler */
 void    sched_init(void);
+void    sched_sync_proc(proc_t *p);
+uint64_t proc_itimer_now_ns(const proc_t *p, int which, uint64_t wall_now);
 void    sched_enqueue(proc_t *p);
 void    sched_yield(void);
 void    sched_sleep(void *chan, uint64_t timeout_ns);

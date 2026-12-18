@@ -1,8 +1,11 @@
 .section .text.boot, "ax"
 .global _start
 _start:
-    /* Only hart 0 boots; park secondary harts */
-    bnez    a0, _park_hart
+    /* First hart to arrive boots (OpenSBI v1.5+ HSM picks any boot hart); park any others */
+    la      t0, _boot_claimed
+    li      t1, 1
+    amoswap.w.aq t2, t1, (t0)
+    bnez    t2, _park_hart
 
     /* Save boot hartid (a0) and FDT pointer (a1) in s0, s1 */
     mv      s0, a0
@@ -65,6 +68,10 @@ _start:
 .align 3
 _start_high_ptr:
     .dword  _start_high
+
+.align 2
+_boot_claimed:
+    .word   0
 
 _park_hart:
     wfi

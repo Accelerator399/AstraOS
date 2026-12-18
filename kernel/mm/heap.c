@@ -52,6 +52,7 @@ static void slab_refill(int cls) {
 
 void *kmalloc(size_t size) {
     if (size == 0) size = 1;
+    if (size > (1ULL << 29)) return NULL; /* Prevent integer wrap & absurd kernel allocs */
     size_t total = ALIGN_UP(size + sizeof(alloc_hdr_t), 16);
     int cls = size_to_class(total);
     if (cls >= 0) {

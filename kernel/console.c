@@ -138,6 +138,12 @@ static int kvformat(fmt_out_t *o, const char *fmt, __builtin_va_list ap) {
             out_uint(o, v, 10, false, width, pad, false);
             break;
         }
+        case 'o': {
+            uint64_t v = (is_long >= 1) ? __builtin_va_arg(ap, uint64_t)
+                                        : (uint64_t)__builtin_va_arg(ap, unsigned int);
+            out_uint(o, v, 8, false, width, pad, false);
+            break;
+        }
         case 'x':
         case 'X': {
             uint64_t v = (is_long >= 1) ? __builtin_va_arg(ap, uint64_t)

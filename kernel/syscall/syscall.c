@@ -17,12 +17,21 @@ void syscall_dispatch(trapframe_t *tf) {
 
     g_stats.syscalls_total++;
 
+    proc_t *cur = g_current;
+    if (cur) {
+        cur->syscall_orig_a0 = a0;
+        cur->syscall_restart = false;
+    }
+
     bool handled = false;
     int64_t ret = 0;
 
     ret = sys_fs_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
     if (!handled) {
         ret = sys_mm_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_ipc_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
     }
     if (!handled) {
         ret = sys_proc_dispatch(tf, nr, a0, a1, a2, a3, a4, a5, &handled);
@@ -39,6 +48,11 @@ void syscall_dispatch(trapframe_t *tf) {
         return;
     }
     if (nr == SYS_rt_sigreturn) {
+        return;
+    }
+
+    if (ret == -ERESTARTSYS && cur) {
+        cur->syscall_restart = true;
         return;
     }
 

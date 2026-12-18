@@ -1,5 +1,6 @@
 #include "fs.h"
 #include "mm.h"
+#include "proc.h"
 #include "arch.h"
 #include "string.h"
 #include "errno.h"
@@ -37,6 +38,9 @@ static vnode_t *tmpfs_new_node(mode_t mode, vnode_t *parent) {
     vn->ino = g_tmpfs_next_ino++;
     vn->mode = mode;
     vn->nlink = S_ISDIR(mode) ? 2 : 1;
+    proc_t *cur = proc_current();
+    vn->uid = cur ? cur->fsuid : 0;
+    vn->gid = cur ? cur->fsgid : 0;
     vn->dev = 4;
     vn->atime = vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
     vn->refcount = 1;
@@ -128,6 +132,11 @@ static int tmpfs_unlink(vnode_t *dir, const char *name, bool is_dir) {
         if (strcmp(de->name, name) == 0) {
             if (is_dir && !S_ISDIR(de->vn->mode)) return -ENOTDIR;
             if (!is_dir && S_ISDIR(de->vn->mode)) return -EISDIR;
+            if (is_dir) {
+                tmpfs_node_t *ctn = (tmpfs_node_t *)de->vn->fs_data;
+                if (ctn && ctn->children) return -ENOTEMPTY;
+                if (dir->nlink > 2) dir->nlink--;
+            }
             *pp = de->next;
             if (de->vn->nlink > 0) de->vn->nlink--;
             vnode_unref(de->vn);
@@ -216,6 +225,9 @@ static int tmpfs_stat(vnode_t *vn, struct kstat *st) {
     st->st_ino = vn->ino;
     st->st_mode = vn->mode;
     st->st_nlink = vn->nlink;
+    st->st_uid = vn->uid;
+    st->st_gid = vn->gid;
+    st->st_rdev = vn->rdev;
     st->st_size = vn->size;
     st->st_blksize = 4096;
     st->st_blocks = (vn->size + 511) / 512;
