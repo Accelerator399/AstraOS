@@ -183,6 +183,8 @@ typedef struct ext4_fs {
     uint32_t   free_inodes;
     uint32_t   num_groups;
     uint64_t   gdt_block;
+    uint32_t   alloc_group_hint;
+    uint32_t   alloc_bit_hint;
     bool       is_64bit;
 } ext4_fs_t;
 
@@ -283,9 +285,11 @@ static int ext4_write_raw_inode(uint32_t ino, const struct ext4_inode *in) {
     return 0;
 }
 
-/* Allocate 1 free physical data block */
+/* Allocate 1 free physical data block using O(1) amortized next-fit cursor */
 static uint64_t ext4_alloc_block(void) {
-    for (uint32_t g = 0; g < g_ext4.num_groups; g++) {
+    uint32_t limit = g_ext4.blocks_per_group;
+    for (uint32_t step = 0; step < g_ext4.num_groups; step++) {
+        uint32_t g = (g_ext4.alloc_group_hint + step) % g_ext4.num_groups;
         struct ext4_group_desc gd;
         if (ext4_read_group_desc(g, &gd) < 0) continue;
         uint32_t fcnt = gd.bg_free_blocks_count_lo;
@@ -295,8 +299,13 @@ static uint64_t ext4_alloc_block(void) {
         uint64_t bmp_blk = gd_block_bitmap(&gd);
         bcache_buf_t *b = bcache_get(g_ext4.dev, bmp_blk);
         if (!b) continue;
-        uint32_t limit = g_ext4.blocks_per_group;
-        for (uint32_t i = 0; i < limit; i++) {
+        uint32_t start_i = (g == g_ext4.alloc_group_hint) ? g_ext4.alloc_bit_hint : 0;
+        for (uint32_t k = 0; k < limit; k++) {
+            uint32_t i = (start_i + k) % limit;
+            if ((i & 7) == 0 && b->data[i >> 3] == 0xFF) {
+                k += 7;
+                continue;
+            }
             if ((b->data[i >> 3] & (1U << (i & 7))) == 0) {
                 uint64_t pblk = (uint64_t)g * g_ext4.blocks_per_group + i;
                 if (pblk == 0 || pblk >= g_ext4.total_blocks) continue;
@@ -304,17 +313,18 @@ static uint64_t ext4_alloc_block(void) {
                 bcache_mark_dirty(b);
                 bcache_put(b);
 
+                g_ext4.alloc_group_hint = g;
+                g_ext4.alloc_bit_hint = (i + 1) % limit;
+
                 fcnt--;
                 gd.bg_free_blocks_count_lo = (uint16_t)(fcnt & 0xFFFF);
                 if (g_ext4.is_64bit) gd.bg_free_blocks_count_hi = (uint16_t)(fcnt >> 16);
                 ext4_write_group_desc(g, &gd);
                 if (g_ext4.free_blocks > 0) g_ext4.free_blocks--;
 
-                /* Zero-initialize newly allocated block */
-                bcache_buf_t *db = bcache_get(g_ext4.dev, pblk);
+                /* Zero-initialize newly allocated block without wasted disk read! */
+                bcache_buf_t *db = bcache_get_zero(g_ext4.dev, pblk);
                 if (db) {
-                    memset(db->data, 0, g_ext4.block_size);
-                    bcache_mark_dirty(db);
                     bcache_put(db);
                 }
                 return pblk;

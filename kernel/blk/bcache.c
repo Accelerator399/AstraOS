@@ -242,6 +242,28 @@ bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no) {
     return b;
 }
 
+bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no) {
+    bcache_buf_t *b = hash_lookup(dev, block_no);
+    if (b) {
+        b->refcount++;
+        memset(b->data, 0, BCACHE_BLOCK_SIZE);
+        b->dirty = true;
+        return b;
+    }
+    b = evict_victim();
+    b->dev = dev;
+    b->block_no = block_no;
+    b->valid = true;
+    b->dirty = true;
+    b->prefetched = false;
+    b->access_cnt = 1;
+    b->refcount = 1;
+    memset(b->data, 0, BCACHE_BLOCK_SIZE);
+    hash_insert(b);
+    lru_push_head(b, 0);
+    return b;
+}
+
 void bcache_mark_dirty(bcache_buf_t *buf) {
     if (buf) buf->dirty = true;
 }
