@@ -164,6 +164,7 @@ typedef struct proc {
     bool         has_threads;
     bool         has_tracees;
     bool         sleep_timed_out;
+    bool         futex_woken;
     uint32_t     personality;
     int          oom_score_adj;
     int          pdeath_sig;
@@ -180,6 +181,7 @@ typedef struct proc {
     /* Signals */
     uint64_t     sig_pending;
     uint64_t     sig_mask;
+    uint64_t     sig_wait_mask;
     uint64_t     saved_sigmask;
     bool         has_saved_sigmask;
     vaddr_t      sas_ss_sp;
@@ -216,6 +218,7 @@ typedef struct proc {
 
     /* Limits */
     struct rlimit rlimits[16];
+    uint64_t      rlim_cpu_next_sec;
 
     /* ptrace state */
     pid_t        tracer_pid;

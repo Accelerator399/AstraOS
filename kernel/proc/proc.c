@@ -1144,6 +1144,13 @@ void proc_kill_all_except(pid_t keep_pid) {
 int proc_send_signal_val(proc_t *p, int sig, int32_t si_code, pid_t sender_pid, uint64_t sival) {
     if (!p || sig < 1 || sig > NSIG) return -EINVAL;
     if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE) return -ESRCH;
+    if (sig >= 32 && p->rlimits[11].rlim_cur < (1ULL << 39)) {
+        uint64_t pend_cnt = 0;
+        for (uint64_t m = p->sig_pending; m; m &= m - 1) pend_cnt++;
+        if (pend_cnt >= p->rlimits[11].rlim_cur) {
+            return -EAGAIN;
+        }
+    }
     if (sig == SIGCONT) {
         p->sig_pending &= ~((1ULL << (SIGSTOP - 1)) | (1ULL << (SIGTSTP - 1)) |
                             (1ULL << (SIGTTIN - 1)) | (1ULL << (SIGTTOU - 1)));
@@ -1161,19 +1168,26 @@ int proc_send_signal_val(proc_t *p, int sig, int32_t si_code, pid_t sender_pid, 
             }
         }
     }
-    p->sig_pending |= (1ULL << (sig - 1));
+    uint64_t bit = 1ULL << (sig - 1);
+    p->sig_pending |= bit;
     p->sig_code[sig] = si_code;
     p->sig_pid[sig]  = sender_pid;
     p->sig_addr[sig] = sival;
+    bool was_irq = arch_irq_enabled();
+    arch_disable_irq();
     if (p->state == PROC_SLEEPING) {
-        p->wait_chan = NULL;
-        p->sleep_until_ns = 0;
-        sched_enqueue(p);
+        if (proc_has_deliverable_signal(p) || (p->sig_wait_mask & bit) ||
+            p->wait_chan == &p->sig_pending) {
+            p->wait_chan = NULL;
+            p->sleep_until_ns = 0;
+            sched_enqueue(p);
+        }
     } else if (sig == SIGKILL && p->state == PROC_STOPPED) {
         p->stop_sig      = 0;
         p->stop_reported = false;
         sched_enqueue(p);
     }
+    if (was_irq) arch_enable_irq();
     return 0;
 }
 
@@ -1184,15 +1198,22 @@ int proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid) {
 int proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr) {
     if (!p || sig < 1 || sig > NSIG) return -EINVAL;
     if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE) return -ESRCH;
-    p->sig_pending |= (1ULL << (sig - 1));
+    uint64_t bit = 1ULL << (sig - 1);
+    p->sig_pending |= bit;
     p->sig_code[sig] = si_code;
     p->sig_pid[sig]  = 0;
     p->sig_addr[sig] = addr;
+    bool was_irq = arch_irq_enabled();
+    arch_disable_irq();
     if (p->state == PROC_SLEEPING) {
-        p->wait_chan = NULL;
-        p->sleep_until_ns = 0;
-        sched_enqueue(p);
+        if (proc_has_deliverable_signal(p) || (p->sig_wait_mask & bit) ||
+            p->wait_chan == &p->sig_pending) {
+            p->wait_chan = NULL;
+            p->sleep_until_ns = 0;
+            sched_enqueue(p);
+        }
     }
+    if (was_irq) arch_enable_irq();
     return 0;
 }
 
@@ -1454,8 +1475,17 @@ void proc_check_signals(trapframe_t *tf) {
     if (!p || !p->mm) return;
 
 recheck:
-    /* Check if SIGSEGV/SIGILL/SIGBUS is ignored or masked: kill immediately to prevent infinite fault loop */
-    uint64_t sync_fatal = p->sig_pending & ((1ULL << (SIGSEGV - 1)) | (1ULL << (SIGILL - 1)) | (1ULL << (SIGBUS - 1)));
+    /* Synchronous CPU faults (si_code > 0) for SIGSEGV/SIGILL/SIGBUS force-kill if masked or ignored
+     * to prevent an infinite fault loop, whereas async kill()/tgkill() (si_code <= 0) obeys sig_mask. */
+    uint64_t sync_fatal = 0;
+    static const int fault_sigs[3] = { SIGSEGV, SIGILL, SIGBUS };
+    for (int i = 0; i < 3; i++) {
+        int fs = fault_sigs[i];
+        uint64_t fbit = 1ULL << (fs - 1);
+        if ((p->sig_pending & fbit) && p->sig_code[fs] > 0) {
+            sync_fatal |= fbit;
+        }
+    }
     uint64_t unmask = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
     uint64_t deliverable = (p->sig_pending & ~p->sig_mask) | (p->sig_pending & unmask) | sync_fatal;
     if (!deliverable) {
@@ -1546,7 +1576,7 @@ recheck:
             sched_stop();
             goto recheck;
         }
-        if ((sig == SIGSEGV || sig == SIGILL || sig == SIGBUS) &&
+        if ((sig == SIGSEGV || sig == SIGILL || sig == SIGBUS) && scode > 0 &&
             (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN || (p->sig_mask & bit))) {
             int code = sig | ((sig_is_coredump(sig) && p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
             proc_exit(code, true);
@@ -1590,7 +1620,7 @@ recheck:
         sf.info.si_signo = sig;
         sf.info.si_errno = 0;
         sf.info.si_code  = scode;
-        if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) {
+        if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) && scode > 0) {
             sf.info.si_addr = saddr;
         } else {
             proc_t *sp = (spid > 0) ? proc_find(spid) : NULL;
@@ -1729,19 +1759,32 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
                 timeout_ns = t ? t : 1;
             }
         }
-        if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
+        uint64_t deadline = timeout_ns ? (arch_time_ns() + timeout_ns) : 0;
         void *ch = futex_chan(p->mm, uaddr);
-        sched_sleep(ch, timeout_ns);
-        /* Check if a SIGKILL arrived while sleeping */
-        if (p->sig_pending & (1ULL << (SIGKILL - 1))) {
-            proc_exit(SIGKILL, true);
-            return -EINTR;
+        for (;;) {
+            if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
+            uint64_t rem = 0;
+            if (deadline) {
+                uint64_t now = arch_time_ns();
+                if (now >= deadline) return -ETIMEDOUT;
+                rem = deadline - now;
+            }
+            p->futex_woken = false;
+            sched_sleep(ch, rem);
+            /* Check if a SIGKILL arrived while sleeping */
+            if (p->sig_pending & (1ULL << (SIGKILL - 1))) {
+                proc_exit(SIGKILL, true);
+                return -EINTR;
+            }
+            if (p->futex_woken) {
+                p->futex_woken = false;
+                return 0;
+            }
+            if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
+            if (deadline && (p->sleep_timed_out || arch_time_ns() >= deadline)) {
+                return -ETIMEDOUT;
+            }
         }
-        if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
-        if (timeout_ns && p->sleep_timed_out) {
-            return -ETIMEDOUT;
-        }
-        return 0;
     }
 
     if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {

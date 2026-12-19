@@ -354,6 +354,21 @@ void sched_tick(uint64_t now_ns) {
         uint64_t delta = (now_ns > g_current->last_run_ns) ? (now_ns - g_current->last_run_ns) : 0;
         g_current->last_run_ns = now_ns;
         g_current->utime_ns += delta;
+        /* Enforce RLIMIT_CPU (resource 0): SIGXCPU at soft limit, SIGKILL at hard limit */
+        uint64_t cpu_soft = g_current->rlimits[0].rlim_cur;
+        uint64_t cpu_hard = g_current->rlimits[0].rlim_max;
+        if (cpu_soft < (1ULL << 39) || cpu_hard < (1ULL << 39)) {
+            uint64_t cpu_sec  = (g_current->utime_ns + g_current->stime_ns) / 1000000000ULL;
+            uint64_t eff_hard = (cpu_hard == 0) ? 1ULL : cpu_hard;
+            uint64_t eff_soft = (cpu_soft == 0) ? 1ULL : cpu_soft;
+            if (cpu_hard < (1ULL << 39) && cpu_sec >= eff_hard) {
+                proc_send_signal(g_current, SIGKILL);
+            } else if (cpu_soft < (1ULL << 39) && cpu_sec >= eff_soft &&
+                       cpu_sec >= g_current->rlim_cpu_next_sec) {
+                g_current->rlim_cpu_next_sec = cpu_sec + 1;
+                proc_send_signal(g_current, 24 /* SIGXCPU */);
+            }
+        }
         /* Check ITIMER_VIRTUAL (SIGVTALRM) and ITIMER_PROF (SIGPROF) */
         for (int k = 1; k <= 2; k++) {
             if (g_current->itimer_expire_ns[k]) {
@@ -738,6 +753,7 @@ int sched_futex_wake(void *chan, int max_wake) {
         p->wait_chan = NULL;
         p->sleep_until_ns = 0;
         p->sleep_timed_out = false;
+        p->futex_woken = true;
         if (boost) p->io_boost = true;
         sched_enqueue(p);
     }
@@ -777,6 +793,7 @@ int sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req) {
             p->wait_chan = NULL;
             p->sleep_until_ns = 0;
             p->sleep_timed_out = false;
+            p->futex_woken = true;
             sched_enqueue(p);
             woken++;
         } else if (requeued < max_req) {

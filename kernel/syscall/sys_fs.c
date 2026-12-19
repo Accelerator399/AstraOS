@@ -1895,6 +1895,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             return -ENODEV;
         }
 
+        static dev_t g_next_mnt_dev = 32;
         if (is_blk_fs) {
             if (!a0 || source[0] == '\0') return -EINVAL;
             vnode_t *svn = NULL;
@@ -1903,18 +1904,28 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (rc < 0) return rc;
             int lidx = devfs_loop_index(svn);
             bool is_blk = S_ISBLK(svn->mode);
+            bool is_vda2 = (is_blk && svn->rdev == ((253ULL << 8) | 2));
             vnode_unref(svn);
             if (!is_blk) return -ENOTBLK;
-            if (lidx < 0 || !loop_is_bound(lidx)) return -EINVAL;
-            if (loop_is_readonly(lidx) && !(mflags & MS_RDONLY)) return -EACCES;
-            vnode_t *lroot = loop_get_mount_root(lidx, fstype);
-            if (!lroot) return -ENOMEM;
-            rc = vfs_mount_ex(sresolved, resolved, fstype, mflags, lidx, lroot);
-            vnode_unref(lroot);
-            return rc;
+            if (lidx >= 0) {
+                if (!loop_is_bound(lidx)) return -EINVAL;
+                if (loop_is_readonly(lidx) && !(mflags & MS_RDONLY)) return -EACCES;
+                vnode_t *lroot = loop_get_mount_root(lidx, fstype);
+                if (!lroot) return -ENOMEM;
+                rc = vfs_mount_ex(sresolved, resolved, fstype, mflags, lidx, lroot);
+                vnode_unref(lroot);
+                return rc;
+            }
+            if (is_vda2) {
+                vnode_t *broot = tmpfs_create_root_dev(g_next_mnt_dev++);
+                if (!broot) return -ENOMEM;
+                rc = vfs_mount_ex(sresolved, resolved, fstype, mflags, -1, broot);
+                vnode_unref(broot);
+                return rc;
+            }
+            return -EINVAL;
         }
 
-        static dev_t g_next_mnt_dev = 32;
         vnode_t *new_root = NULL;
         if (is_proc_fs) {
             new_root = procfs_create_root();

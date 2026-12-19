@@ -771,7 +771,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                     if (a1) {
                         uint64_t rem = target - arch_time_ns();
                         struct timespec rts = { (int64_t)(rem / 1000000000ULL), (int64_t)(rem % 1000000000ULL) };
-                        copy_to_user(a1, &rts, sizeof(rts));
+                        if (copy_to_user(a1, &rts, sizeof(rts)) < 0) return -EFAULT;
                     }
                     return -EINTR;
                 }
@@ -807,7 +807,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                 if (!(flags & 1) && a3) {
                     uint64_t rem = target - arch_time_ns();
                     struct timespec rts = { (int64_t)(rem / 1000000000ULL), (int64_t)(rem % 1000000000ULL) };
-                    copy_to_user(a3, &rts, sizeof(rts));
+                    if (copy_to_user(a3, &rts, sizeof(rts)) < 0) return -EFAULT;
                 }
                 return -EINTR;
             }
@@ -1129,6 +1129,8 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             }
             deadline = arch_time_ns() + dt;
         }
+        int64_t sw_ret = -EAGAIN;
+        p->sig_wait_mask = wait_set;
         for (;;) {
             uint64_t hit = p->sig_pending & wait_set;
             if (hit) {
@@ -1154,9 +1156,10 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                                 si.si_uid   = sp ? sp->uid : p->uid;
                                 si.si_value = saddr;
                             }
-                            if (copy_to_user(a1, &si, sizeof(si)) < 0) return -EFAULT;
+                            if (copy_to_user(a1, &si, sizeof(si)) < 0) { sw_ret = -EFAULT; goto sw_done; }
                         }
-                        return s;
+                        sw_ret = s;
+                        goto sw_done;
                     }
                 }
             }
@@ -1175,11 +1178,11 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                     intr = true;
                     break;
                 }
-                if (intr) return -EINTR;
+                if (intr) { sw_ret = -EINTR; goto sw_done; }
             }
             if (has_to) {
                 uint64_t now = arch_time_ns();
-                if (now >= deadline) return -EAGAIN;
+                if (now >= deadline) { sw_ret = -EAGAIN; goto sw_done; }
                 uint64_t rem = deadline - now;
                 if (rem > 10000000ULL) rem = 10000000ULL;
                 sched_sleep(p, rem ? rem : 1);
@@ -1187,6 +1190,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                 sched_sleep(p, 10000000ULL);
             }
         }
+    sw_done:
+        p->sig_wait_mask = 0;
+        return sw_ret;
     }
 
     case SYS_rt_sigreturn:
@@ -1311,7 +1317,12 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (rl.rlim_cur > rl.rlim_max) return -EINVAL;
         if (p->euid != 0 && rl.rlim_max > p->rlimits[res].rlim_max) return -EPERM;
         if (res == 7 && rl.rlim_max > 1048576ULL) return -EPERM;
-        p->rlimits[res] = rl;
+        for (int i = 0; i < MAX_PROCS; i++) {
+            if (g_procs[i].state != PROC_UNUSED && g_procs[i].tgid == p->tgid) {
+                g_procs[i].rlimits[res] = rl;
+                if (res == 0) g_procs[i].rlim_cpu_next_sec = 0;
+            }
+        }
         return 0;
     }
     case SYS_prlimit64: {
@@ -1329,7 +1340,14 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             if (res == 7 && rl.rlim_max > 1048576ULL) return -EPERM;
         }
         if (a3 && copy_to_user(a3, &t->rlimits[res], sizeof(struct rlimit)) < 0) return -EFAULT;
-        if (a2) t->rlimits[res] = rl;
+        if (a2) {
+            for (int i = 0; i < MAX_PROCS; i++) {
+                if (g_procs[i].state != PROC_UNUSED && g_procs[i].tgid == t->tgid) {
+                    g_procs[i].rlimits[res] = rl;
+                    if (res == 0) g_procs[i].rlim_cpu_next_sec = 0;
+                }
+            }
+        }
         return 0;
     }
 
