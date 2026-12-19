@@ -74,6 +74,7 @@
 #define EHOSTUNREACH 113
 #define EALREADY   114
 #define EINPROGRESS 115
+#define ESTALE     116
 
 /* Internal kernel-only errno for restartable syscalls (never exposed to user) */
 #define ERESTARTSYS 512

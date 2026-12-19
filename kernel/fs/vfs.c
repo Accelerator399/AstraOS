@@ -1,6 +1,7 @@
 #include "fs.h"
 #include "mm.h"
 #include "proc.h"
+#include "arch.h"
 #include "syscall.h"
 #include "console.h"
 #include "string.h"
@@ -16,12 +17,19 @@
 
 typedef struct vfs_mount {
     bool     used;
+    bool     is_boot;
+    bool     expire_mark;
+    int      mount_id;
+    int      loop_idx;
+    uint64_t flags;
+    char     source[MAX_PATH];
     char     target[MAX_PATH];
     char     fstype[32];
     vnode_t *root;
 } vfs_mount_t;
 
 static vfs_mount_t mounts[MAX_MOUNTS];
+static int g_next_mount_id = 1;
 
 void vfs_init(void) {
     memset(mounts, 0, sizeof(mounts));
@@ -100,47 +108,281 @@ int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_
     return 0;
 }
 
-int vfs_mount(const char *target, const char *fstype, vnode_t *root_vn) {
+int vfs_mount_ex(const char *source, const char *target, const char *fstype,
+                 uint64_t flags, int loop_idx, vnode_t *root_vn) {
     if (!target || !root_vn) return -EINVAL;
     char norm[MAX_PATH];
     if (vfs_normalize_path("/", target, norm, sizeof(norm)) < 0) return -EINVAL;
 
-    /* Replace if already mounted at same path */
+    /* Replace if already mounted at same path (or stack-replace for boot mounts) */
     for (int i = 0; i < MAX_MOUNTS; i++) {
         if (mounts[i].used && strcmp(mounts[i].target, norm) == 0) {
+            if (!mounts[i].is_boot && (mounts[i].loop_idx >= 0 || loop_idx >= 0)) {
+                return -EBUSY;
+            }
+            if (mounts[i].loop_idx >= 0 && mounts[i].loop_idx != loop_idx) {
+                loop_on_umount(mounts[i].loop_idx);
+            }
             vnode_ref(root_vn);
             vnode_unref(mounts[i].root);
             mounts[i].root = root_vn;
+            mounts[i].flags = flags;
+            mounts[i].loop_idx = loop_idx;
+            mounts[i].expire_mark = false;
+            strncpy(mounts[i].source, (source && source[0]) ? source : (fstype ? fstype : "none"),
+                    sizeof(mounts[i].source) - 1);
+            mounts[i].source[sizeof(mounts[i].source) - 1] = '\0';
             strncpy(mounts[i].fstype, fstype ? fstype : "unknown", sizeof(mounts[i].fstype) - 1);
+            mounts[i].fstype[sizeof(mounts[i].fstype) - 1] = '\0';
+            if (loop_idx >= 0) loop_set_mounted(loop_idx, true);
             return 0;
         }
     }
     for (int i = 0; i < MAX_MOUNTS; i++) {
         if (!mounts[i].used) {
+            memset(&mounts[i], 0, sizeof(mounts[i]));
             mounts[i].used = true;
+            mounts[i].mount_id = g_next_mount_id++;
+            mounts[i].loop_idx = loop_idx;
+            mounts[i].flags = flags;
+            strncpy(mounts[i].source, (source && source[0]) ? source : (fstype ? fstype : "none"),
+                    sizeof(mounts[i].source) - 1);
             strncpy(mounts[i].target, norm, sizeof(mounts[i].target) - 1);
             strncpy(mounts[i].fstype, fstype ? fstype : "unknown", sizeof(mounts[i].fstype) - 1);
             mounts[i].root = root_vn;
             vnode_ref(root_vn);
+            if (loop_idx >= 0) loop_set_mounted(loop_idx, true);
             return 0;
         }
     }
     return -ENOMEM;
 }
 
-int vfs_umount(const char *target) {
+int vfs_mount(const char *target, const char *fstype, vnode_t *root_vn) {
+    const char *src = fstype ? fstype : "none";
+    if (strcmp(target, "/") == 0) src = "/dev/vda2";
+    return vfs_mount_ex(src, target, fstype, 0, -1, root_vn);
+}
+
+static bool path_is_under_mount(const char *path, const char *mnt) {
+    if (!path || !mnt) return false;
+    size_t ml = strlen(mnt);
+    if (ml == 1 && mnt[0] == '/') return path[0] == '/';
+    return strncmp(path, mnt, ml) == 0 && (path[ml] == '\0' || path[ml] == '/');
+}
+
+int vfs_remount(const char *target, uint64_t new_flags) {
+    char norm[MAX_PATH];
+    if (vfs_normalize_path("/", target, norm, sizeof(norm)) < 0) return -EINVAL;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].used && strcmp(mounts[i].target, norm) == 0) {
+            if (mounts[i].loop_idx >= 0 && !(new_flags & MS_RDONLY) && loop_is_readonly(mounts[i].loop_idx)) {
+                return -EACCES;
+            }
+            if ((new_flags & MS_RDONLY) && !(mounts[i].flags & MS_RDONLY)) {
+                for (int pi = 0; pi < MAX_PROCS; pi++) {
+                    proc_t *pr = &g_procs[pi];
+                    if (pr->state == PROC_UNUSED || pr->state == PROC_ZOMBIE || !pr->fdt) continue;
+                    for (int fd = 0; fd < MAX_FD; fd++) {
+                        file_t *f = pr->fdt->entries[fd].file;
+                        if (f && f->type == FILE_TYPE_VNODE && f->path[0] &&
+                            ((f->flags & O_ACCMODE) != O_RDONLY) &&
+                            path_is_under_mount(f->path, norm)) {
+                            return -EBUSY;
+                        }
+                    }
+                }
+            }
+            mounts[i].flags = new_flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC |
+                                           MS_SYNCHRONOUS | MS_NOSYMFOLLOW |
+                                           MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME);
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
+int vfs_move_mount(const char *src_target, const char *dst_target) {
+    if (!src_target || !dst_target) return -EINVAL;
+    char snorm[MAX_PATH], dnorm[MAX_PATH];
+    if (vfs_normalize_path("/", src_target, snorm, sizeof(snorm)) < 0) return -EINVAL;
+    if (vfs_normalize_path("/", dst_target, dnorm, sizeof(dnorm)) < 0) return -EINVAL;
+    if (strcmp(snorm, "/") == 0) return -EINVAL;
+    if (path_is_under_mount(dnorm, snorm)) return -EINVAL;
+
+    int src_idx = -1;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mounts[i].used) continue;
+        if (strcmp(mounts[i].target, snorm) == 0) src_idx = i;
+        if (strcmp(mounts[i].target, dnorm) == 0) return -EBUSY;
+    }
+    if (src_idx < 0 || mounts[src_idx].is_boot) return -EINVAL;
+
+    size_t slen = strlen(snorm);
+    size_t dlen = strlen(dnorm);
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mounts[i].used || i == src_idx) continue;
+        if (strncmp(mounts[i].target, snorm, slen) == 0 && mounts[i].target[slen] == '/') {
+            size_t tail_len = strlen(mounts[i].target + slen);
+            if (dlen + tail_len + 1 > sizeof(mounts[i].target)) return -ENAMETOOLONG;
+            char updated[MAX_PATH];
+            memcpy(updated, dnorm, dlen);
+            memcpy(updated + dlen, mounts[i].target + slen, tail_len + 1);
+            strcpy(mounts[i].target, updated);
+        }
+    }
+    strncpy(mounts[src_idx].target, dnorm, sizeof(mounts[src_idx].target) - 1);
+    mounts[src_idx].target[sizeof(mounts[src_idx].target) - 1] = '\0';
+    mounts[src_idx].expire_mark = false;
+    return 0;
+}
+
+static bool vfs_mount_is_busy(const vfs_mount_t *m) {
+    const char *mnt_target = m->target;
+    /* Check nested mounts */
+    size_t ml = strlen(mnt_target);
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mounts[i].used) continue;
+        if (strcmp(mounts[i].target, mnt_target) == 0) continue;
+        if (strncmp(mounts[i].target, mnt_target, ml) == 0 && mounts[i].target[ml] == '/') {
+            return true;
+        }
+    }
+    /* Check active processes' cwd and open file descriptors */
+    for (int i = 0; i < MAX_PROCS; i++) {
+        proc_t *p = &g_procs[i];
+        if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE) continue;
+        if (p->cwd_mount_id == m->mount_id ||
+            (p->cwd_mount_id == 0 && path_is_under_mount(p->cwd, mnt_target))) {
+            return true;
+        }
+        if (p->fdt) {
+            for (int fd = 0; fd < MAX_FD; fd++) {
+                file_t *f = p->fdt->entries[fd].file;
+                if (f && f->type == FILE_TYPE_VNODE && f->path[0] &&
+                    path_is_under_mount(f->path, mnt_target)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+int vfs_umount_ex(const char *target, int flags) {
+    if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -EINVAL;
+    if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
     char norm[MAX_PATH];
     if (vfs_normalize_path("/", target, norm, sizeof(norm)) < 0) return -EINVAL;
     if (strcmp(norm, "/") == 0) return -EBUSY;
     for (int i = 0; i < MAX_MOUNTS; i++) {
         if (mounts[i].used && strcmp(mounts[i].target, norm) == 0) {
+            if (!(flags & MNT_DETACH) && vfs_mount_is_busy(&mounts[i])) {
+                mounts[i].expire_mark = false;
+                return -EBUSY;
+            }
+            if (flags & MNT_EXPIRE) {
+                if (!mounts[i].expire_mark) {
+                    mounts[i].expire_mark = true;
+                    return -EAGAIN;
+                }
+            }
+            if (g_inotify_active > 0 && mounts[i].root) {
+                inotify_emit(mounts[i].root->dev, 0, IN_UNMOUNT, 0, NULL);
+            }
+            int lidx = mounts[i].loop_idx;
             vnode_unref(mounts[i].root);
             mounts[i].root = NULL;
             mounts[i].used = false;
+            mounts[i].expire_mark = false;
+            mounts[i].loop_idx = -1;
+            if (lidx >= 0) loop_on_umount(lidx);
             return 0;
         }
     }
     return -EINVAL;
+}
+
+int vfs_umount(const char *target) {
+    return vfs_umount_ex(target, 0);
+}
+
+void vfs_mark_boot_mounts(void) {
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].used) mounts[i].is_boot = true;
+    }
+}
+
+void vfs_umount_dynamic_all(void) {
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].used && !mounts[i].is_boot) {
+            int lidx = mounts[i].loop_idx;
+            vnode_unref(mounts[i].root);
+            mounts[i].root = NULL;
+            mounts[i].used = false;
+            mounts[i].loop_idx = -1;
+            if (lidx >= 0) loop_on_umount(lidx);
+        }
+    }
+}
+
+size_t vfs_dump_mounts(char *buf, size_t cap) {
+    size_t pos = 0;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mounts[i].used) continue;
+        char opts[128];
+        int opos = ksnprintf(opts, sizeof(opts), "%s", (mounts[i].flags & MS_RDONLY) ? "ro" : "rw");
+        if (mounts[i].flags & MS_NOSUID) opos += ksnprintf(opts + opos, sizeof(opts) - (size_t)opos, ",nosuid");
+        if (mounts[i].flags & MS_NODEV)  opos += ksnprintf(opts + opos, sizeof(opts) - (size_t)opos, ",nodev");
+        if (mounts[i].flags & MS_NOEXEC) opos += ksnprintf(opts + opos, sizeof(opts) - (size_t)opos, ",noexec");
+        if (mounts[i].flags & MS_NOATIME) ksnprintf(opts + opos, sizeof(opts) - (size_t)opos, ",noatime");
+        else ksnprintf(opts + opos, sizeof(opts) - (size_t)opos, ",relatime");
+        int n = ksnprintf(buf + pos, cap - pos, "%s %s %s %s 0 0\n",
+                         mounts[i].source[0] ? mounts[i].source : mounts[i].fstype,
+                         mounts[i].target, mounts[i].fstype, opts);
+        if (n <= 0 || pos + (size_t)n >= cap) break;
+        pos += (size_t)n;
+    }
+    return pos;
+}
+
+static vfs_mount_t *find_best_mount(const char *norm_path, const char **rel_out);
+
+uint64_t vfs_path_mount_flags(const char *path) {
+    if (!path || !path[0]) return 0;
+    char norm[MAX_PATH];
+    if (vfs_normalize_path("/", path, norm, sizeof(norm)) < 0) return 0;
+    const char *rel = NULL;
+    vfs_mount_t *m = find_best_mount(norm, &rel);
+    return m ? m->flags : 0;
+}
+
+int vfs_path_mount_id(const char *path) {
+    if (!path || !path[0]) return 1;
+    char norm[MAX_PATH];
+    if (vfs_normalize_path("/", path, norm, sizeof(norm)) < 0) return 1;
+    const char *rel = NULL;
+    vfs_mount_t *m = find_best_mount(norm, &rel);
+    return m ? m->mount_id : 1;
+}
+
+const char *vfs_path_fstype(const char *path) {
+    if (!path || !path[0]) return "ext4";
+    char norm[MAX_PATH];
+    if (vfs_normalize_path("/", path, norm, sizeof(norm)) < 0) return "ext4";
+    const char *rel = NULL;
+    vfs_mount_t *m = find_best_mount(norm, &rel);
+    return (m && m->fstype[0]) ? m->fstype : "ext4";
+}
+
+bool vfs_is_mounted_path(const char *path) {
+    if (!path || !path[0]) return false;
+    char norm[MAX_PATH];
+    if (vfs_normalize_path("/", path, norm, sizeof(norm)) < 0) return false;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].used && strcmp(mounts[i].target, norm) == 0) return true;
+    }
+    return false;
 }
 
 static vfs_mount_t *find_best_mount(const char *norm_path, const char **rel_out) {
@@ -170,8 +412,8 @@ static vfs_mount_t *find_best_mount(const char *norm_path, const char **rel_out)
     return best;
 }
 
-int vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
-                    vnode_t **out_vn, char *resolved_path) {
+static int vfs_lookup_path_internal(const char *cwd, const char *path, bool follow_last,
+                                    bool touch_expire, vnode_t **out_vn, char *resolved_path) {
     if (!path || path[0] == '\0') return -ENOENT;
 
     char work_cwd[MAX_PATH];
@@ -198,6 +440,9 @@ int vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
         const char *rel = NULL;
         vfs_mount_t *mnt = find_best_mount(norm, &rel);
         if (!mnt || !mnt->root) return -ENOENT;
+        if (touch_expire && mnt->expire_mark) {
+            mnt->expire_mark = false;
+        }
 
         vnode_t *cur = mnt->root;
         vnode_ref(cur);
@@ -238,7 +483,12 @@ int vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
             }
 
             /* Follow symlink if applicable (iteratively, zero stack recursion) */
-            if (S_ISLNK(cur->mode) && (!is_last || eff_follow)) {
+            if (S_ISLNK(cur->mode) && (!is_last || eff_follow) &&
+                !(is_last && procfs_is_magic_ns(cur))) {
+                if (mnt->flags & MS_NOSYMFOLLOW) {
+                    vnode_unref(cur);
+                    return -ELOOP;
+                }
                 if (++symlinks > 40) { vnode_unref(cur); return -ELOOP; }
                 if (!cur->ops || !cur->ops->readlink) { vnode_unref(cur); return -EIO; }
                 int llen = cur->ops->readlink(cur, linkbuf, sizeof(linkbuf) - 1);
@@ -283,6 +533,16 @@ int vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
         *out_vn = cur;
         return 0;
     }
+}
+
+int vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
+                    vnode_t **out_vn, char *resolved_path) {
+    return vfs_lookup_path_internal(cwd, path, follow_last, true, out_vn, resolved_path);
+}
+
+int vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last,
+                             vnode_t **out_vn, char *resolved_path) {
+    return vfs_lookup_path_internal(cwd, path, follow_last, false, out_vn, resolved_path);
 }
 
 int vfs_lookup_parent(const char *cwd, const char *path,
@@ -440,6 +700,28 @@ static ssize_t pipe_read(file_t *f, void *buf, size_t len) {
     return (ssize_t)n;
 }
 
+ssize_t pipe_peek(file_t *f, void *buf, size_t len) {
+    if (!f || f->type != FILE_TYPE_PIPE || f->pipe_is_write || !f->pipe) return -EINVAL;
+    pipe_buf_t *p = f->pipe;
+    if (len == 0) return 0;
+
+    while (p->count == 0) {
+        if (p->writers == 0) return 0; /* EOF */
+        if (f->flags & O_NONBLOCK) return -EAGAIN;
+        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+        sched_sleep(p, 0);
+    }
+
+    size_t n = MIN(len, p->count);
+    uint8_t *dst = (uint8_t *)buf;
+    size_t first = MIN(n, p->cap - p->head);
+    memcpy(dst, p->data + p->head, first);
+    if (n > first) {
+        memcpy(dst + first, p->data, n - first);
+    }
+    return (ssize_t)n;
+}
+
 static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
     pipe_buf_t *p = f->pipe;
     if (!p) return -EBADF;
@@ -519,6 +801,8 @@ void file_unref(file_t *f) {
             if (f->mqueue) { mqueue_close(f->mqueue); f->mqueue = NULL; }
         } else if (f->type == FILE_TYPE_INOTIFY) {
             if (f->inotify) { inotify_close(f->inotify); f->inotify = NULL; }
+        } else if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
+            if (f->pty) pty_close(f);
         } else if (f->type == FILE_TYPE_PIDFD) {
             /* nothing extra to free */
         } else if (f->vn) {
@@ -561,6 +845,9 @@ ssize_t file_read(file_t *f, void *buf, size_t len) {
     if (f->type == FILE_TYPE_INOTIFY) {
         return inotify_read(f, buf, len);
     }
+    if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
+        return pty_read(f, buf, len);
+    }
     if (f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD) {
         return -EINVAL;
     }
@@ -568,6 +855,14 @@ ssize_t file_read(file_t *f, void *buf, size_t len) {
     if (S_ISDIR(f->vn->mode)) return -EISDIR;
     mm_sync_vnode(f->vn);
     ssize_t n = f->vn->ops->read(f->vn, buf, len, f->offset);
+    if (n >= 0 && len > 0) {
+        uint64_t mf = f->path[0] ? vfs_path_mount_flags(f->path) : 0;
+        if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
+            if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
+                f->vn->atime = (int64_t)arch_rtc_epoch_sec();
+            }
+        }
+    }
     if (n > 0) {
         f->offset += n;
         if (g_inotify_active > 0) inotify_emit_path(f->path, f->vn, IN_ACCESS);
@@ -586,6 +881,9 @@ ssize_t file_write(file_t *f, const void *buf, size_t len) {
     }
     if (f->type == FILE_TYPE_EVENTFD) {
         return eventfd_write(f, buf, len);
+    }
+    if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
+        return pty_write(f, buf, len);
     }
     if (f->type == FILE_TYPE_TIMERFD || f->type == FILE_TYPE_SIGNALFD ||
         f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD ||

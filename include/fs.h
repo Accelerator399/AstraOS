@@ -199,12 +199,46 @@ typedef struct vnode {
 #define FILE_TYPE_PIDFD    7
 #define FILE_TYPE_MQUEUE   8
 #define FILE_TYPE_INOTIFY  9
+#define FILE_TYPE_PTY_MASTER 10
+#define FILE_TYPE_PTY_SLAVE  11
+
+/* Mount flags (Linux uapi/linux/mount.h) */
+#define MS_RDONLY       1UL
+#define MS_NOSUID       2UL
+#define MS_NODEV        4UL
+#define MS_NOEXEC       8UL
+#define MS_SYNCHRONOUS  16UL
+#define MS_REMOUNT      32UL
+#define MS_MANDLOCK     64UL
+#define MS_DIRSYNC      128UL
+#define MS_NOSYMFOLLOW  256UL
+#define MS_NOATIME      1024UL
+#define MS_NODIRATIME   2048UL
+#define MS_BIND         4096UL
+#define MS_MOVE         8192UL
+#define MS_REC          16384UL
+#define MS_SILENT       32768UL
+#define MS_PRIVATE      (1UL << 18)
+#define MS_SLAVE        (1UL << 19)
+#define MS_SHARED       (1UL << 20)
+#define MS_RELATIME     (1UL << 21)
+#define MS_STRICTATIME  (1UL << 24)
+
+#define ST_VALID        0x20L
+#define ST_RELATIME     0x1000L
+#define ST_NOSYMFOLLOW  0x2000L
+
+#define MNT_FORCE       1
+#define MNT_DETACH      2
+#define MNT_EXPIRE      4
+#define UMOUNT_NOFOLLOW 8
 
 typedef struct pipe_buf pipe_buf_t;
 typedef struct ksocket  ksocket_t;
 typedef struct kepoll   kepoll_t;
 typedef struct kmqueue  kmqueue_t;
 typedef struct kinotify kinotify_t;
+typedef struct kpty     kpty_t;
 
 typedef struct file {
     uint32_t    type;
@@ -217,8 +251,10 @@ typedef struct file {
     ksocket_t  *sock;
     kepoll_t   *epoll;
     pid_t       pidfd_pid;
+    uint64_t    pidfd_gen;
     kmqueue_t  *mqueue;
     kinotify_t *inotify;
+    kpty_t     *pty;
     uint64_t    eventfd_val;
     bool        eventfd_sem;
     uint64_t    timerfd_expire_ns;
@@ -245,9 +281,23 @@ typedef struct fd_table {
 /* VFS API */
 void        vfs_init(void);
 int         vfs_mount(const char *target, const char *fstype, vnode_t *root_vn);
+int         vfs_mount_ex(const char *source, const char *target, const char *fstype,
+                         uint64_t flags, int loop_idx, vnode_t *root_vn);
+int         vfs_remount(const char *target, uint64_t new_flags);
+int         vfs_move_mount(const char *src_target, const char *dst_target);
 int         vfs_umount(const char *target);
+int         vfs_umount_ex(const char *target, int flags);
+void        vfs_mark_boot_mounts(void);
+void        vfs_umount_dynamic_all(void);
+size_t      vfs_dump_mounts(char *buf, size_t cap);
+uint64_t    vfs_path_mount_flags(const char *path);
+int         vfs_path_mount_id(const char *path);
+const char *vfs_path_fstype(const char *path);
+bool        vfs_is_mounted_path(const char *path);
 int         vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
                             vnode_t **out_vn, char *resolved_path);
+int         vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last,
+                                     vnode_t **out_vn, char *resolved_path);
 int         vfs_lookup_parent(const char *cwd, const char *path,
                               vnode_t **out_dir, char *leaf_name, char *resolved_dir);
 int         vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz);
@@ -278,6 +328,7 @@ size_t      pipe_count(pipe_buf_t *p);
 size_t      pipe_get_cap(pipe_buf_t *p);
 int         pipe_set_cap(pipe_buf_t *p, size_t new_cap);
 uint32_t    pipe_poll_mask(file_t *f);
+ssize_t     pipe_peek(file_t *f, void *buf, size_t len);
 
 /* Epoll / EventFD / TimerFD / SignalFD helpers */
 void        epoll_free(kepoll_t *ep);
@@ -293,9 +344,36 @@ void        flock_release_pid(pid_t tgid);
 
 /* Built-in filesystems */
 vnode_t    *devfs_create_root(void);
+bool        devfs_is_loop_ctl(vnode_t *vn);
+int         devfs_loop_index(vnode_t *vn);
+bool        devfs_is_ptmx(vnode_t *vn);
+int         devfs_pts_index(vnode_t *vn);
+int64_t     loop_ioctl(vnode_t *vn, uint32_t req, uint64_t arg);
+vnode_t    *loop_get_mount_root(int idx, const char *fstype);
+uint64_t    loop_dev_size(int idx);
+bool        loop_is_bound(int idx);
+bool        loop_is_readonly(int idx);
+void        loop_set_mounted(int idx, bool mounted);
+void        loop_on_umount(int idx);
+void        loop_cleanup_all(void);
+int         pty_open_master(uint32_t open_flags, file_t **out_file);
+int         pty_open_slave(int idx, uint32_t open_flags, file_t **out_file);
+ssize_t     pty_read(file_t *f, void *buf, size_t len);
+ssize_t     pty_write(file_t *f, const void *buf, size_t len);
+void        pty_close(file_t *f);
+uint32_t    pty_poll_mask(file_t *f);
+void       *pty_wait_chan(file_t *f);
+int32_t     pty_fionread(file_t *f);
+int64_t     pty_ioctl(file_t *f, uint32_t req, uint64_t arg);
+int         pty_stat(file_t *f, struct kstat *st);
+void        pty_cleanup_all(void);
+
 vnode_t    *procfs_create_root(void);
 pid_t       procfs_vnode_pid(vnode_t *vn);
+uint64_t    procfs_vnode_pid_gen(vnode_t *vn);
+bool        procfs_is_magic_ns(vnode_t *vn);
 vnode_t    *tmpfs_create_root(void);
+vnode_t    *tmpfs_create_root_dev(dev_t dev);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);
 vnode_t    *runtimefs_create_locale_root(void);
 vnode_t    *runtimefs_create_etc_root(void);

@@ -17,17 +17,20 @@
  */
 
 static void reset_tmpfs_mounts(void) {
-    vnode_t *tmp_root = tmpfs_create_root();
+    vfs_umount_dynamic_all();
+    loop_cleanup_all();
+    pty_cleanup_all();
+    vnode_t *tmp_root = tmpfs_create_root_dev(4);
     if (tmp_root) {
         vfs_mount("/tmp", "tmpfs", tmp_root);
         vnode_unref(tmp_root);
     }
-    vnode_t *vartmp_root = tmpfs_create_root();
+    vnode_t *vartmp_root = tmpfs_create_root_dev(5);
     if (vartmp_root) {
         vfs_mount("/var/tmp", "tmpfs", vartmp_root);
         vnode_unref(vartmp_root);
     }
-    vnode_t *shm_root = tmpfs_create_root();
+    vnode_t *shm_root = tmpfs_create_root_dev(6);
     if (shm_root) {
         vfs_mount("/dev/shm", "tmpfs", shm_root);
         vnode_unref(shm_root);
@@ -414,11 +417,11 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     vfs_mount("/proc", "proc", proc_root);
     vnode_unref(proc_root);
 
-    vnode_t *tmp_root = tmpfs_create_root();
+    vnode_t *tmp_root = tmpfs_create_root_dev(4);
     vfs_mount("/tmp", "tmpfs", tmp_root);
     vnode_unref(tmp_root);
 
-    vnode_t *vartmp_root = tmpfs_create_root();
+    vnode_t *vartmp_root = tmpfs_create_root_dev(5);
     vfs_mount("/var/tmp", "tmpfs", vartmp_root);
     vnode_unref(vartmp_root);
 
@@ -438,6 +441,8 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     vfs_mount("/sbin", "tmpfs", bin_root);
     vfs_mount("/usr/sbin", "tmpfs", bin_root);
     vnode_unref(bin_root);
+
+    vfs_mark_boot_mounts();
 
     /* 5. Initialize Process Subsystem & EEVDF Scheduler */
     sched_init();

@@ -602,6 +602,9 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
                 (s->peer && s->peer->closed)) {
                 return 0;
             }
+            if (!s->connected && !s->peer) {
+                return s->listening ? -EINVAL : -ENOTCONN;
+            }
             if (nb) return -EAGAIN;
             if (deadline) {
                 uint64_t now = arch_time_ns();
@@ -874,6 +877,10 @@ ssize_t ksocket_write(ksocket_t *s, const void *buf, size_t len) {
 
 bool ksocket_is_netlink(ksocket_t *s) {
     return s && !s->closed && s->domain == AF_NETLINK;
+}
+
+bool ksocket_is_connected(ksocket_t *s) {
+    return s && !s->closed && (s->connected || s->peer != NULL || s->peer_closed);
 }
 
 int ksocket_netlink_inject(ksocket_t *s, const void *data, size_t len) {

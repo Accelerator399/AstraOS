@@ -917,7 +917,7 @@ void inotify_emit(dev_t dev, ino_t ino, uint32_t mask, uint32_t cookie, const ch
         if (!in->used || in->watch_cnt == 0) continue;
         for (int j = 0; j < INOTIFY_MAX_WATCHES; j++) {
             inotify_watch_t *w = &in->watches[j];
-            if (!w->used || w->dev != dev || w->ino != ino) continue;
+            if (!w->used || w->dev != dev || (ino != 0 && w->ino != ino)) continue;
             if (is_unlinked && (w->mask & IN_EXCL_UNLINK)) continue;
             uint32_t ev_bits = mask & IN_ALL_EVENTS;
             bool force = (mask & (IN_IGNORED | IN_UNMOUNT)) != 0;
@@ -1290,6 +1290,10 @@ static int64_t do_setxattr(bool is_fd, uint64_t target, bool follow,
     resolved[0] = '\0';
     rc = xattr_resolve_target(is_fd, target, follow, &vn, resolved);
     if (rc < 0) return rc;
+    if (resolved[0] && (vfs_path_mount_flags(resolved) & MS_RDONLY)) {
+        if (vn) vnode_unref(vn);
+        return -EROFS;
+    }
 
     enum xattr_ns ns = xattr_classify(name);
     rc = xattr_check_access(vn, ns, true);
@@ -1438,6 +1442,10 @@ static int64_t do_removexattr(bool is_fd, uint64_t target, bool follow, vaddr_t 
     resolved[0] = '\0';
     rc = xattr_resolve_target(is_fd, target, follow, &vn, resolved);
     if (rc < 0) return rc;
+    if (resolved[0] && (vfs_path_mount_flags(resolved) & MS_RDONLY)) {
+        if (vn) vnode_unref(vn);
+        return -EROFS;
+    }
 
     enum xattr_ns ns = xattr_classify(name);
     rc = xattr_check_access(vn, ns, true);
@@ -1473,7 +1481,8 @@ void pidfd_wake_all(void) {
 uint32_t pidfd_poll_mask(file_t *f) {
     if (!f || f->type != FILE_TYPE_PIDFD) return POLLNVAL_BIT;
     proc_t *t = proc_find(f->pidfd_pid);
-    if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE) {
+    if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE ||
+        (f->pidfd_gen && t->proc_gen != f->pidfd_gen)) {
         return POLLIN_BIT;
     }
     return 0;
@@ -1492,6 +1501,7 @@ static int64_t do_pidfd_open(pid_t pid, uint32_t flags) {
     f->type      = FILE_TYPE_PIDFD;
     f->flags     = O_RDWR | (flags & O_NONBLOCK);
     f->pidfd_pid = pid;
+    f->pidfd_gen = t->proc_gen;
     strcpy(f->path, "anon_inode:[pidfd]");
 
     int fd = fd_alloc(p->fdt, f, FD_CLOEXEC, 0);
@@ -1508,10 +1518,13 @@ static int64_t do_pidfd_send_signal(int pidfd, int sig, vaddr_t uinfo, uint32_t 
     if (sig < 0 || sig > NSIG) return -EINVAL;
     file_t *f = fd_get(p->fdt, pidfd);
     pid_t target_pid = 0;
+    uint64_t target_gen = 0;
     if (f && f->type == FILE_TYPE_PIDFD) {
         target_pid = f->pidfd_pid;
+        target_gen = f->pidfd_gen;
     } else if (f && f->type == FILE_TYPE_VNODE && f->vn) {
         target_pid = procfs_vnode_pid(f->vn);
+        target_gen = procfs_vnode_pid_gen(f->vn);
     }
     if (target_pid <= 0) return -EBADF;
 
@@ -1522,7 +1535,8 @@ static int64_t do_pidfd_send_signal(int pidfd, int sig, vaddr_t uinfo, uint32_t 
     }
 
     proc_t *t = proc_find(target_pid);
-    if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE) return -ESRCH;
+    if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE ||
+        (target_gen && t->proc_gen != target_gen)) return -ESRCH;
     if (!posix_can_signal(p, t, sig)) return -EPERM;
 
     if (uinfo) {
@@ -1544,7 +1558,8 @@ static int64_t do_pidfd_getfd(int pidfd, int targetfd, uint32_t flags) {
     if (!pf || pf->type != FILE_TYPE_PIDFD) return -EBADF;
 
     proc_t *t = proc_find(pf->pidfd_pid);
-    if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE || !t->fdt) return -ESRCH;
+    if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE || !t->fdt ||
+        (pf->pidfd_gen && t->proc_gen != pf->pidfd_gen)) return -ESRCH;
     if (p->euid != 0 && p->euid != t->uid) return -EPERM;
 
     file_t *tf = fd_get(t->fdt, targetfd);
@@ -1843,6 +1858,531 @@ static int64_t do_unshare(uint64_t flags) {
     return 0;
 }
 
+/* ==================== 7. File Handles (name_to_handle_at / open_by_handle_at) ==================== */
+
+#define MAX_FHANDLES      256
+#define FHANDLE_BYTES     16U
+#define FHANDLE_TYPE      1
+#define FHANDLE_MAX_BYTES 128U
+
+struct linux_file_handle_hdr {
+    uint32_t handle_bytes;
+    int32_t  handle_type;
+};
+
+struct fhandle_payload {
+    uint64_t dev;
+    uint64_t ino;
+};
+
+typedef struct kfhandle_slot {
+    bool     used;
+    uint64_t dev;
+    uint64_t ino;
+    int32_t  mount_id;
+    char     path[MAX_PATH];
+} kfhandle_slot_t;
+
+static kfhandle_slot_t g_fhandles[MAX_FHANDLES];
+static uint32_t g_fhandle_rr = 0;
+
+static void fhandle_record(uint64_t dev, uint64_t ino, int32_t mount_id, const char *path) {
+    int slot = -1;
+    for (int i = 0; i < MAX_FHANDLES; i++) {
+        if (g_fhandles[i].used && g_fhandles[i].dev == dev && g_fhandles[i].ino == ino) {
+            slot = i;
+            break;
+        }
+        if (!g_fhandles[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+        slot = (int)(g_fhandle_rr++ % MAX_FHANDLES);
+    }
+    g_fhandles[slot].used     = true;
+    g_fhandles[slot].dev      = dev;
+    g_fhandles[slot].ino      = ino;
+    g_fhandles[slot].mount_id = mount_id;
+    strncpy(g_fhandles[slot].path, path, MAX_PATH - 1);
+    g_fhandles[slot].path[MAX_PATH - 1] = '\0';
+}
+
+static int64_t do_name_to_handle_at(int dirfd, vaddr_t upath, vaddr_t uhandle,
+                                    vaddr_t umount_id, int flags) {
+    proc_t *p = proc_current();
+    if (!p || !p->fdt) return -EINVAL;
+    if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_FOLLOW)) return -EINVAL;
+
+    char path[MAX_PATH];
+    int rc = copy_str_from_user(path, upath, sizeof(path));
+    if (rc < 0) return rc;
+
+    struct linux_file_handle_hdr hdr;
+    if (copy_from_user(&hdr, uhandle, sizeof(hdr)) < 0) return -EFAULT;
+    if (hdr.handle_bytes > FHANDLE_MAX_BYTES) return -EINVAL;
+    if (!umount_id || mm_ensure_user_writable(p->mm, umount_id, sizeof(int32_t)) < 0) {
+        return -EFAULT;
+    }
+
+    vnode_t *vn = NULL;
+    char resolved[MAX_PATH];
+    resolved[0] = '\0';
+
+    if ((flags & AT_EMPTY_PATH) && path[0] == '\0') {
+        if (dirfd == AT_FDCWD) {
+            rc = vfs_lookup_path("/", p->cwd, true, &vn, resolved);
+            if (rc < 0) return rc;
+        } else {
+            file_t *f = fd_get(p->fdt, dirfd);
+            if (!f) return -EBADF;
+            if (f->type != FILE_TYPE_VNODE || !f->vn) return -EOPNOTSUPP;
+            vn = f->vn;
+            vnode_ref(vn);
+            strncpy(resolved, f->path, sizeof(resolved) - 1);
+            resolved[sizeof(resolved) - 1] = '\0';
+        }
+    } else {
+        if (path[0] == '\0') return -ENOENT;
+        char base[MAX_PATH];
+        if (path[0] == '/') {
+            strcpy(base, "/");
+        } else if (dirfd == AT_FDCWD) {
+            strncpy(base, p->cwd, sizeof(base) - 1);
+            base[sizeof(base) - 1] = '\0';
+        } else {
+            file_t *df = fd_get(p->fdt, dirfd);
+            if (!df) return -EBADF;
+            if (df->type != FILE_TYPE_VNODE || !df->vn || !S_ISDIR(df->vn->mode)) {
+                return -ENOTDIR;
+            }
+            strncpy(base, df->path[0] ? df->path : "/", sizeof(base) - 1);
+            base[sizeof(base) - 1] = '\0';
+        }
+        bool follow = (flags & AT_SYMLINK_FOLLOW) != 0;
+        rc = vfs_lookup_path(base, path, follow, &vn, resolved);
+        if (rc < 0) return rc;
+    }
+
+    const char *ft = vfs_path_fstype(resolved);
+    if (ft && strcmp(ft, "proc") == 0) {
+        vnode_unref(vn);
+        return -EOPNOTSUPP;
+    }
+
+    uint32_t orig_bytes = hdr.handle_bytes;
+    hdr.handle_bytes = FHANDLE_BYTES;
+    if (orig_bytes < FHANDLE_BYTES) {
+        vnode_unref(vn);
+        if (copy_to_user(uhandle, &hdr.handle_bytes, sizeof(hdr.handle_bytes)) < 0) return -EFAULT;
+        return -EOVERFLOW;
+    }
+
+    hdr.handle_type = FHANDLE_TYPE;
+    struct fhandle_payload pay;
+    pay.dev = (uint64_t)vn->dev;
+    pay.ino = (uint64_t)vn->ino;
+    int32_t mnt_id = vfs_path_mount_id(resolved);
+    vnode_unref(vn);
+
+    if (copy_to_user(uhandle, &hdr, sizeof(hdr)) < 0) return -EFAULT;
+    if (copy_to_user(uhandle + sizeof(hdr), &pay, sizeof(pay)) < 0) return -EFAULT;
+    if (copy_to_user(umount_id, &mnt_id, sizeof(mnt_id)) < 0) return -EFAULT;
+
+    fhandle_record(pay.dev, pay.ino, mnt_id, resolved);
+    return 0;
+}
+
+static int64_t do_open_by_handle_at(int mount_fd, vaddr_t uhandle, uint32_t flags) {
+    proc_t *p = proc_current();
+    if (!p || !p->fdt) return -EINVAL;
+    if (p->euid != 0 || !(p->cap_effective & (1ULL << 2 /* CAP_DAC_READ_SEARCH */))) {
+        return -EPERM;
+    }
+
+    int32_t mfd_mnt_id = -1;
+    if (mount_fd == AT_FDCWD) {
+        mfd_mnt_id = vfs_path_mount_id(p->cwd);
+    } else {
+        if (mount_fd < 0) return -EBADF;
+        file_t *mf = fd_get(p->fdt, mount_fd);
+        if (!mf) return -EBADF;
+        if (mf->type == FILE_TYPE_VNODE && mf->path[0]) {
+            mfd_mnt_id = vfs_path_mount_id(mf->path);
+        } else {
+            mfd_mnt_id = -2; /* non-filesystem fd (pipe/socket/etc.) */
+        }
+    }
+
+    struct linux_file_handle_hdr hdr;
+    if (copy_from_user(&hdr, uhandle, sizeof(hdr)) < 0) return -EFAULT;
+    if (hdr.handle_bytes > FHANDLE_MAX_BYTES) return -EINVAL;
+    if (hdr.handle_bytes != FHANDLE_BYTES || hdr.handle_type != FHANDLE_TYPE) return -EINVAL;
+
+    struct fhandle_payload pay;
+    if (copy_from_user(&pay, uhandle + sizeof(hdr), sizeof(pay)) < 0) return -EFAULT;
+
+    kfhandle_slot_t *hit = NULL;
+    for (int i = 0; i < MAX_FHANDLES; i++) {
+        if (g_fhandles[i].used && g_fhandles[i].dev == pay.dev && g_fhandles[i].ino == pay.ino) {
+            hit = &g_fhandles[i];
+            break;
+        }
+    }
+    if (!hit) return -ESTALE;
+    if (mfd_mnt_id != hit->mount_id) return -ESTALE;
+
+    vnode_t *vn = NULL;
+    char resolved[MAX_PATH];
+    int rc = vfs_lookup_path("/", hit->path, false, &vn, resolved);
+    if (rc < 0) return -ESTALE;
+    if ((uint64_t)vn->dev != pay.dev || (uint64_t)vn->ino != pay.ino) {
+        vnode_unref(vn);
+        return -ESTALE;
+    }
+
+    if (!(flags & O_PATH) && S_ISLNK(vn->mode)) {
+        vnode_unref(vn);
+        return -ELOOP;
+    }
+    if ((flags & O_DIRECTORY) && !S_ISDIR(vn->mode)) {
+        vnode_unref(vn);
+        return -ENOTDIR;
+    }
+    uint32_t acc = flags & O_ACCMODE;
+    if (!(flags & O_PATH)) {
+        if (S_ISDIR(vn->mode) && (acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC))) {
+            vnode_unref(vn);
+            return -EISDIR;
+        }
+        if ((acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) &&
+            (vfs_path_mount_flags(resolved) & MS_RDONLY)) {
+            vnode_unref(vn);
+            return -EROFS;
+        }
+        if ((flags & O_TRUNC) && S_ISREG(vn->mode) && vn->ops && vn->ops->truncate) {
+            vn->ops->truncate(vn, 0);
+        }
+    }
+
+    file_t *f = file_alloc();
+    if (!f) { vnode_unref(vn); return -ENOMEM; }
+    f->type   = FILE_TYPE_VNODE;
+    f->flags  = flags & ~(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC);
+    f->vn     = vn;
+    f->offset = (flags & O_APPEND) ? vn->size : 0;
+    strncpy(f->path, resolved, sizeof(f->path) - 1);
+    int fd = fd_alloc(p->fdt, f, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
+    if (fd < 0) { file_unref(f); return fd; }
+    return fd;
+}
+
+/* ==================== 8. ptrace ==================== */
+
+#define PTRACE_TRACEME        0
+#define PTRACE_PEEKTEXT       1
+#define PTRACE_PEEKDATA       2
+#define PTRACE_PEEKUSER       3
+#define PTRACE_POKETEXT       4
+#define PTRACE_POKEDATA       5
+#define PTRACE_POKEUSER       6
+#define PTRACE_CONT           7
+#define PTRACE_KILL           8
+#define PTRACE_SINGLESTEP     9
+#define PTRACE_ATTACH         16
+#define PTRACE_DETACH         17
+#define PTRACE_SYSCALL        24
+#define PTRACE_SETOPTIONS     0x4200
+#define PTRACE_GETEVENTMSG    0x4201
+#define PTRACE_GETSIGINFO     0x4202
+#define PTRACE_SETSIGINFO     0x4203
+#define PTRACE_GETREGSET      0x4204
+#define PTRACE_SETREGSET      0x4205
+#define PTRACE_SEIZE          0x4206
+#define PTRACE_INTERRUPT      0x4207
+#define PTRACE_LISTEN         0x4208
+
+#define PTRACE_O_MASK         0x003000FFU
+#define NT_PRSTATUS           1U
+
+struct ptrace_iov {
+    vaddr_t iov_base;
+    size_t  iov_len;
+};
+
+static int ptrace_read_remote(mm_struct_t *mm, vaddr_t va, void *kdst, size_t len) {
+    if (!mm || va < PAGE_SIZE || va >= USER_VA_MAX || va + len > USER_VA_MAX || va + len < va) {
+        return -EIO;
+    }
+    uint8_t *out = (uint8_t *)kdst;
+    size_t done = 0;
+    while (done < len) {
+        vaddr_t cur = va + done;
+        vaddr_t pg = PAGE_ALIGN_DOWN(cur);
+        size_t off = (size_t)(cur & (PAGE_SIZE - 1));
+        size_t ch  = MIN(PAGE_SIZE - off, len - done);
+        pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, pg, false);
+        if (!pte || !arch_pte_is_valid(*pte)) {
+            if (mm_handle_fault(mm, pg, false, false) < 0) return -EIO;
+            pte = arch_mmu_walk(mm->pgtbl_pa, pg, false);
+            if (!pte || !arch_pte_is_valid(*pte)) return -EIO;
+        }
+        paddr_t pa = arch_pte_to_pa(*pte);
+        memcpy(out + done, (uint8_t *)pa_to_va(pa) + off, ch);
+        done += ch;
+    }
+    return 0;
+}
+
+static int ptrace_write_remote(mm_struct_t *mm, vaddr_t va, const void *ksrc, size_t len) {
+    if (!mm || va < PAGE_SIZE || va >= USER_VA_MAX || va + len > USER_VA_MAX || va + len < va) {
+        return -EIO;
+    }
+    const uint8_t *in = (const uint8_t *)ksrc;
+    size_t done = 0;
+    while (done < len) {
+        vaddr_t cur = va + done;
+        vaddr_t pg = PAGE_ALIGN_DOWN(cur);
+        size_t off = (size_t)(cur & (PAGE_SIZE - 1));
+        size_t ch  = MIN(PAGE_SIZE - off, len - done);
+        pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, pg, false);
+        if (!pte || !arch_pte_is_valid(*pte)) {
+            if (mm_handle_fault(mm, pg, true, false) < 0) {
+                /* Try read fault first for RO text segments */
+                if (mm_handle_fault(mm, pg, false, false) < 0) return -EIO;
+            }
+            pte = arch_mmu_walk(mm->pgtbl_pa, pg, false);
+            if (!pte || !arch_pte_is_valid(*pte)) return -EIO;
+        }
+        paddr_t pa = arch_pte_to_pa(*pte);
+        uint32_t fl = arch_pte_to_flags(*pte);
+        /* Copy-on-write break if shared physical page */
+        if ((fl & PTE_FLAG_COW) || pmm_ref_get(pa) > 1) {
+            paddr_t npa = pmm_alloc_page();
+            if (!npa) return -ENOMEM;
+            memcpy(pa_to_va(npa), pa_to_va(pa), PAGE_SIZE);
+            pmm_ref_dec(pa);
+            *pte = arch_make_pte(npa, (fl & ~PTE_FLAG_COW));
+            pa = npa;
+        }
+        memcpy((uint8_t *)pa_to_va(pa) + off, in + done, ch);
+        arch_icache_flush();
+        done += ch;
+    }
+    return 0;
+}
+
+static int ptrace_check_perm(proc_t *tracer, proc_t *target) {
+    if (!tracer || !target) return -ESRCH;
+    if (target->pid == 1 && tracer->euid != 0) return -EPERM;
+    if (target->pid == tracer->pid || target->tgid == tracer->tgid) return -EPERM;
+    if (tracer->euid == 0) return 0;
+    if (tracer->uid != target->uid || tracer->uid != target->euid || tracer->uid != target->suid ||
+        tracer->gid != target->gid || tracer->gid != target->egid || tracer->gid != target->sgid) {
+        return -EPERM;
+    }
+    if (!target->dumpable) return -EPERM;
+    return 0;
+}
+
+static int64_t do_ptrace(int64_t request, pid_t pid, uint64_t addr, uint64_t data) {
+    proc_t *cur = proc_current();
+    if (!cur) return -ESRCH;
+
+    if (request == PTRACE_TRACEME) {
+        if (cur->tracer_pid != 0) return -EPERM;
+        cur->tracer_pid = cur->ppid;
+        cur->ptrace_opts = 0;
+        cur->ptrace_syscall_stop = false;
+        cur->ptrace_in_syscall = false;
+        return 0;
+    }
+
+    if (pid <= 0) return -ESRCH;
+    proc_t *t = proc_find(pid);
+    if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE) return -ESRCH;
+
+    if (request == PTRACE_ATTACH || request == PTRACE_SEIZE) {
+        if (request == PTRACE_SEIZE && addr != 0) return -EIO;
+        if (request == PTRACE_SEIZE && (data & ~(uint64_t)PTRACE_O_MASK)) return -EIO;
+        if (t->tracer_pid != 0) return -EPERM;
+        int prc = ptrace_check_perm(cur, t);
+        if (prc < 0) return prc;
+        t->tracer_pid = cur->pid;
+        t->ptrace_opts = (request == PTRACE_SEIZE) ? (uint32_t)data : 0;
+        t->ptrace_syscall_stop = false;
+        t->ptrace_in_syscall = false;
+        if (request == PTRACE_ATTACH) {
+            if (!t->mm) {
+                /* Kernel init thread (PID 1) cannot trap to user mode; record virtual stop */
+                t->stop_sig = SIGSTOP;
+                t->stop_reported = false;
+                sched_wake(cur);
+            } else {
+                proc_send_signal_ex(t, SIGSTOP, 0, cur->pid);
+            }
+        }
+        return 0;
+    }
+
+    /* All other requests require cur to be the tracer of t */
+    if (t->tracer_pid != cur->pid) return -ESRCH;
+
+    if (request == PTRACE_INTERRUPT) {
+        if (t->state != PROC_STOPPED) {
+            memset(&t->ptrace_siginfo, 0, sizeof(t->ptrace_siginfo));
+            t->ptrace_siginfo.si_signo = SIGTRAP;
+            t->ptrace_siginfo.si_code  = SIGTRAP | (128 << 8);
+            t->ptrace_siginfo.si_pid   = t->pid;
+            t->stop_sig      = SIGTRAP | (128 << 8);
+            t->stop_reported = false;
+            if (t->mm) {
+                t->state = PROC_STOPPED;
+                sched_sync_proc(t);
+            }
+            sched_wake(cur);
+        }
+        return 0;
+    }
+
+    if (request == PTRACE_KILL) {
+        t->ptrace_syscall_stop = false;
+        t->ptrace_resume_sig = SIGKILL;
+        proc_send_signal(t, SIGKILL);
+        return 0;
+    }
+
+    if (t->state != PROC_STOPPED && !(!t->mm && t->stop_sig != 0)) return -ESRCH;
+
+    switch (request) {
+    case PTRACE_PEEKTEXT:
+    case PTRACE_PEEKDATA: {
+        uint64_t val = 0;
+        int rc = ptrace_read_remote(t->mm, (vaddr_t)addr, &val, sizeof(val));
+        if (rc < 0) return rc;
+        if (copy_to_user(data, &val, sizeof(val)) < 0) return -EFAULT;
+        return 0;
+    }
+    case PTRACE_POKETEXT:
+    case PTRACE_POKEDATA: {
+        uint64_t val = data;
+        return ptrace_write_remote(t->mm, (vaddr_t)addr, &val, sizeof(val));
+    }
+    case PTRACE_GETEVENTMSG: {
+        uint64_t msg = t->ptrace_eventmsg;
+        if (copy_to_user(data, &msg, sizeof(msg)) < 0) return -EFAULT;
+        return 0;
+    }
+    case PTRACE_GETSIGINFO: {
+        if (copy_to_user(data, &t->ptrace_siginfo, sizeof(t->ptrace_siginfo)) < 0) return -EFAULT;
+        return 0;
+    }
+    case PTRACE_SETSIGINFO: {
+        linux_siginfo_t si;
+        if (copy_from_user(&si, data, sizeof(si)) < 0) return -EFAULT;
+        t->ptrace_siginfo = si;
+        return 0;
+    }
+    case PTRACE_SETOPTIONS: {
+        if (data & ~(uint64_t)PTRACE_O_MASK) return -EINVAL;
+        t->ptrace_opts = (uint32_t)data;
+        return 0;
+    }
+    case PTRACE_GETREGSET: {
+        if (addr != NT_PRSTATUS) return -EINVAL;
+        struct ptrace_iov iov;
+        if (copy_from_user(&iov, data, sizeof(iov)) < 0) return -EFAULT;
+        if (!t->tf) return -EIO;
+#if defined(ARCH_RISCV64)
+        uint64_t regs[32];
+        regs[0] = t->tf->sepc;
+        for (int i = 1; i < 32; i++) regs[i] = t->tf->regs[i];
+        size_t n = MIN(iov.iov_len, sizeof(regs));
+        if (n > 0 && copy_to_user(iov.iov_base, regs, n) < 0) return -EFAULT;
+        iov.iov_len = n;
+#elif defined(ARCH_LOONGARCH64)
+        struct {
+            uint64_t regs[32];
+            uint64_t orig_a0;
+            uint64_t csr_era;
+            uint64_t csr_badv;
+            uint64_t reserved[10];
+        } uregs;
+        memset(&uregs, 0, sizeof(uregs));
+        for (int i = 0; i < 32; i++) uregs.regs[i] = t->tf->regs[i];
+        uregs.orig_a0  = t->syscall_orig_a0;
+        uregs.csr_era  = t->tf->era;
+        uregs.csr_badv = t->tf->badv;
+        size_t n = MIN(iov.iov_len, sizeof(uregs));
+        if (n > 0 && copy_to_user(iov.iov_base, &uregs, n) < 0) return -EFAULT;
+        iov.iov_len = n;
+#endif
+        if (copy_to_user(data, &iov, sizeof(iov)) < 0) return -EFAULT;
+        return 0;
+    }
+    case PTRACE_SETREGSET: {
+        if (addr != NT_PRSTATUS) return -EINVAL;
+        struct ptrace_iov iov;
+        if (copy_from_user(&iov, data, sizeof(iov)) < 0) return -EFAULT;
+        if (!t->tf) return -EIO;
+#if defined(ARCH_RISCV64)
+        uint64_t regs[32];
+        regs[0] = t->tf->sepc;
+        for (int i = 1; i < 32; i++) regs[i] = t->tf->regs[i];
+        size_t n = MIN(iov.iov_len, sizeof(regs));
+        if (n > 0 && copy_from_user(regs, iov.iov_base, n) < 0) return -EFAULT;
+        t->tf->sepc = regs[0];
+        for (int i = 1; i < 32; i++) t->tf->regs[i] = regs[i];
+        iov.iov_len = n;
+#elif defined(ARCH_LOONGARCH64)
+        struct {
+            uint64_t regs[32];
+            uint64_t orig_a0;
+            uint64_t csr_era;
+            uint64_t csr_badv;
+            uint64_t reserved[10];
+        } uregs;
+        memset(&uregs, 0, sizeof(uregs));
+        for (int i = 0; i < 32; i++) uregs.regs[i] = t->tf->regs[i];
+        uregs.orig_a0  = t->syscall_orig_a0;
+        uregs.csr_era  = t->tf->era;
+        uregs.csr_badv = t->tf->badv;
+        size_t n = MIN(iov.iov_len, sizeof(uregs));
+        if (n > 0 && copy_from_user(&uregs, iov.iov_base, n) < 0) return -EFAULT;
+        for (int i = 1; i < 32; i++) t->tf->regs[i] = uregs.regs[i];
+        t->syscall_orig_a0 = uregs.orig_a0;
+        t->tf->era = uregs.csr_era;
+        iov.iov_len = n;
+#endif
+        if (copy_to_user(data, &iov, sizeof(iov)) < 0) return -EFAULT;
+        return 0;
+    }
+    case PTRACE_CONT:
+    case PTRACE_SYSCALL:
+    case PTRACE_SINGLESTEP:
+    case PTRACE_DETACH: {
+        int sig = (int)(int64_t)data;
+        if (sig < 0 || sig > NSIG) return -EIO;
+        t->ptrace_syscall_stop = (request == PTRACE_SYSCALL);
+        t->ptrace_resume_sig   = sig;
+        if (request == PTRACE_DETACH) {
+            t->tracer_pid = 0;
+            t->ptrace_opts = 0;
+            t->ptrace_syscall_stop = false;
+            t->ptrace_in_syscall = false;
+        }
+        t->stop_sig      = 0;
+        t->stop_reported = false;
+        if (t->state == PROC_STOPPED) {
+            sched_enqueue(t);
+        }
+        return 0;
+    }
+    case PTRACE_LISTEN:
+        return 0;
+    default:
+        return -EIO;
+    }
+}
+
 /* ==================== Reset Between Suites ==================== */
 
 void posix_cleanup_all(void) {
@@ -1863,6 +2403,8 @@ void posix_cleanup_all(void) {
             memset(&g_xattrs[i], 0, sizeof(g_xattrs[i]));
         }
     }
+    memset(g_fhandles, 0, sizeof(g_fhandles));
+    g_fhandle_rr = 0;
     strcpy(g_hostname, "astra-os");
     strcpy(g_domainname, "(none)");
     g_pid_max = 32768;
@@ -1963,6 +2505,14 @@ int64_t sys_posix_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
     }
     case SYS_unshare:
         return do_unshare(a0);
+
+    /* Batch 2: File Handles & Ptrace */
+    case SYS_name_to_handle_at:
+        return do_name_to_handle_at((int)(int32_t)a0, a1, a2, a3, (int)(int32_t)a4);
+    case SYS_open_by_handle_at:
+        return do_open_by_handle_at((int)(int32_t)a0, a1, (uint32_t)a2);
+    case SYS_ptrace:
+        return do_ptrace((int64_t)a0, (pid_t)(int32_t)a1, a2, a3);
 
     default:
         *handled = false;

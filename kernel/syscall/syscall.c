@@ -21,6 +21,18 @@ void syscall_dispatch(trapframe_t *tf) {
     if (cur) {
         cur->syscall_orig_a0 = a0;
         cur->syscall_restart = false;
+        if (cur->tracer_pid && cur->ptrace_syscall_stop) {
+            proc_ptrace_syscall_stop(tf, false);
+            /* Tracer may have modified registers/syscall number */
+            nr = tf_get_sysno(tf);
+            a0 = tf_get_arg(tf, 0);
+            a1 = tf_get_arg(tf, 1);
+            a2 = tf_get_arg(tf, 2);
+            a3 = tf_get_arg(tf, 3);
+            a4 = tf_get_arg(tf, 4);
+            a5 = tf_get_arg(tf, 5);
+            cur->syscall_orig_a0 = a0;
+        }
     }
 
     bool handled = false;
@@ -48,6 +60,9 @@ void syscall_dispatch(trapframe_t *tf) {
 
     /* execve, execveat and rt_sigreturn replace the entire trapframe directly */
     if ((nr == SYS_execve || nr == SYS_execveat) && ret == 0) {
+        if (cur && cur->tracer_pid && cur->ptrace_syscall_stop) {
+            proc_ptrace_syscall_stop(tf, true);
+        }
         return;
     }
     if (nr == SYS_rt_sigreturn) {
@@ -60,4 +75,7 @@ void syscall_dispatch(trapframe_t *tf) {
     }
 
     tf_set_ret(tf, (uint64_t)ret);
+    if (cur && cur->tracer_pid && cur->ptrace_syscall_stop) {
+        proc_ptrace_syscall_stop(tf, true);
+    }
 }

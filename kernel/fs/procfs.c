@@ -59,6 +59,8 @@ enum proc_kind {
     PROC_PID_FD_LINK,
     PROC_PID_FDINFO_DIR,
     PROC_PID_FDINFO_FILE,
+    PROC_PID_NS_DIR,
+    PROC_PID_NS_LINK,
 };
 
 #define PROC_ENCODE(k, pid, arg) \
@@ -78,6 +80,7 @@ typedef struct sysctl_item {
 static sysctl_item_t g_sysctls[] = {
     /* /proc/sys/kernel/ */
     { PROC_SYS_KERNEL_DIR, "pid_max",            "32768\n" },
+    { PROC_SYS_KERNEL_DIR, "ns_last_pid",        "1\n" },
     { PROC_SYS_KERNEL_DIR, "tainted",            "0\n" },
     { PROC_SYS_KERNEL_DIR, "threads-max",        "512\n" },
     { PROC_SYS_KERNEL_DIR, "msgmni",             "64\n" },
@@ -152,6 +155,19 @@ pid_t procfs_vnode_pid(vnode_t *vn) {
     return PROC_PID(vn);
 }
 
+uint64_t procfs_vnode_pid_gen(vnode_t *vn) {
+    if (!vn || vn->ops != &procfs_ops || PROC_KIND(vn) != PROC_PID_DIR) return 0;
+    return (uint64_t)(vn->ino >= 0x100000ULL ? (vn->ino - 0x100000ULL) : 0);
+}
+
+bool procfs_is_magic_ns(vnode_t *vn) {
+    return vn && vn->ops == &procfs_ops && PROC_KIND(vn) == PROC_PID_NS_LINK;
+}
+
+static const char *const g_ns_names[] = {
+    "pid", "pid_for_children", "uts", "user", "mnt", "ipc", "net", "cgroup", "time", "time_for_children"
+};
+
 static bool parse_uint_str(const char *s, uint32_t *out) {
     if (!s || !*s) return false;
     uint64_t v = 0;
@@ -200,13 +216,7 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
     }
     case PROC_MOUNTS:
     case PROC_PID_MOUNTS:
-        return (size_t)ksnprintf(buf, cap,
-            "/dev/vda / ext4 rw,relatime 0 0\n"
-            "devfs /dev devtmpfs rw 0 0\n"
-            "tmpfs /dev/shm tmpfs rw 0 0\n"
-            "proc /proc proc rw 0 0\n"
-            "tmpfs /tmp tmpfs rw 0 0\n"
-            "tmpfs /var/tmp tmpfs rw 0 0\n");
+        return vfs_dump_mounts(buf, cap);
     case PROC_STAT:
         return (size_t)ksnprintf(buf, cap,
             "cpu  100 0 50 1000 0 0 0 0 0 0\n"
@@ -224,7 +234,14 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
             "nodev\ttmpfs\n"
             "nodev\tproc\n"
             "nodev\tdevtmpfs\n"
-            "\text4\n");
+            "nodev\tdevpts\n"
+            "nodev\tmqueue\n"
+            "\text4\n"
+            "\text3\n"
+            "\text2\n"
+            "\tvfat\n"
+            "\tmsdos\n"
+            "\tminix\n");
     case PROC_LOADAVG:
         return (size_t)ksnprintf(buf, cap, "0.00 0.00 0.00 1/4 10\n");
     case PROC_VERSION:
@@ -251,6 +268,10 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
             "CONFIG_MEMFD_CREATE=y\n"
             "CONFIG_PROC_FS=y\n"
             "CONFIG_EXT4_FS=y\n"
+            "CONFIG_EXT2_FS=y\n"
+            "CONFIG_VFAT_FS=y\n"
+            "CONFIG_BLK_DEV_LOOP=y\n"
+            "CONFIG_UNIX98_PTYS=y\n"
             "CONFIG_FILE_LOCKING=y\n"
             "CONFIG_UNIX=y\n"
             "CONFIG_INET=y\n"
@@ -267,9 +288,10 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
         if (idx >= ARRAY_SIZE(g_sysctls)) return 0;
         const sysctl_item_t *it = &g_sysctls[idx];
         if (it->dir_kind == PROC_SYS_KERNEL_DIR) {
-            if (strcmp(it->name, "pid_max") == 0)    return (size_t)ksnprintf(buf, cap, "%u\n", g_pid_max);
-            if (strcmp(it->name, "hostname") == 0)   return (size_t)ksnprintf(buf, cap, "%s\n", g_hostname);
-            if (strcmp(it->name, "domainname") == 0) return (size_t)ksnprintf(buf, cap, "%s\n", g_domainname);
+            if (strcmp(it->name, "pid_max") == 0)     return (size_t)ksnprintf(buf, cap, "%u\n", g_pid_max);
+            if (strcmp(it->name, "ns_last_pid") == 0) return (size_t)ksnprintf(buf, cap, "%d\n", (g_next_pid > 1) ? (g_next_pid - 1) : 1);
+            if (strcmp(it->name, "hostname") == 0)    return (size_t)ksnprintf(buf, cap, "%s\n", g_hostname);
+            if (strcmp(it->name, "domainname") == 0)  return (size_t)ksnprintf(buf, cap, "%s\n", g_domainname);
         } else if (it->dir_kind == PROC_SYS_FS_MQUEUE_DIR) {
             if (strcmp(it->name, "msg_max") == 0)     return (size_t)ksnprintf(buf, cap, "%u\n", g_mq_msg_max);
             if (strcmp(it->name, "msgsize_max") == 0) return (size_t)ksnprintf(buf, cap, "%u\n", g_mq_msgsize_max);
@@ -355,7 +377,7 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
             "Tgid:\t%d\n"
             "Pid:\t%d\n"
             "PPid:\t%d\n"
-            "TracerPid:\t0\n"
+            "TracerPid:\t%d\n"
             "Uid:\t%u\t%u\t%u\t%u\n"
             "Gid:\t%u\t%u\t%u\t%u\n"
             "FDSize:\t%d\n"
@@ -370,7 +392,7 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
             "CapEff:\t%016lx\n"
             "CapBnd:\t000001ffffffffff\n",
             p->comm[0] ? p->comm : "task", st_str,
-            p->tgid, p->pid, p->ppid,
+            p->tgid, p->pid, p->ppid, p->tracer_pid,
             p->uid, p->euid, p->suid, p->fsuid,
             p->gid, p->egid, p->sgid, p->fsgid,
             MAX_FD, vm_kb, vm_lck_kb, vm_kb, threads,
@@ -528,6 +550,10 @@ static ssize_t procfs_write(vnode_t *vn, const void *buf, size_t len, off_t off)
                 uint32_t v = 0;
                 if (!parse_uint_str(trimmed, &v) || v < 301U || v > 4194304U) return -EINVAL;
                 g_pid_max = v;
+            } else if (strcmp(it->name, "ns_last_pid") == 0) {
+                uint32_t v = 0;
+                if (!parse_uint_str(trimmed, &v) || v >= g_pid_max) return -EINVAL;
+                g_next_pid = (pid_t)(v + 1);
             } else if (strcmp(it->name, "hostname") == 0) {
                 if (slen > 64) return -EINVAL;
                 memcpy(g_hostname, trimmed, slen);
@@ -604,6 +630,16 @@ static int procfs_readlink(vnode_t *vn, char *buf, size_t max_len) {
         memcpy(buf, fp, n);
         return (int)n;
     }
+    if (k == PROC_PID_NS_LINK) {
+        uint32_t idx = PROC_ARG(vn);
+        if (idx >= ARRAY_SIZE(g_ns_names)) return -ENOENT;
+        char s[64];
+        uint32_t ns_ino = 0xF0000000U + idx;
+        int n = ksnprintf(s, sizeof(s), "%s:[%u]", g_ns_names[idx], ns_ino);
+        size_t c = MIN((size_t)n, max_len);
+        memcpy(buf, s, c);
+        return (int)c;
+    }
     return -EINVAL;
 }
 
@@ -639,7 +675,8 @@ static int procfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
         if (parse_uint_str(name, &npid) && npid > 0) {
             proc_t *t = proc_find((pid_t)npid);
             if (!t) return -ENOENT;
-            *out = proc_make_vnode_ex(PROC_PID_DIR, (pid_t)npid, 0, S_IFDIR | 0555, 10000 + npid);
+            *out = proc_make_vnode_ex(PROC_PID_DIR, (pid_t)npid, 0, S_IFDIR | 0555,
+                                      0x100000ULL + (ino_t)t->proc_gen);
             return *out ? 0 : -ENOMEM;
         }
         return -ENOENT;
@@ -692,6 +729,19 @@ static int procfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
         if (strcmp(name, "oom_score_adj") == 0) { *out = proc_make_vnode_ex(PROC_PID_OOM_ADJ, pid, 0, S_IFREG | 0644, base_ino + 10); return 0; }
         if (strcmp(name, "fd") == 0)            { *out = proc_make_vnode_ex(PROC_PID_FD_DIR, pid, 0, S_IFDIR | 0500, base_ino + 11); return 0; }
         if (strcmp(name, "fdinfo") == 0)        { *out = proc_make_vnode_ex(PROC_PID_FDINFO_DIR, pid, 0, S_IFDIR | 0500, base_ino + 13); return 0; }
+        if (strcmp(name, "ns") == 0)            { *out = proc_make_vnode_ex(PROC_PID_NS_DIR, pid, 0, S_IFDIR | 0511, base_ino + 14); return 0; }
+        return -ENOENT;
+    }
+
+    if (k == PROC_PID_NS_DIR) {
+        proc_t *t = proc_resolve_target(dir);
+        if (!t) return -ENOENT;
+        for (uint32_t i = 0; i < ARRAY_SIZE(g_ns_names); i++) {
+            if (strcmp(name, g_ns_names[i]) == 0) {
+                *out = proc_make_vnode_ex(PROC_PID_NS_LINK, pid, i, S_IFLNK | 0777, 0xF0000000ULL + i);
+                return *out ? 0 : -ENOMEM;
+            }
+        }
         return -ENOENT;
     }
 
@@ -792,6 +842,19 @@ static int procfs_readdir(vnode_t *dir, off_t *off, char *name_out, size_t name_
             }
         }
         return 0;
+    }
+
+    if (k == PROC_PID_NS_DIR) {
+        if (idx == 0) { strncpy(name_out, ".", name_max); *ino_out = dir->ino; *type_out = DT_DIR; *off = 1; return 1; }
+        if (idx == 1) { strncpy(name_out, "..", name_max); *ino_out = dir->ino - 14; *type_out = DT_DIR; *off = 2; return 1; }
+        size_t ni = idx - 2;
+        if (ni >= ARRAY_SIZE(g_ns_names)) return 0;
+        strncpy(name_out, g_ns_names[ni], name_max - 1);
+        name_out[name_max - 1] = '\0';
+        *ino_out = 0xF0000000ULL + ni;
+        *type_out = DT_LNK;
+        *off = (off_t)(idx + 1);
+        return 1;
     }
 
     if (k == PROC_PID_FD_DIR || k == PROC_PID_FDINFO_DIR) {

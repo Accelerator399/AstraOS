@@ -258,10 +258,7 @@ vnode_t *runtimefs_create_etc_root(void) {
         "/bin/sh\n"
         "/bin/ash\n"
         "/bin/bash\n");
-    rt_write_text_file(root, "mtab", 0644,
-        "rootfs / ext4 rw 0 0\n"
-        "proc /proc proc rw 0 0\n"
-        "tmpfs /tmp tmpfs rw 0 0\n");
+    root->ops->symlink(root, "mtab", "/proc/mounts");
     return root;
 }
 
@@ -282,7 +279,8 @@ vnode_t *runtimefs_create_bin_root(const char *busybox_path) {
         "timeout", "losetup", "df", "du", "free", "nproc", "yes", "mkfifo",
         "mknod", "od", "hexdump", "md5sum", "sha256sum", "tar", "gzip",
         "gunzip", "zcat", "strings", "split", "tac", "rev", "tty", "uptime",
-        "setsid", "nohup", "getopt", "time", "chroot", "dmesg", "fuser"
+        "setsid", "nohup", "getopt", "time", "chroot", "dmesg", "fuser",
+        "mkfs.ext2", "mke2fs", "mkfs.vfat", "mkdosfs", "mkfs.minix", "mkswap"
     };
     for (size_t i = 0; i < ARRAY_SIZE(applets); i++) {
         root->ops->symlink(root, applets[i], busybox_path);

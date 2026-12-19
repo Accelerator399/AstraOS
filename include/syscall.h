@@ -69,7 +69,9 @@
 #define SYS_pselect6        72
 #define SYS_ppoll           73
 #define SYS_signalfd4       74
+#define SYS_vmsplice        75
 #define SYS_splice          76
+#define SYS_tee             77
 #define SYS_readlinkat      78
 #define SYS_fstatat         79
 #define SYS_fstat           80
@@ -104,6 +106,7 @@
 #define SYS_clock_getres    114
 #define SYS_clock_nanosleep 115
 #define SYS_syslog          116
+#define SYS_ptrace          117
 #define SYS_sched_setparam  118
 #define SYS_sched_setscheduler 119
 #define SYS_sched_getscheduler 120
@@ -213,6 +216,8 @@
 #define SYS_recvmmsg        243
 #define SYS_wait4           260
 #define SYS_prlimit64       261
+#define SYS_name_to_handle_at 264
+#define SYS_open_by_handle_at 265
 #define SYS_clock_adjtime   266
 #define SYS_sendmmsg        269
 #define SYS_kcmp            272
@@ -320,6 +325,7 @@ bool    ksocket_can_write(ksocket_t *s);
 void    ksocket_set_nonblock(ksocket_t *s, bool nonblock);
 int32_t ksocket_fionread(ksocket_t *s);
 bool    ksocket_is_netlink(ksocket_t *s);
+bool    ksocket_is_connected(ksocket_t *s);
 int     ksocket_netlink_inject(ksocket_t *s, const void *data, size_t len);
 int64_t ksocket_ioctl(ksocket_t *s, uint64_t req, uint64_t arg);
 

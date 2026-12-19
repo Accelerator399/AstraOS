@@ -129,6 +129,7 @@ typedef struct proc {
     mm_struct_t *mm;
     fd_table_t  *fdt;
     char         cwd[MAX_PATH];
+    int          cwd_mount_id;
     char         exe_path[MAX_PATH];
     char         comm[32];
     mode_t       umask;
@@ -152,6 +153,11 @@ typedef struct proc {
     gid_t        gid, egid, sgid, fsgid;
     int          ngroups;
     gid_t        groups[32];
+    uint64_t     cap_effective;
+    uint64_t     cap_permitted;
+    uint64_t     cap_inheritable;
+    uint64_t     proc_gen;
+    bool         has_ctty;
     uint32_t     personality;
     int          oom_score_adj;
     int          pdeath_sig;
@@ -204,11 +210,21 @@ typedef struct proc {
 
     /* Limits */
     struct rlimit rlimits[16];
+
+    /* ptrace state */
+    pid_t        tracer_pid;
+    uint32_t     ptrace_opts;
+    int          ptrace_resume_sig;
+    uint64_t     ptrace_eventmsg;
+    bool         ptrace_syscall_stop;
+    bool         ptrace_in_syscall;
+    linux_siginfo_t ptrace_siginfo;
 } proc_t;
 
 extern proc_t *g_current;
 extern proc_t  g_procs[MAX_PROCS];
 extern uint32_t g_pid_max;
+extern pid_t   g_next_pid;
 
 /* Process management */
 void    proc_init(void);
@@ -232,6 +248,7 @@ int     proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr
 bool    proc_has_deliverable_signal(proc_t *p);
 void    proc_check_signals(trapframe_t *tf);
 int64_t proc_sigreturn(trapframe_t *tf);
+void    proc_ptrace_syscall_stop(trapframe_t *tf, bool is_exit);
 
 /* EEVDF Scheduler */
 void    sched_init(void);

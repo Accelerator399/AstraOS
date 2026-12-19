@@ -243,12 +243,20 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
     case SYS_setuid: {
         uid_t u = (uid_t)a0;
         if (u == (uid_t)-1) return -EINVAL;
+        uid_t old_euid = p->euid;
         if (p->euid == 0) {
             p->uid = p->euid = p->suid = p->fsuid = u;
         } else if (u == p->uid || u == p->suid) {
             p->euid = p->fsuid = u;
         } else {
             return -EPERM;
+        }
+        if (p->uid != 0 && p->euid != 0 && p->suid != 0) {
+            p->cap_effective = p->cap_permitted = 0;
+        } else if (old_euid == 0 && p->euid != 0) {
+            p->cap_effective = 0;
+        } else if (old_euid != 0 && p->euid == 0) {
+            p->cap_effective = p->cap_permitted;
         }
         return 0;
     }
@@ -277,6 +285,13 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             p->suid = p->euid;
         }
         p->fsuid = p->euid;
+        if (p->uid != 0 && p->euid != 0 && p->suid != 0) {
+            p->cap_effective = p->cap_permitted = 0;
+        } else if (old_euid == 0 && p->euid != 0) {
+            p->cap_effective = 0;
+        } else if (old_euid != 0 && p->euid == 0) {
+            p->cap_effective = p->cap_permitted;
+        }
         return 0;
     }
 
@@ -296,6 +311,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
 
     case SYS_setresuid: {
         uid_t r = (uid_t)a0, e = (uid_t)a1, s = (uid_t)a2;
+        uid_t old_euid = p->euid;
         if (p->euid != 0) {
             if (r != (uid_t)-1 && r != p->uid && r != p->euid && r != p->suid) return -EPERM;
             if (e != (uid_t)-1 && e != p->uid && e != p->euid && e != p->suid) return -EPERM;
@@ -305,6 +321,13 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (e != (uid_t)-1) p->euid = e;
         if (s != (uid_t)-1) p->suid = s;
         p->fsuid = p->euid;
+        if (p->uid != 0 && p->euid != 0 && p->suid != 0) {
+            p->cap_effective = p->cap_permitted = 0;
+        } else if (old_euid == 0 && p->euid != 0) {
+            p->cap_effective = 0;
+        } else if (old_euid != 0 && p->euid == 0) {
+            p->cap_effective = p->cap_permitted;
+        }
         return 0;
     }
 
@@ -411,6 +434,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
     }
     case SYS_setsid:
         p->sid = p->pgid = p->pid;
+        p->has_ctty = false;
         return p->sid;
 
     case SYS_set_tid_address:
@@ -1151,10 +1175,12 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             if (!t || t->state == PROC_ZOMBIE) return -ESRCH;
             struct cap_data d[2];
             memset(d, 0, sizeof(d));
-            if (t->euid == 0) {
-                d[0].effective = d[0].permitted = 0xFFFFFFFFU;
-                d[1].effective = d[1].permitted = 0x000001FFU;
-            }
+            d[0].effective   = (uint32_t)(t->cap_effective & 0xFFFFFFFFULL);
+            d[0].permitted   = (uint32_t)(t->cap_permitted & 0xFFFFFFFFULL);
+            d[0].inheritable = (uint32_t)(t->cap_inheritable & 0xFFFFFFFFULL);
+            d[1].effective   = (uint32_t)((t->cap_effective >> 32) & 0x000001FFULL);
+            d[1].permitted   = (uint32_t)((t->cap_permitted >> 32) & 0x000001FFULL);
+            d[1].inheritable = (uint32_t)((t->cap_inheritable >> 32) & 0x000001FFULL);
             if (copy_to_user(a1, d, (size_t)nwords * sizeof(struct cap_data)) < 0) return -EFAULT;
             return 0;
         } else {
@@ -1163,11 +1189,15 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             struct cap_data d[2];
             memset(d, 0, sizeof(d));
             if (copy_from_user(d, a1, (size_t)nwords * sizeof(struct cap_data)) < 0) return -EFAULT;
-            if (p->euid != 0) {
-                for (int i = 0; i < nwords; i++) {
-                    if (d[i].effective || d[i].permitted || d[i].inheritable) return -EPERM;
-                }
-            }
+            uint64_t new_eff = (uint64_t)d[0].effective | ((uint64_t)(d[1].effective & 0x1FFU) << 32);
+            uint64_t new_prm = (uint64_t)d[0].permitted | ((uint64_t)(d[1].permitted & 0x1FFU) << 32);
+            uint64_t new_inh = (uint64_t)d[0].inheritable | ((uint64_t)(d[1].inheritable & 0x1FFU) << 32);
+            if ((new_prm & ~p->cap_permitted) != 0) return -EPERM;
+            if ((new_eff & ~new_prm) != 0) return -EPERM;
+            if (p->euid != 0 && (new_inh & ~(p->cap_inheritable | p->cap_permitted)) != 0) return -EPERM;
+            p->cap_effective   = new_eff;
+            p->cap_permitted   = new_prm;
+            p->cap_inheritable = new_inh;
             return 0;
         }
     }

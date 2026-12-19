@@ -556,6 +556,9 @@ static uint32_t file_poll_mask_depth(proc_t *p, file_t *f, int depth) {
         return mqueue_poll_mask(f);
     case FILE_TYPE_INOTIFY:
         return inotify_poll_mask(f);
+    case FILE_TYPE_PTY_MASTER:
+    case FILE_TYPE_PTY_SLAVE:
+        return pty_poll_mask(f);
     case FILE_TYPE_EPOLL:
         if (depth < 4 && f->epoll) {
             for (int i = 0; i < MAX_EPOLL_ITEMS; i++) {
@@ -586,6 +589,7 @@ static void *file_wait_channel(proc_t *p, file_t *f, uint64_t *min_timer_rem) {
     if (f->type == FILE_TYPE_PIDFD) return pidfd_wait_chan();
     if (f->type == FILE_TYPE_MQUEUE) return mqueue_wait_chan(f);
     if (f->type == FILE_TYPE_INOTIFY) return f->inotify;
+    if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) return pty_wait_chan(f);
     if (f->type == FILE_TYPE_TIMERFD) {
         if (f->timerfd_expire_ns != 0 && min_timer_rem) {
             uint64_t now = timerfd_now_ns(f->timerfd_clockid);
@@ -795,8 +799,10 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         rc = vfs_lookup_path(p->cwd, path, true, &vn, resolved);
         if (rc < 0) return rc;
         if (!S_ISDIR(vn->mode)) { vnode_unref(vn); return -ENOTDIR; }
+        if (vfs_check_perm(vn, 1, false) < 0) { vnode_unref(vn); return -EACCES; }
         vnode_unref(vn);
         strcpy(p->cwd, resolved);
+        p->cwd_mount_id = vfs_path_mount_id(resolved);
         return 0;
     }
 
@@ -804,7 +810,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         file_t *f = fd_get(p->fdt, (int)a0);
         if (!f || f->type != FILE_TYPE_VNODE || !f->vn) return -EBADF;
         if (!S_ISDIR(f->vn->mode)) return -ENOTDIR;
+        if (vfs_check_perm(f->vn, 1, false) < 0) return -EACCES;
         strcpy(p->cwd, f->path);
+        p->cwd_mount_id = vfs_path_mount_id(f->path);
         return 0;
     }
 
@@ -830,6 +838,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             rc = smart_vfs_lookup(base, path, true, &dir, resolved);
             if (rc < 0) return rc;
             if (!S_ISDIR(dir->mode)) { vnode_unref(dir); return -ENOTDIR; }
+            if (vfs_path_mount_flags(resolved) & MS_RDONLY) { vnode_unref(dir); return -EROFS; }
             rc = vfs_check_perm(dir, 2 | 1, false);
             mode_t dir_mode = dir->mode;
             gid_t  dir_gid  = dir->gid;
@@ -862,6 +871,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 }
                 if (!(flags & O_PATH)) {
                     uint32_t acc = flags & O_ACCMODE;
+                    uint64_t mflags = vfs_path_mount_flags(resolved);
                     if ((flags & O_NOATIME) && p->fsuid != 0 && p->fsuid != vn->uid) {
                         vnode_unref(vn);
                         return -EPERM;
@@ -871,9 +881,38 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         vnode_unref(vn);
                         return -EISDIR;
                     }
+                    if ((S_ISCHR(vn->mode) || S_ISBLK(vn->mode)) && (mflags & MS_NODEV)) {
+                        vnode_unref(vn);
+                        return -EACCES;
+                    }
+                    if ((acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) &&
+                        !S_ISCHR(vn->mode) && !S_ISBLK(vn->mode) && !S_ISFIFO(vn->mode) &&
+                        (mflags & MS_RDONLY)) {
+                        vnode_unref(vn);
+                        return -EROFS;
+                    }
                     if (S_ISFIFO(vn->mode) && (flags & O_NONBLOCK) && acc == O_WRONLY) {
                         vnode_unref(vn);
                         return -ENXIO;
+                    }
+                    if (devfs_is_ptmx(vn)) {
+                        vnode_unref(vn);
+                        file_t *pf = NULL;
+                        rc = pty_open_master(flags, &pf);
+                        if (rc < 0) return rc;
+                        int pfd = fd_alloc(p->fdt, pf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
+                        if (pfd < 0) { file_unref(pf); return pfd; }
+                        return pfd;
+                    }
+                    int pts_idx = devfs_pts_index(vn);
+                    if (pts_idx >= 0) {
+                        vnode_unref(vn);
+                        file_t *pf = NULL;
+                        rc = pty_open_slave(pts_idx, flags, &pf);
+                        if (rc < 0) return rc;
+                        int pfd = fd_alloc(p->fdt, pf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
+                        if (pfd < 0) { file_unref(pf); return pfd; }
+                        return pfd;
                     }
                     int want = 0;
                     if (acc == O_RDONLY || acc == O_RDWR) want |= 4;
@@ -894,6 +933,10 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 char pdir[MAX_PATH];
                 rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
                 if (rc < 0) return rc;
+                if (vfs_path_mount_flags(pdir) & MS_RDONLY) {
+                    vnode_unref(parent);
+                    return -EROFS;
+                }
                 if (vfs_check_perm(parent, 2 | 1, false) < 0) {
                     vnode_unref(parent);
                     return -EACCES;
@@ -1271,7 +1314,11 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         off_t npos = 0;
         if (whence == SEEK_SET)      npos = off;
         else if (whence == SEEK_CUR) npos = f->offset + off;
-        else if (whence == SEEK_END) npos = f->vn->size + off;
+        else if (whence == SEEK_END) {
+            int lidx = devfs_loop_index(f->vn);
+            off_t sz = (lidx >= 0) ? (off_t)loop_dev_size(lidx) : f->vn->size;
+            npos = sz + off;
+        }
         else return -EINVAL;
         if (npos < 0) return -EINVAL;
         f->offset = npos;
@@ -1356,6 +1403,14 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (copy_to_user(a1 + pos, entry, reclen) < 0) return -EFAULT;
             pos += reclen;
         }
+        if (pos > 0) {
+            uint64_t mf = f->path[0] ? vfs_path_mount_flags(f->path) : 0;
+            if (!(mf & (MS_RDONLY | MS_NOATIME | MS_NODIRATIME)) && !(f->flags & O_NOATIME)) {
+                if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
+                    f->vn->atime = (int64_t)arch_rtc_epoch_sec();
+                }
+            }
+        }
         return (int64_t)pos;
     }
 
@@ -1372,6 +1427,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             st.st_mode = S_IFSOCK | 0777;
             st.st_nlink = 1;
             st.st_blksize = 4096;
+        } else if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
+            pty_stat(f, &st);
         } else if (f->vn && f->vn->ops && f->vn->ops->stat) {
             f->vn->ops->stat(f->vn, &st);
         } else {
@@ -1395,7 +1452,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if ((flags & AT_EMPTY_PATH) && path[0] == '\0') {
             file_t *f = fd_get(p->fdt, dirfd);
             if (!f) return -EBADF;
-            if (f->vn && f->vn->ops && f->vn->ops->stat) f->vn->ops->stat(f->vn, &st);
+            if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) pty_stat(f, &st);
+            else if (f->vn && f->vn->ops && f->vn->ops->stat) f->vn->ops->stat(f->vn, &st);
             else { st.st_mode = S_IFIFO | 0600; st.st_blksize = 4096; }
         } else {
             char base[MAX_PATH];
@@ -1422,7 +1480,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if ((flags & AT_EMPTY_PATH) && path[0] == '\0') {
             file_t *f = fd_get(p->fdt, dirfd);
             if (!f) return -EBADF;
-            if (f->vn && f->vn->ops && f->vn->ops->stat) f->vn->ops->stat(f->vn, &st);
+            if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) pty_stat(f, &st);
+            else if (f->vn && f->vn->ops && f->vn->ops->stat) f->vn->ops->stat(f->vn, &st);
             else { st.st_mode = S_IFIFO | 0600; st.st_blksize = 4096; }
         } else {
             char base[MAX_PATH];
@@ -1459,8 +1518,10 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc < 0) return rc;
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
-        rc = vfs_lookup_parent(base, path, &parent, leaf, NULL);
+        char pdir[MAX_PATH];
+        rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
         if (rc < 0) return rc;
+        if (vfs_path_mount_flags(pdir) & MS_RDONLY) { vnode_unref(parent); return -EROFS; }
         if (vfs_check_perm(parent, 2 | 1, false) < 0) { vnode_unref(parent); return -EACCES; }
         if (!parent->ops || !parent->ops->create) { vnode_unref(parent); return -EROFS; }
         vnode_t *out = NULL;
@@ -1489,8 +1550,10 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc < 0) return rc;
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
-        rc = vfs_lookup_parent(base, path, &parent, leaf, NULL);
+        char pdir[MAX_PATH];
+        rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
         if (rc < 0) return rc;
+        if (vfs_path_mount_flags(pdir) & MS_RDONLY) { vnode_unref(parent); return -EROFS; }
         if (vfs_check_perm(parent, 2 | 1, false) < 0) { vnode_unref(parent); return -EACCES; }
         if (!parent->ops || !parent->ops->mkdir) { vnode_unref(parent); return -EROFS; }
         vnode_t *out = NULL;
@@ -1524,8 +1587,10 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc < 0) return rc;
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
-        rc = vfs_lookup_parent(base, path, &parent, leaf, NULL);
+        char pdir[MAX_PATH];
+        rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
         if (rc < 0) return rc;
+        if (vfs_path_mount_flags(pdir) & MS_RDONLY) { vnode_unref(parent); return -EROFS; }
         if (vfs_check_perm(parent, 2 | 1, false) < 0) { vnode_unref(parent); return -EACCES; }
         if (!parent->ops || !parent->ops->unlink) { vnode_unref(parent); return -EROFS; }
         dev_t tdev = 0;
@@ -1593,8 +1658,11 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         rc = vfs_lookup_path(oldbase, oldp, true, &target, NULL);
         if (rc < 0) return rc;
         char leaf[MAX_NAME + 1];
-        rc = vfs_lookup_parent(newbase, newp, &parent, leaf, NULL);
+        char pdir[MAX_PATH];
+        rc = vfs_lookup_parent(newbase, newp, &parent, leaf, pdir);
         if (rc < 0) { vnode_unref(target); return rc; }
+        if (vfs_path_mount_flags(pdir) & MS_RDONLY) { vnode_unref(parent); vnode_unref(target); return -EROFS; }
+        if (parent->dev != target->dev) { vnode_unref(parent); vnode_unref(target); return -EXDEV; }
         rc = (parent->ops && parent->ops->link) ? parent->ops->link(parent, leaf, target) : -EPERM;
         if (rc == 0 && g_inotify_active > 0) {
             inotify_emit(parent->dev, parent->ino, IN_CREATE, 0, leaf);
@@ -1617,8 +1685,10 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc < 0) return rc;
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
-        rc = vfs_lookup_parent(base, linkp, &parent, leaf, NULL);
+        char pdir[MAX_PATH];
+        rc = vfs_lookup_parent(base, linkp, &parent, leaf, pdir);
         if (rc < 0) return rc;
+        if (vfs_path_mount_flags(pdir) & MS_RDONLY) { vnode_unref(parent); return -EROFS; }
         rc = (parent->ops && parent->ops->symlink) ? parent->ops->symlink(parent, leaf, target) : -EPERM;
         if (rc == 0 && g_inotify_active > 0) {
             inotify_emit(parent->dev, parent->ino, IN_CREATE, 0, leaf);
@@ -1663,10 +1733,21 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc < 0) return rc;
         vnode_t *odir = NULL, *ndir = NULL;
         char oleaf[MAX_NAME + 1], nleaf[MAX_NAME + 1];
-        rc = vfs_lookup_parent(obase, oldp, &odir, oleaf, NULL);
+        char opdir[MAX_PATH], npdir[MAX_PATH];
+        rc = vfs_lookup_parent(obase, oldp, &odir, oleaf, opdir);
         if (rc < 0) return rc;
-        rc = vfs_lookup_parent(nbase, newp, &ndir, nleaf, NULL);
+        rc = vfs_lookup_parent(nbase, newp, &ndir, nleaf, npdir);
         if (rc < 0) { vnode_unref(odir); return rc; }
+        if ((vfs_path_mount_flags(opdir) & MS_RDONLY) || (vfs_path_mount_flags(npdir) & MS_RDONLY)) {
+            vnode_unref(odir);
+            vnode_unref(ndir);
+            return -EROFS;
+        }
+        if (odir->dev != ndir->dev) {
+            vnode_unref(odir);
+            vnode_unref(ndir);
+            return -EXDEV;
+        }
         dev_t sdev = 0;
         ino_t sino = 0;
         bool sis_dir = false;
@@ -1698,31 +1779,143 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
     }
 
     case SYS_mount: {
-        char target[MAX_PATH], fstype[32];
-        if (copy_str_from_user(target, a1, sizeof(target)) < 0) return -EFAULT;
-        if (a2) {
-            if (copy_str_from_user(fstype, a2, sizeof(fstype)) < 0) return -EFAULT;
-        } else {
-            strcpy(fstype, "tmpfs");
-        }
+        if (p->euid != 0) return -EPERM;
+        uint64_t mflags = a3;
+        char target[MAX_PATH], source[MAX_PATH], fstype[64];
+        target[0] = source[0] = fstype[0] = '\0';
+        int cr = copy_str_from_user(target, a1, sizeof(target));
+        if (cr < 0) return cr;
+        if (target[0] == '\0') return -ENOENT;
+
         char resolved[MAX_PATH];
         vnode_t *dir = NULL;
         int rc = vfs_lookup_path(p->cwd, target, true, &dir, resolved);
         if (rc < 0) return rc;
+        bool target_is_dir = S_ISDIR(dir->mode);
         vnode_unref(dir);
-        vnode_t *new_root = tmpfs_create_root();
+
+        if (mflags & MS_REMOUNT) {
+            if (!vfs_is_mounted_path(resolved)) return -EINVAL;
+            return vfs_remount(resolved, mflags);
+        }
+
+        if (mflags & (MS_PRIVATE | MS_SLAVE | MS_SHARED)) {
+            if (!target_is_dir) return -EINVAL;
+            return 0;
+        }
+
+        if (mflags & MS_BIND) {
+            if (!a0) return -EFAULT;
+            cr = copy_str_from_user(source, a0, sizeof(source));
+            if (cr < 0) return cr;
+            if (source[0] == '\0') return -ENOENT;
+            vnode_t *svn = NULL;
+            char sresolved[MAX_PATH];
+            rc = vfs_lookup_path(p->cwd, source, true, &svn, sresolved);
+            if (rc < 0) return rc;
+            if (S_ISDIR(svn->mode) != target_is_dir) {
+                vnode_unref(svn);
+                return -ENOTDIR;
+            }
+            const char *sft = vfs_path_fstype(sresolved);
+            rc = vfs_mount_ex(sresolved, resolved, sft ? sft : "tmpfs", mflags, -1, svn);
+            vnode_unref(svn);
+            return rc;
+        }
+
+        if (mflags & MS_MOVE) {
+            if (!a0) return -EFAULT;
+            cr = copy_str_from_user(source, a0, sizeof(source));
+            if (cr < 0) return cr;
+            if (source[0] == '\0') return -ENOENT;
+            if (!target_is_dir) return -ENOTDIR;
+            vnode_t *svn = NULL;
+            char sresolved[MAX_PATH];
+            rc = vfs_lookup_path(p->cwd, source, true, &svn, sresolved);
+            if (rc < 0) return rc;
+            vnode_unref(svn);
+            return vfs_move_mount(sresolved, resolved);
+        }
+
+        if (!target_is_dir) return -ENOTDIR;
+
+        if (!a2) return -EINVAL;
+        cr = copy_str_from_user(fstype, a2, sizeof(fstype));
+        if (cr < 0) return (cr == -ENAMETOOLONG) ? -ENODEV : cr;
+        if (fstype[0] == '\0') return -EINVAL;
+
+        if (a0) {
+            cr = copy_str_from_user(source, a0, sizeof(source));
+            if (cr < 0) return cr;
+        }
+
+        bool is_blk_fs = (strcmp(fstype, "ext2") == 0 || strcmp(fstype, "ext3") == 0 ||
+                          strcmp(fstype, "ext4") == 0 || strcmp(fstype, "vfat") == 0 ||
+                          strcmp(fstype, "msdos") == 0 || strcmp(fstype, "minix") == 0 ||
+                          strcmp(fstype, "xfs") == 0 || strcmp(fstype, "btrfs") == 0);
+        bool is_mem_fs = (strcmp(fstype, "tmpfs") == 0 || strcmp(fstype, "ramfs") == 0);
+        bool is_proc_fs = (strcmp(fstype, "proc") == 0);
+        bool is_devpts_fs = (strcmp(fstype, "devpts") == 0 || strcmp(fstype, "devtmpfs") == 0);
+        if (!is_blk_fs && !is_mem_fs && !is_proc_fs && !is_devpts_fs) {
+            return -ENODEV;
+        }
+
+        if (is_blk_fs) {
+            if (!a0 || source[0] == '\0') return -EINVAL;
+            vnode_t *svn = NULL;
+            char sresolved[MAX_PATH];
+            rc = vfs_lookup_path(p->cwd, source, true, &svn, sresolved);
+            if (rc < 0) return rc;
+            int lidx = devfs_loop_index(svn);
+            bool is_blk = S_ISBLK(svn->mode);
+            vnode_unref(svn);
+            if (!is_blk) return -ENOTBLK;
+            if (lidx < 0 || !loop_is_bound(lidx)) return -EINVAL;
+            if (loop_is_readonly(lidx) && !(mflags & MS_RDONLY)) return -EACCES;
+            vnode_t *lroot = loop_get_mount_root(lidx, fstype);
+            if (!lroot) return -ENOMEM;
+            rc = vfs_mount_ex(sresolved, resolved, fstype, mflags, lidx, lroot);
+            vnode_unref(lroot);
+            return rc;
+        }
+
+        static dev_t g_next_mnt_dev = 32;
+        vnode_t *new_root = NULL;
+        if (is_proc_fs) {
+            new_root = procfs_create_root();
+        } else if (is_devpts_fs) {
+            const char *dp = (strcmp(fstype, "devpts") == 0) ? "/dev/pts" : "/dev";
+            rc = vfs_lookup_path("/", dp, true, &new_root, NULL);
+            if (rc < 0) return rc;
+        } else {
+            new_root = tmpfs_create_root_dev(g_next_mnt_dev++);
+        }
         if (!new_root) return -ENOMEM;
-        rc = vfs_mount(resolved, fstype, new_root);
+        rc = vfs_mount_ex(source[0] ? source : fstype, resolved, fstype, mflags, -1, new_root);
         vnode_unref(new_root);
         return rc;
     }
 
     case SYS_umount2: {
+        if (p->euid != 0) return -EPERM;
+        int uflags = (int)(int32_t)a1;
+        if (uflags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -EINVAL;
+        if ((uflags & MNT_EXPIRE) && (uflags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
         char target[MAX_PATH];
-        if (copy_str_from_user(target, a0, sizeof(target)) < 0) return -EFAULT;
-        char norm[MAX_PATH];
-        if (vfs_normalize_path(p->cwd, target, norm, sizeof(norm)) < 0) return -EINVAL;
-        return vfs_umount(norm);
+        int cr = copy_str_from_user(target, a0, sizeof(target));
+        if (cr < 0) return cr;
+        if (target[0] == '\0') return -ENOENT;
+        vnode_t *vn = NULL;
+        char resolved[MAX_PATH];
+        bool follow = !(uflags & UMOUNT_NOFOLLOW);
+        int rc = vfs_lookup_path_noexpire(p->cwd, target, follow, &vn, resolved);
+        if (rc < 0) return rc;
+        if (!follow && S_ISLNK(vn->mode)) {
+            vnode_unref(vn);
+            return -EINVAL;
+        }
+        vnode_unref(vn);
+        return vfs_umount_ex(resolved, uflags);
     }
 
     case SYS_faccessat:
@@ -1739,9 +1932,18 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
         if (rc < 0) return rc;
         vnode_t *vn = NULL;
-        rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, NULL);
+        char resolved[MAX_PATH];
+        rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, resolved);
         if (rc < 0) return rc;
-        int perm_rc = vfs_check_perm(vn, mode, !(flags & AT_EACCESS));
+        uint64_t mf = vfs_path_mount_flags(resolved);
+        int perm_rc = 0;
+        if ((mode & 2) && !S_ISCHR(vn->mode) && !S_ISBLK(vn->mode) && !S_ISFIFO(vn->mode) && (mf & MS_RDONLY)) {
+            perm_rc = -EROFS;
+        } else if ((mode & 1) && !S_ISDIR(vn->mode) && (mf & MS_NOEXEC)) {
+            perm_rc = -EACCES;
+        } else {
+            perm_rc = vfs_check_perm(vn, mode, !(flags & AT_EACCESS));
+        }
         vnode_unref(vn);
         return perm_rc;
     }
@@ -1758,6 +1960,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc < 0) return rc;
         if (S_ISDIR(vn->mode)) { vnode_unref(vn); return -EISDIR; }
         if (!S_ISREG(vn->mode)) { vnode_unref(vn); return -EINVAL; }
+        if (vfs_path_mount_flags(resolved) & MS_RDONLY) { vnode_unref(vn); return -EROFS; }
         if (vfs_check_perm(vn, 2, false) < 0) { vnode_unref(vn); return -EACCES; }
         rc = (vn->ops && vn->ops->truncate) ? vn->ops->truncate(vn, len) : -EINVAL;
         if (rc == 0 && g_inotify_active > 0) inotify_emit_path(resolved, vn, IN_MODIFY);
@@ -1770,6 +1973,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (!f || (f->flags & O_PATH)) return -EBADF;
         if (f->type != FILE_TYPE_VNODE || !f->vn || !S_ISREG(f->vn->mode)) return -EINVAL;
         if (!file_can_write_mode(f)) return -EINVAL;
+        if (f->path[0] && (vfs_path_mount_flags(f->path) & MS_RDONLY)) return -EROFS;
         off_t len = (off_t)a1;
         if (len < 0) return -EINVAL;
         if (f->is_memfd) {
@@ -1950,6 +2154,13 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         file_t *f = fd_get(p->fdt, (int)a0);
         if (!f) return -EBADF;
         uint32_t req = (uint32_t)a1;
+        if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
+            return pty_ioctl(f, req, a2);
+        }
+        if (f->type == FILE_TYPE_VNODE && f->vn &&
+            (devfs_is_loop_ctl(f->vn) || devfs_loop_index(f->vn) >= 0)) {
+            return loop_ioctl(f->vn, req, a2);
+        }
         /* TCGETS (0x5401), TIOCGWINSZ (0x5413), TIOCGPGRP (0x540f), TIOCSPGRP (0x5410) */
         if (req == 0x541B) { /* FIONREAD */
             int32_t avail = 0;
@@ -2566,8 +2777,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             return -EBADF;
         }
         if (in_f->type != FILE_TYPE_PIPE && out_f->type != FILE_TYPE_PIPE) return -EINVAL;
-        if (in_f->type == FILE_TYPE_PIPE && a1 != 0) return -ESPIPE;
-        if (out_f->type == FILE_TYPE_PIPE && a3 != 0) return -ESPIPE;
+        if ((in_f->type == FILE_TYPE_PIPE || in_f->type == FILE_TYPE_SOCKET) && a1 != 0) return -ESPIPE;
+        if ((out_f->type == FILE_TYPE_PIPE || out_f->type == FILE_TYPE_SOCKET) && a3 != 0) return -ESPIPE;
         if (out_f->type == FILE_TYPE_VNODE && (out_f->flags & O_APPEND)) return -EINVAL;
         if (in_f->type == FILE_TYPE_PIPE && out_f->type == FILE_TYPE_PIPE && in_f->pipe == out_f->pipe) {
             return -EINVAL;
@@ -2575,12 +2786,22 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         /* Reject non-spliceable fd types before blocking on pipe reads */
         if (in_f->type == FILE_TYPE_EPOLL || in_f->type == FILE_TYPE_EVENTFD ||
             in_f->type == FILE_TYPE_SIGNALFD || in_f->type == FILE_TYPE_TIMERFD ||
-            in_f->type == FILE_TYPE_SOCKET) {
+            in_f->type == FILE_TYPE_PIDFD || in_f->type == FILE_TYPE_MQUEUE ||
+            in_f->type == FILE_TYPE_INOTIFY || in_f->type == FILE_TYPE_PTY_MASTER ||
+            in_f->type == FILE_TYPE_PTY_SLAVE) {
             return -EINVAL;
         }
         if (out_f->type == FILE_TYPE_EPOLL || out_f->type == FILE_TYPE_EVENTFD ||
             out_f->type == FILE_TYPE_SIGNALFD || out_f->type == FILE_TYPE_TIMERFD ||
-            out_f->type == FILE_TYPE_SOCKET) {
+            out_f->type == FILE_TYPE_PIDFD || out_f->type == FILE_TYPE_MQUEUE ||
+            out_f->type == FILE_TYPE_INOTIFY || out_f->type == FILE_TYPE_PTY_MASTER ||
+            out_f->type == FILE_TYPE_PTY_SLAVE) {
+            return -EINVAL;
+        }
+        if (in_f->type == FILE_TYPE_SOCKET && !ksocket_is_connected(in_f->sock)) {
+            return -EINVAL;
+        }
+        if (out_f->type == FILE_TYPE_SOCKET && !ksocket_is_connected(out_f->sock)) {
             return -EINVAL;
         }
         if (in_f->type == FILE_TYPE_VNODE && (!in_f->vn || S_ISDIR(in_f->vn->mode))) {
@@ -2614,17 +2835,22 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         ssize_t err = 0;
         while ((size_t)total < len) {
             size_t ch = MIN(len - (size_t)total, 4096ULL);
+            bool nb_step = nonblock || (total > 0);
             ssize_t r;
             if (a1 && in_f->type == FILE_TYPE_VNODE && in_f->vn) {
                 r = (in_f->vn->ops && in_f->vn->ops->read)
                     ? in_f->vn->ops->read(in_f->vn, buf, ch, off_in) : -EINVAL;
             } else {
                 uint32_t saved_fl = in_f->flags;
-                if (nonblock) in_f->flags |= O_NONBLOCK;
+                if (nb_step) in_f->flags |= O_NONBLOCK;
                 r = file_read(in_f, buf, ch);
                 in_f->flags = saved_fl;
             }
-            if (r < 0) { err = r; break; }
+            if (r < 0) {
+                if (r == -EAGAIN && total > 0) break;
+                err = r;
+                break;
+            }
             if (r == 0) break;
 
             ssize_t w;
@@ -2639,15 +2865,19 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                     ? out_f->vn->ops->write(out_f->vn, buf, (size_t)r, off_out) : -EINVAL;
             } else {
                 uint32_t saved_fl = out_f->flags;
-                if (nonblock) out_f->flags |= O_NONBLOCK;
+                if (nb_step) out_f->flags |= O_NONBLOCK;
                 w = file_write(out_f, buf, (size_t)r);
                 out_f->flags = saved_fl;
             }
-            if (w < 0) { err = w; break; }
+            if (w < 0) {
+                if (w == -EAGAIN && total > 0) break;
+                err = w;
+                break;
+            }
             if (a1) off_in += w;
             if (a3) off_out += w;
             total += w;
-            if ((size_t)w < ch || in_f->type == FILE_TYPE_PIPE) break;
+            if ((size_t)w < ch) break;
         }
         kfree(buf);
         if (total == 0 && err < 0) return err;
@@ -2656,21 +2886,127 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         return total;
     }
 
+    case SYS_vmsplice: {
+        file_t *f = fd_get(p->fdt, (int)(int32_t)a0);
+        if (!f || f->type != FILE_TYPE_PIPE) return -EBADF;
+        size_t nr_segs = (size_t)a2;
+        uint32_t sflags = (uint32_t)a3;
+        if (nr_segs > 1024) return -EINVAL;
+        if (nr_segs == 0) return 0;
+
+        bool nonblock = (sflags & 2U /* SPLICE_F_NONBLOCK */) != 0;
+        uint8_t *buf = (uint8_t *)kmalloc(4096);
+        if (!buf) return -ENOMEM;
+
+        ssize_t total = 0;
+        ssize_t err = 0;
+        for (size_t i = 0; i < nr_segs; i++) {
+            struct iovec iv;
+            if (copy_from_user(&iv, a1 + i * sizeof(iv), sizeof(iv)) < 0) {
+                err = -EFAULT;
+                break;
+            }
+            if (iv.iov_len == 0) continue;
+            size_t done = 0;
+            while (done < iv.iov_len) {
+                size_t ch = MIN(iv.iov_len - done, 4096ULL);
+                if (f->pipe_is_write) {
+                    if (copy_from_user(buf, iv.iov_base + done, ch) < 0) {
+                        err = -EFAULT;
+                        break;
+                    }
+                    uint32_t saved_fl = f->flags;
+                    if (nonblock || total > 0) f->flags |= O_NONBLOCK;
+                    ssize_t w = file_write(f, buf, ch);
+                    f->flags = saved_fl;
+                    if (w < 0) {
+                        if (w == -EAGAIN && total > 0) { err = 0; break; }
+                        err = w;
+                        break;
+                    }
+                    done += (size_t)w;
+                    total += w;
+                    if ((size_t)w < ch) break;
+                } else {
+                    uint32_t saved_fl = f->flags;
+                    if (nonblock || total > 0) f->flags |= O_NONBLOCK;
+                    ssize_t r = file_read(f, buf, ch);
+                    f->flags = saved_fl;
+                    if (r < 0) {
+                        if (r == -EAGAIN && total > 0) { err = 0; break; }
+                        err = r;
+                        break;
+                    }
+                    if (r == 0) break;
+                    if (copy_to_user(iv.iov_base + done, buf, (size_t)r) < 0) {
+                        err = -EFAULT;
+                        break;
+                    }
+                    done += (size_t)r;
+                    total += r;
+                    if ((size_t)r < ch) break;
+                }
+            }
+            if (err < 0 || done < iv.iov_len) break;
+        }
+        kfree(buf);
+        return (total > 0) ? total : err;
+    }
+
+    case SYS_tee: {
+        file_t *in_f  = fd_get(p->fdt, (int)(int32_t)a0);
+        file_t *out_f = fd_get(p->fdt, (int)(int32_t)a1);
+        size_t len = (size_t)a2;
+        uint32_t sflags = (uint32_t)a3;
+        if (!in_f || !out_f) return -EBADF;
+        if (in_f->type != FILE_TYPE_PIPE || out_f->type != FILE_TYPE_PIPE) return -EINVAL;
+        if (in_f->pipe_is_write || !out_f->pipe_is_write) return -EINVAL;
+        if (in_f->pipe == out_f->pipe) return -EINVAL;
+        if ((ssize_t)len < 0) return -EINVAL;
+        if (len == 0) return 0;
+
+        bool nonblock = (sflags & 2U /* SPLICE_F_NONBLOCK */) != 0;
+        size_t cap = MIN(len, 65536ULL);
+        uint8_t *buf = (uint8_t *)kmalloc(cap);
+        if (!buf) return -ENOMEM;
+
+        uint32_t saved_in = in_f->flags;
+        if (nonblock) in_f->flags |= O_NONBLOCK;
+        ssize_t r = pipe_peek(in_f, buf, cap);
+        in_f->flags = saved_in;
+        if (r <= 0) {
+            kfree(buf);
+            return r;
+        }
+
+        uint32_t saved_out = out_f->flags;
+        if (nonblock) out_f->flags |= O_NONBLOCK;
+        ssize_t w = file_write(out_f, buf, (size_t)r);
+        out_f->flags = saved_out;
+        kfree(buf);
+        return w;
+    }
+
     case SYS_copy_file_range: {
         uint32_t flags = (uint32_t)a5;
         if (flags != 0) return -EINVAL;
         file_t *in_f  = fd_get(p->fdt, (int)(int32_t)a0);
         file_t *out_f = fd_get(p->fdt, (int)(int32_t)a2);
-        if (!in_f || !out_f || !file_can_read_mode(in_f) || !file_can_write_mode(out_f)) {
+        if (!in_f || !out_f) {
+            return -EBADF;
+        }
+        if ((in_f->type == FILE_TYPE_VNODE && in_f->vn && S_ISDIR(in_f->vn->mode)) ||
+            (out_f->type == FILE_TYPE_VNODE && out_f->vn && S_ISDIR(out_f->vn->mode))) {
+            return -EISDIR;
+        }
+        if (in_f->type != FILE_TYPE_VNODE || !in_f->vn || !S_ISREG(in_f->vn->mode) ||
+            out_f->type != FILE_TYPE_VNODE || !out_f->vn || !S_ISREG(out_f->vn->mode)) {
+            return -EINVAL;
+        }
+        if (!file_can_read_mode(in_f) || !file_can_write_mode(out_f)) {
             return -EBADF;
         }
         if (out_f->flags & O_APPEND) return -EBADF;
-        if (in_f->type != FILE_TYPE_VNODE || !in_f->vn ||
-            out_f->type != FILE_TYPE_VNODE || !out_f->vn) {
-            return -EINVAL;
-        }
-        if (S_ISDIR(in_f->vn->mode) || S_ISDIR(out_f->vn->mode)) return -EISDIR;
-        if (!S_ISREG(in_f->vn->mode) || !S_ISREG(out_f->vn->mode)) return -EINVAL;
 
         off_t in_pos  = in_f->offset;
         off_t out_pos = out_f->offset;
@@ -2683,7 +3019,13 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (out_pos < 0) return -EINVAL;
         }
         size_t len = (size_t)a4;
-        if ((ssize_t)len < 0) return -EINVAL;
+        if ((uint64_t)in_pos + (uint64_t)len < (uint64_t)in_pos ||
+            (uint64_t)out_pos + (uint64_t)len < (uint64_t)out_pos) {
+            return -EOVERFLOW;
+        }
+        if (len > 0 && out_pos >= 0x7FFFFFFFFFFFFFFFLL) {
+            return -EFBIG;
+        }
         if (len > (size_t)(0x7FFFFFFFFFFFFFFFLL - in_pos) ||
             len > (size_t)(0x7FFFFFFFFFFFFFFFLL - out_pos)) {
             return -EOVERFLOW;
@@ -2744,9 +3086,20 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         vnode_unref(vn);
         struct linux_statfs sf;
         ext4_statfs(&sf);
-        if (strncmp(resolved, "/dev/shm", 8) == 0 || strncmp(resolved, "/tmp", 4) == 0) {
-            sf.f_type = 0x01021994; /* TMPFS_MAGIC (required by glibc shm_open) */
+        const char *ft = vfs_path_fstype(resolved);
+        uint64_t mf = vfs_path_mount_flags(resolved);
+        if (ft) {
+            if (strcmp(ft, "tmpfs") == 0 || strcmp(ft, "ramfs") == 0) sf.f_type = 0x01021994;
+            else if (strcmp(ft, "proc") == 0)   sf.f_type = 0x9FA0;
+            else if (strcmp(ft, "devpts") == 0) sf.f_type = 0x1CD1;
+            else if (strcmp(ft, "vfat") == 0 || strcmp(ft, "msdos") == 0) sf.f_type = 0x4D44;
+            else if (strcmp(ft, "minix") == 0)  sf.f_type = 0x137F;
+            else if (strcmp(ft, "ext2") == 0 || strcmp(ft, "ext3") == 0 || strcmp(ft, "ext4") == 0) sf.f_type = 0xEF53;
         }
+        int64_t sflags = ST_VALID | (int64_t)(mf & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_NOATIME | MS_NODIRATIME));
+        if (mf & MS_RELATIME) sflags |= ST_RELATIME;
+        if (mf & MS_NOSYMFOLLOW) sflags |= ST_NOSYMFOLLOW;
+        sf.f_flags = sflags;
         if (copy_to_user(a1, &sf, sizeof(sf)) < 0) return -EFAULT;
         return 0;
     }
@@ -2755,9 +3108,22 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (!f) return -EBADF;
         struct linux_statfs sf;
         ext4_statfs(&sf);
-        if (f->is_memfd || strncmp(f->path, "/dev/shm", 8) == 0 || strncmp(f->path, "/tmp", 4) == 0) {
-            sf.f_type = 0x01021994; /* TMPFS_MAGIC */
+        const char *ft = f->path[0] ? vfs_path_fstype(f->path) : NULL;
+        uint64_t mf = f->path[0] ? vfs_path_mount_flags(f->path) : 0;
+        if (f->is_memfd) {
+            sf.f_type = 0x01021994;
+        } else if (ft) {
+            if (strcmp(ft, "tmpfs") == 0 || strcmp(ft, "ramfs") == 0) sf.f_type = 0x01021994;
+            else if (strcmp(ft, "proc") == 0)   sf.f_type = 0x9FA0;
+            else if (strcmp(ft, "devpts") == 0) sf.f_type = 0x1CD1;
+            else if (strcmp(ft, "vfat") == 0 || strcmp(ft, "msdos") == 0) sf.f_type = 0x4D44;
+            else if (strcmp(ft, "minix") == 0)  sf.f_type = 0x137F;
+            else if (strcmp(ft, "ext2") == 0 || strcmp(ft, "ext3") == 0 || strcmp(ft, "ext4") == 0) sf.f_type = 0xEF53;
         }
+        int64_t sflags = ST_VALID | (int64_t)(mf & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_NOATIME | MS_NODIRATIME));
+        if (mf & MS_RELATIME) sflags |= ST_RELATIME;
+        if (mf & MS_NOSYMFOLLOW) sflags |= ST_NOSYMFOLLOW;
+        sf.f_flags = sflags;
         if (copy_to_user(a1, &sf, sizeof(sf)) < 0) return -EFAULT;
         return 0;
     }
@@ -2800,6 +3166,10 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             rc = smart_vfs_lookup(base, path, !((int)a3 & AT_SYMLINK_NOFOLLOW), &vn, resolved);
             if (rc < 0) return rc;
         }
+        if (resolved[0] && (vfs_path_mount_flags(resolved) & MS_RDONLY)) {
+            vnode_unref(vn);
+            return -EROFS;
+        }
         int64_t now = (int64_t)arch_rtc_epoch_sec();
         if (a2 == 0) {
             vn->atime = now;
@@ -2822,6 +3192,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
     case SYS_fchmod: {
         file_t *f = fd_get(p->fdt, (int)(int32_t)a0);
         if (!f || (f->flags & O_PATH) || f->type != FILE_TYPE_VNODE || !f->vn) return -EBADF;
+        if (f->path[0] && (vfs_path_mount_flags(f->path) & MS_RDONLY)) return -EROFS;
         if (p->fsuid != 0 && p->fsuid != f->vn->uid) return -EPERM;
         mode_t nm = (mode_t)a1 & 07777;
         if (p->fsuid != 0 && (nm & 02000)) {
@@ -2849,6 +3220,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         char resolved[MAX_PATH];
         rc = smart_vfs_lookup(base, path, true, &vn, resolved);
         if (rc < 0) return rc;
+        if (vfs_path_mount_flags(resolved) & MS_RDONLY) { vnode_unref(vn); return -EROFS; }
         if (p->fsuid != 0 && p->fsuid != vn->uid) { vnode_unref(vn); return -EPERM; }
         mode_t nm = (mode_t)a2 & 07777;
         if (p->fsuid != 0 && (nm & 02000)) {
@@ -2905,6 +3277,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 if (rc < 0) return rc;
             }
         }
+        if (resolved[0] && (vfs_path_mount_flags(resolved) & MS_RDONLY)) { vnode_unref(vn); return -EROFS; }
         if (p->fsuid != 0) {
             if (nu != (uid_t)-1 && nu != vn->uid) { vnode_unref(vn); return -EPERM; }
             if (ng != (gid_t)-1 && ng != vn->gid) {
@@ -2937,6 +3310,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (f->type != FILE_TYPE_VNODE || !f->vn) return -EBADF;
         if (S_ISFIFO(f->vn->mode)) return -ESPIPE;
         if (!S_ISREG(f->vn->mode)) return -ENODEV;
+        if (f->path[0] && (vfs_path_mount_flags(f->path) & MS_RDONLY)) return -EROFS;
         int mode = (int)(int32_t)a1;
         off_t off = (off_t)a2;
         off_t len = (off_t)a3;
