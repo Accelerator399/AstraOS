@@ -180,8 +180,10 @@
 #define SYS_mincore         232
 #define SYS_madvise         233
 #define SYS_accept4         242
+#define SYS_recvmmsg        243
 #define SYS_wait4           260
 #define SYS_prlimit64       261
+#define SYS_sendmmsg        269
 #define SYS_sched_setattr   274
 #define SYS_sched_getattr   275
 #define SYS_renameat2       276
@@ -227,5 +229,7 @@ void    ksocket_close(ksocket_t *s);
 bool    ksocket_can_read(ksocket_t *s);
 bool    ksocket_can_write(ksocket_t *s);
 void    ksocket_set_nonblock(ksocket_t *s, bool nonblock);
+int32_t ksocket_fionread(ksocket_t *s);
+int64_t ksocket_ioctl(ksocket_t *s, uint64_t req, uint64_t arg);
 
 #endif /* ASTRA_SYSCALL_H */

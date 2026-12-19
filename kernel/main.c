@@ -298,6 +298,8 @@ void contest_runner_main(void) {
         "cyclictest_testcode.sh",
         "libcbench_testcode.sh",
         "lmbench_testcode.sh",
+        "iperf_testcode.sh",
+        "netperf_testcode.sh",
         "iozone_testcode.sh",
     };
 
@@ -327,13 +329,17 @@ void contest_runner_main(void) {
         { "glibc", "lua_testcode.sh" },
         { "musl",  "libctest_testcode.sh" },
 
-        /* Phase 2: Latency, libc & microbenchmarks */
+        /* Phase 2: Latency, libc, microbenchmarks & network benchmarks */
         { "musl",  "cyclictest_testcode.sh" },
         { "glibc", "cyclictest_testcode.sh" },
         { "musl",  "libcbench_testcode.sh" },
         { "glibc", "libcbench_testcode.sh" },
         { "musl",  "lmbench_testcode.sh" },
         { "glibc", "lmbench_testcode.sh" },
+        { "musl",  "iperf_testcode.sh" },
+        { "glibc", "iperf_testcode.sh" },
+        { "musl",  "netperf_testcode.sh" },
+        { "glibc", "netperf_testcode.sh" },
 
         /* Phase 3: Heavy disk I/O benchmark */
         { "musl",  "iozone_testcode.sh" },

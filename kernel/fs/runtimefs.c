@@ -226,15 +226,34 @@ vnode_t *runtimefs_create_etc_root(void) {
         "services: files\n");
     rt_write_text_file(root, "protocols", 0644,
         "ip 0 IP\n"
+        "hopopt 0 HOPOPT\n"
         "icmp 1 ICMP\n"
+        "igmp 2 IGMP\n"
         "tcp 6 TCP\n"
-        "udp 17 UDP\n");
+        "udp 17 UDP\n"
+        "ipv6 41 IPv6\n"
+        "ipv6-route 43 IPv6-Route\n"
+        "ipv6-frag 44 IPv6-Frag\n"
+        "esp 50 ESP\n"
+        "ah 51 AH\n"
+        "ipv6-icmp 58 IPv6-ICMP\n"
+        "ipv6-nonxt 59 IPv6-NoNxt\n"
+        "ipv6-opts 60 IPv6-Opts\n"
+        "sctp 132 SCTP\n"
+        "raw 255 RAW\n");
     rt_write_text_file(root, "services", 0644,
         "echo 7/tcp\n"
         "echo 7/udp\n"
         "discard 9/tcp\n"
         "discard 9/udp\n"
-        "http 80/tcp\n");
+        "domain 53/tcp\n"
+        "domain 53/udp\n"
+        "http 80/tcp\n"
+        "https 443/tcp\n"
+        "iperf3 5201/tcp\n"
+        "iperf3 5201/udp\n"
+        "netperf 12865/tcp\n"
+        "netperf 12865/udp\n");
     rt_write_text_file(root, "shells", 0644,
         "/bin/sh\n"
         "/bin/ash\n"

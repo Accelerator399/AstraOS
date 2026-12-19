@@ -1872,6 +1872,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             int32_t avail = 0;
             if (f->type == FILE_TYPE_PIPE && f->pipe) {
                 avail = (int32_t)pipe_count(f->pipe);
+            } else if (f->type == FILE_TYPE_SOCKET && f->sock) {
+                avail = ksocket_fionread(f->sock);
             } else if (f->type == FILE_TYPE_VNODE && f->vn && S_ISREG(f->vn->mode)) {
                 int64_t rem = f->vn->size - f->offset;
                 avail = (rem > 0) ? (int32_t)MIN(rem, 0x7FFFFFFFLL) : 0;
@@ -1880,6 +1882,19 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             }
             if (copy_to_user(a2, &avail, sizeof(avail)) < 0) return -EFAULT;
             return 0;
+        }
+        if (req == 0x5421) { /* FIONBIO */
+            int32_t nb = 0;
+            if (copy_from_user(&nb, a2, sizeof(nb)) < 0) return -EFAULT;
+            if (nb) f->flags |= O_NONBLOCK;
+            else    f->flags &= ~(uint32_t)O_NONBLOCK;
+            if (f->type == FILE_TYPE_SOCKET && f->sock) {
+                ksocket_set_nonblock(f->sock, nb != 0);
+            }
+            return 0;
+        }
+        if (f->type == FILE_TYPE_SOCKET && f->sock && (req & 0xFF00) == 0x8900) {
+            return ksocket_ioctl(f->sock, req, a2);
         }
         if (req == 0x5413) { /* TIOCGWINSZ */
             uint16_t ws[4] = { 25, 80, 0, 0 };
@@ -1897,7 +1912,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (copy_to_user(a2, termios, sizeof(termios)) < 0) return -EFAULT;
             return 0;
         }
-        if (req == 0x5410 || req == 0x5402 || req == 0x5403 || req == 0x5404 || req == 0x5421) {
+        if (req == 0x5410 || req == 0x5402 || req == 0x5403 || req == 0x5404) {
             return 0;
         }
         /* RTC_RD_TIME (0x80247009) for busybox hwclock */

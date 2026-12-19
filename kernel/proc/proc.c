@@ -490,8 +490,14 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     if (is_vfork) {
         child->vfork_parent = parent->pid;
     }
+    child->vruntime = parent->vruntime;
     child->io_boost = true;
     sched_enqueue(child);
+    if (!is_vfork && !(flags & CLONE_THREAD)) {
+        /* Child runs first on fork() for fast fork+exec and fewer CoW faults */
+        parent->vruntime += 500000ULL;
+        parent->need_resched = true;
+    }
     if (is_vfork) {
         while (child->pid == cpid &&
                child->state != PROC_UNUSED &&

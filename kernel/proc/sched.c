@@ -459,10 +459,14 @@ static proc_t *pick_next_eevdf(void) {
             int b = ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
-            if (!fallback || p->vdeadline < fallback->vdeadline) fallback = p;
+            if (!fallback || p->vdeadline < fallback->vdeadline ||
+                (p->vdeadline == fallback->vdeadline && p->pid < fallback->pid)) {
+                fallback = p;
+            }
             /* Strict weighted EEVDF eligibility: vruntime <= weighted_avg_vruntime */
             if (p->vruntime <= avg_v) {
-                if (!best || p->vdeadline < best->vdeadline) {
+                if (!best || p->vdeadline < best->vdeadline ||
+                    (p->vdeadline == best->vdeadline && p->pid < best->pid)) {
                     best = p;
                 }
             }
