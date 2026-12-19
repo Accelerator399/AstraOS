@@ -32,12 +32,13 @@
 #define IPPROTO_IPV6   41
 #define IPPROTO_RAW    255
 
-#define SOCK_STREAM_BUF_CAP 131072U
-#define SOCK_DGRAM_BUF_CAP  262144U
-#define DGRAM_Q_CAP         128
-#define MAX_UDP_PAYLOAD     65507U
-#define MAX_SOCKETS         1024
-#define ACCEPT_Q_CAP        128
+#define SOCK_STREAM_SMALL_CAP 1024U
+#define SOCK_STREAM_BUF_CAP   2097152U
+#define SOCK_DGRAM_BUF_CAP    2097152U
+#define DGRAM_Q_CAP           1024
+#define MAX_UDP_PAYLOAD       65507U
+#define MAX_SOCKETS           1024
+#define ACCEPT_Q_CAP          128
 
 #define SOL_SOCKET      1
 #define SO_REUSEADDR    2
@@ -217,11 +218,11 @@ struct ksocket {
 
     /* Peer for connected stream / seqpacket / unix socketpair sockets */
     struct ksocket *peer;
-    /* Pending incoming connection queue for listening sockets */
-    struct ksocket *accept_q[ACCEPT_Q_CAP];
-    int             accept_cnt;
+    /* Pending incoming connection queue for listening sockets (lazily allocated in listen) */
+    struct ksocket **accept_q;
+    int              accept_cnt;
 
-    /* Receive ring buffer (lazily allocated) */
+    /* Receive ring buffer (lazily allocated, power-of-2 capacity) */
     uint8_t       *rx_buf;
     size_t         rx_cap;
     size_t         rx_head;
@@ -233,9 +234,18 @@ struct ksocket {
     int            dg_head;
     int            dg_tail;
     int            dg_cnt;
+
+    /* Generation-validated O(1) UDP destination lookup cache */
+    struct ksocket *udp_cache_dst;
+    uint64_t        udp_cache_gen;
+    uint16_t        udp_cache_port;
+    int             udp_cache_domain;
+    bool            udp_cache_v4;
 };
 
 static ksocket_t *g_socks[MAX_SOCKETS];
+static int        g_max_sock_slot = -1;
+static uint64_t   g_udp_table_gen = 1;
 static uint16_t   g_ephemeral_port = 32768;
 
 static inline bool sock_is_dgram_mode(const ksocket_t *s) {
@@ -286,16 +296,56 @@ static bool ip6_is_v4mapped(const uint8_t a[16], uint32_t *out_ip4) {
     return true;
 }
 
-static int sock_ensure_rx(ksocket_t *s) {
+static int sock_grow_stream_rx(ksocket_t *s) {
+    if (!s || sock_is_dgram_mode(s) || s->rx_cap >= SOCK_STREAM_BUF_CAP) return 0;
+    size_t target = SOCK_STREAM_BUF_CAP;
+    uint8_t *nbuf = (uint8_t *)kmalloc(target);
+    if (!nbuf && s->rx_cap < 1048576U) {
+        target = 1048576U;
+        nbuf = (uint8_t *)kmalloc(target);
+    }
+    if (!nbuf) return -ENOMEM;
+    if (s->rx_buf && s->rx_cnt > 0) {
+        size_t first = MIN(s->rx_cnt, s->rx_cap - s->rx_head);
+        memcpy(nbuf, s->rx_buf + s->rx_head, first);
+        if (s->rx_cnt > first) {
+            memcpy(nbuf + first, s->rx_buf, s->rx_cnt - first);
+        }
+    }
+    if (s->rx_buf) kfree(s->rx_buf);
+    s->rx_buf = nbuf;
+    s->rx_cap = target;
+    s->rx_head = 0;
+    s->rx_tail = s->rx_cnt;
+    return 0;
+}
+
+static int sock_ensure_rx_for(ksocket_t *s, size_t hint_len) {
     if (!s) return -EBADF;
     if (!s->rx_buf) {
-        size_t cap = sock_is_dgram_mode(s) ? SOCK_DGRAM_BUF_CAP : SOCK_STREAM_BUF_CAP;
+        size_t cap;
+        if (sock_is_dgram_mode(s)) {
+            cap = SOCK_DGRAM_BUF_CAP;
+        } else {
+            cap = (hint_len <= SOCK_STREAM_SMALL_CAP) ? SOCK_STREAM_SMALL_CAP : SOCK_STREAM_BUF_CAP;
+        }
         s->rx_buf = (uint8_t *)kmalloc(cap);
+        if (!s->rx_buf && cap > 1048576U) {
+            cap = 1048576U;
+            s->rx_buf = (uint8_t *)kmalloc(cap);
+        }
+        if (!s->rx_buf && cap > SOCK_STREAM_SMALL_CAP && !sock_is_dgram_mode(s)) {
+            cap = SOCK_STREAM_SMALL_CAP;
+            s->rx_buf = (uint8_t *)kmalloc(cap);
+        }
         if (!s->rx_buf) return -ENOMEM;
         s->rx_cap = cap;
         s->rx_head = 0;
         s->rx_tail = 0;
         s->rx_cnt = 0;
+    } else if (!sock_is_dgram_mode(s) && s->rx_cap < SOCK_STREAM_BUF_CAP &&
+               hint_len > s->rx_cap - s->rx_cnt) {
+        (void)sock_grow_stream_rx(s);
     }
     if (sock_is_dgram_mode(s) && !s->dg_q) {
         s->dg_q = (kdgram_meta_t *)kzalloc(sizeof(kdgram_meta_t) * DGRAM_Q_CAP);
@@ -307,6 +357,10 @@ static int sock_ensure_rx(ksocket_t *s) {
     return 0;
 }
 
+static int sock_ensure_rx(ksocket_t *s) {
+    return sock_ensure_rx_for(s, SOCK_STREAM_BUF_CAP);
+}
+
 static uint16_t alloc_ephemeral_port(int type) {
     for (int tries = 0; tries < 28232; tries++) {
         uint16_t cand = g_ephemeral_port++;
@@ -314,7 +368,7 @@ static uint16_t alloc_ephemeral_port(int type) {
             g_ephemeral_port = 32768;
         }
         bool used = false;
-        for (int i = 0; i < MAX_SOCKETS; i++) {
+        for (int i = 0; i <= g_max_sock_slot; i++) {
             ksocket_t *c = g_socks[i];
             if (c && !c->closed && c->bound && c->type == type &&
                 (c->domain == AF_INET || c->domain == AF_INET6) &&
@@ -342,6 +396,7 @@ static void sock_autobind_inet(ksocket_t *s) {
         }
     }
     s->bound = true;
+    if (s->type == SOCK_DGRAM) g_udp_table_gen++;
 }
 
 static ksocket_t *sock_alloc(int domain, int type, int protocol, bool nonblock) {
@@ -361,9 +416,9 @@ static ksocket_t *sock_alloc(int domain, int type, int protocol, bool nonblock) 
     s->protocol = protocol;
     s->nonblock = nonblock;
     s->v6only = false; /* Linux default: dual-stack enabled */
-    s->sndbuf = (int)(SOCK_STREAM_BUF_CAP * 2);
-    s->rcvbuf = (int)(SOCK_STREAM_BUF_CAP * 2);
-    s->tcp_maxseg = 1448;
+    s->sndbuf = 262144;
+    s->rcvbuf = 262144;
+    s->tcp_maxseg = 32768; /* Linux loopback MSS (MTU 65536) */
     s->ipv6_checksum = -1;
     proc_t *cur = proc_current();
     if (cur) {
@@ -372,6 +427,7 @@ static ksocket_t *sock_alloc(int domain, int type, int protocol, bool nonblock) 
         s->cred_gid = cur->egid;
     }
     g_socks[slot] = s;
+    if (slot > g_max_sock_slot) g_max_sock_slot = slot;
     return s;
 }
 
@@ -417,31 +473,47 @@ static bool domains_compat_inet(const ksocket_t *cand, int req_domain, bool req_
 }
 
 /* 4-tuple first, wildcard second UDP demux (matches Linux udp4/6_lib_lookup) */
-static ksocket_t *udp_lookup_dst(const ksocket_t *src, int dst_domain,
+static ksocket_t *udp_lookup_dst(ksocket_t *src, int dst_domain,
                                  uint16_t dst_port, bool dst_is_v4) {
     if (dst_port == 0) return NULL;
+    if (src && src->udp_cache_gen == g_udp_table_gen &&
+        src->udp_cache_port == dst_port &&
+        src->udp_cache_domain == dst_domain &&
+        src->udp_cache_v4 == dst_is_v4) {
+        return src->udp_cache_dst;
+    }
     ksocket_t *wildcard_cand = NULL;
     ksocket_t *any_cand = NULL;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
+    ksocket_t *res = NULL;
+    for (int i = 0; i <= g_max_sock_slot; i++) {
         ksocket_t *c = g_socks[i];
         if (!c || c->closed || c->type != SOCK_DGRAM || !c->bound) continue;
         if (c->local_port != dst_port) continue;
         if (!domains_compat_inet(c, dst_domain, dst_is_v4)) continue;
         if (c->connected && src && src->local_port != 0 && c->peer_port == src->local_port) {
-            return c; /* Exact 4-tuple match (essential for iperf3 -u -P N!) */
+            res = c; /* Exact 4-tuple match (essential for iperf3 -u -P N!) */
+            break;
         }
         if (!c->connected && !wildcard_cand) {
             wildcard_cand = c;
         }
         if (!any_cand) any_cand = c;
     }
-    return wildcard_cand ? wildcard_cand : any_cand;
+    if (!res) res = wildcard_cand ? wildcard_cand : any_cand;
+    if (src) {
+        src->udp_cache_dst = res;
+        src->udp_cache_gen = g_udp_table_gen;
+        src->udp_cache_port = dst_port;
+        src->udp_cache_domain = dst_domain;
+        src->udp_cache_v4 = dst_is_v4;
+    }
+    return res;
 }
 
 static ksocket_t *unix_lookup_bound(int type, bool need_listen,
                                     const char *path, size_t plen,
                                     const char *norm) {
-    for (int i = 0; i < MAX_SOCKETS; i++) {
+    for (int i = 0; i <= g_max_sock_slot; i++) {
         ksocket_t *c = g_socks[i];
         if (!c || c->closed || c->domain != AF_UNIX || !c->bound) continue;
         if (c->type != type) continue;
@@ -475,7 +547,7 @@ static int ring_copy_in(ksocket_t *dst, bool from_user, uint64_t src_ptr, size_t
             memcpy(dst->rx_buf, p + first, len - first);
         }
     }
-    dst->rx_tail = (dst->rx_tail + len) % dst->rx_cap;
+    dst->rx_tail = (dst->rx_tail + len) & (dst->rx_cap - 1);
     dst->rx_cnt += len;
     return 0;
 }
@@ -523,11 +595,18 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
         }
     }
 
+    if (dst->dg_cnt == 0) {
+        dst->dg_head = 0;
+        dst->dg_tail = 0;
+        dst->rx_head = 0;
+        dst->rx_tail = 0;
+        dst->rx_cnt  = 0;
+    }
+
     uint32_t off = (uint32_t)dst->rx_tail;
     if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
 
     kdgram_meta_t *m = &dst->dg_q[dst->dg_tail];
-    memset(m, 0, sizeof(*m));
     m->offset = off;
     m->len = (uint32_t)len;
     if (src) {
@@ -535,28 +614,51 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
         m->src_port = src->local_port;
         m->src_is_v4 = (src->domain == AF_INET) || src->local_is_v4;
         m->src_ip = src->local_ip ? src->local_ip : ip4_loopback_be();
-        memcpy(m->src_ip6, src->local_ip6, 16);
-        if (src->domain == AF_UNIX && src->bound && src->unix_path_len > 0) {
-            size_t pl = MIN(src->unix_path_len, sizeof(m->src_unix_path));
-            memcpy(m->src_unix_path, src->unix_path, pl);
-            m->src_unix_len = (uint16_t)pl;
+        if (src->domain == AF_INET6) {
+            memcpy(m->src_ip6, src->local_ip6, 16);
+        } else if (dst->domain == AF_INET6) {
+            memset(m->src_ip6, 0, 16);
+        }
+        if (src->domain == AF_UNIX) {
+            if (src->bound && src->unix_path_len > 0) {
+                size_t pl = MIN(src->unix_path_len, sizeof(m->src_unix_path));
+                memcpy(m->src_unix_path, src->unix_path, pl);
+                m->src_unix_len = (uint16_t)pl;
+            } else {
+                m->src_unix_len = 0;
+            }
+        }
+    } else {
+        m->src_domain = 0;
+        m->src_port = 0;
+        m->src_is_v4 = false;
+        m->src_ip = 0;
+        m->src_unix_len = 0;
+        if (dst->domain == AF_INET6) {
+            memset(m->src_ip6, 0, 16);
         }
     }
-    dst->dg_tail = (dst->dg_tail + 1) % DGRAM_Q_CAP;
+    dst->dg_tail = (dst->dg_tail + 1) & (DGRAM_Q_CAP - 1);
     dst->dg_cnt++;
     sched_wake(dst);
     return (ssize_t)len;
 }
 
 static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t len,
-                             uint32_t flags, kdgram_meta_t *out_meta) {
+                             uint32_t flags, kdgram_meta_t *out_meta, uint32_t *out_dglen) {
     if (!s) return -EBADF;
     bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
     uint64_t deadline = (s->rcvtimeo_ns > 0) ? (arch_time_ns() + s->rcvtimeo_ns) : 0;
 
     while (s->dg_cnt == 0) {
-        if (s->closed || s->shut_rd) return 0;
+        if (s->closed || s->shut_rd) {
+            if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
+            if (out_dglen) *out_dglen = 0;
+            return 0;
+        }
         if (s->type == SOCK_SEQPACKET && (s->peer_closed || (s->peer && s->peer->closed))) {
+            if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
+            if (out_dglen) *out_dglen = 0;
             return 0;
         }
         if (nb) return -EAGAIN;
@@ -573,20 +675,31 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
         sched_sleep(s, sleep_ns);
     }
 
-    kdgram_meta_t m = s->dg_q[s->dg_head];
-    size_t cpy = MIN(len, (size_t)m.len);
-    if (cpy > 0 && ring_copy_out(s, m.offset, to_user, ptr, cpy) < 0) {
+    const kdgram_meta_t *mp = &s->dg_q[s->dg_head];
+    uint32_t m_off = mp->offset;
+    uint32_t m_len = mp->len;
+    size_t cpy = MIN(len, (size_t)m_len);
+    if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
         return -EFAULT;
     }
+    if (out_meta) *out_meta = *mp;
+    if (out_dglen) *out_dglen = m_len;
     if (!(flags & MSG_PEEK)) {
-        s->rx_head = (m.offset + m.len) % s->rx_cap;
-        s->rx_cnt -= m.len;
-        s->dg_head = (s->dg_head + 1) % DGRAM_Q_CAP;
         s->dg_cnt--;
+        if (s->dg_cnt == 0) {
+            s->dg_head = 0;
+            s->dg_tail = 0;
+            s->rx_head = 0;
+            s->rx_tail = 0;
+            s->rx_cnt  = 0;
+        } else {
+            s->rx_head = (m_off + m_len) & (s->rx_cap - 1);
+            s->rx_cnt -= m_len;
+            s->dg_head = (s->dg_head + 1) & (DGRAM_Q_CAP - 1);
+        }
         if (s->peer) sched_wake(s->peer);
     }
-    if (out_meta) *out_meta = m;
-    return (flags & MSG_TRUNC) ? (ssize_t)m.len : (ssize_t)cpy;
+    return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
 }
 
 static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t len, uint32_t flags) {
@@ -628,8 +741,13 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
         if (flags & MSG_PEEK) {
             return (ssize_t)n;
         }
-        s->rx_head = (s->rx_head + n) % s->rx_cap;
         s->rx_cnt -= n;
+        if (s->rx_cnt == 0) {
+            s->rx_head = 0;
+            s->rx_tail = 0;
+        } else {
+            s->rx_head = (s->rx_head + n) & (s->rx_cap - 1);
+        }
         total += n;
         if (s->peer) {
             if (s->rx_cnt == 0) sched_wake(s->peer);
@@ -645,7 +763,7 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
     ksocket_t *dst = s->peer;
     if (!dst || dst->closed || dst->shut_rd || s->peer_closed) return -EPIPE;
     if (len == 0) return 0;
-    int rc = sock_ensure_rx(dst);
+    int rc = sock_ensure_rx_for(dst, len);
     if (rc < 0) return rc;
 
     bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
@@ -657,6 +775,9 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
             return written > 0 ? (ssize_t)written : -EPIPE;
         }
         if (dst->rx_cnt >= dst->rx_cap) {
+            if (dst->rx_cap < SOCK_STREAM_BUF_CAP && sock_grow_stream_rx(dst) == 0) {
+                continue;
+            }
             if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
             if (deadline) {
                 uint64_t now = arch_time_ns();
@@ -673,6 +794,10 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
             }
             sched_sleep(s, sleep_ns);
             continue;
+        }
+        if (dst->rx_cnt == 0) {
+            dst->rx_head = 0;
+            dst->rx_tail = 0;
         }
         size_t chunk = MIN(len - written, dst->rx_cap - dst->rx_cnt);
         if (ring_copy_in(dst, from_user, ptr + written, chunk) < 0) {
@@ -798,8 +923,15 @@ bool ksocket_can_write(ksocket_t *s) {
     if (!s) return true;
     if (s->type == SOCK_DGRAM || s->type == SOCK_RAW || s->domain == AF_NETLINK) return true;
     if (!s->peer || s->peer_closed || s->shut_wr) return true;
-    size_t cap = s->peer->rx_cap ? s->peer->rx_cap : SOCK_STREAM_BUF_CAP;
-    return s->peer->rx_cnt < cap || s->peer->closed;
+    if (s->peer->closed) return true;
+    if (s->type == SOCK_SEQPACKET) {
+        return s->peer->dg_cnt < DGRAM_Q_CAP && s->peer->rx_cnt < SOCK_DGRAM_BUF_CAP;
+    }
+    return s->peer->rx_cnt < SOCK_STREAM_BUF_CAP;
+}
+
+bool ksocket_is_dgram(ksocket_t *s) {
+    return s && sock_is_dgram_mode(s);
 }
 
 int32_t ksocket_fionread(ksocket_t *s) {
@@ -880,7 +1012,7 @@ int64_t ksocket_ioctl(ksocket_t *s, uint64_t req, uint64_t arg) {
 ssize_t ksocket_read(ksocket_t *s, void *buf, size_t len) {
     if (!s) return -EBADF;
     if (sock_is_dgram_mode(s)) {
-        return dgram_dequeue(s, false, (uint64_t)(uintptr_t)buf, len, 0, NULL);
+        return dgram_dequeue(s, false, (uint64_t)(uintptr_t)buf, len, 0, NULL, NULL);
     }
     return stream_read_ex(s, false, (uint64_t)(uintptr_t)buf, len, 0);
 }
@@ -888,6 +1020,22 @@ ssize_t ksocket_read(ksocket_t *s, void *buf, size_t len) {
 ssize_t ksocket_write(ksocket_t *s, const void *buf, size_t len) {
     if (!s) return -EBADF;
     return sock_send_internal(proc_current(), s, false, (uint64_t)(uintptr_t)buf, len, 0, NULL, 0);
+}
+
+ssize_t ksocket_read_user(ksocket_t *s, vaddr_t ubuf, size_t len) {
+    if (!s) return -EBADF;
+    if (sock_is_dgram_mode(s)) {
+        return dgram_dequeue(s, true, (uint64_t)ubuf, len, 0, NULL, NULL);
+    }
+    return stream_read_ex(s, true, (uint64_t)ubuf, len, 0);
+}
+
+ssize_t ksocket_write_user(ksocket_t *s, vaddr_t ubuf, size_t len) {
+    if (!s) return -EBADF;
+    proc_t *p = proc_current();
+    ssize_t r = sock_send_internal(p, s, true, (uint64_t)ubuf, len, 0, NULL, 0);
+    if (r == -EPIPE && p) proc_send_signal(p, SIGPIPE);
+    return r;
 }
 
 bool ksocket_is_netlink(ksocket_t *s) {
@@ -909,7 +1057,11 @@ void ksocket_close(ksocket_t *s) {
     int slot = s->slot;
     if (slot >= 0 && slot < MAX_SOCKETS && g_socks[slot] == s) {
         g_socks[slot] = NULL;
+        while (g_max_sock_slot >= 0 && !g_socks[g_max_sock_slot]) {
+            g_max_sock_slot--;
+        }
     }
+    if (s->type == SOCK_DGRAM) g_udp_table_gen++;
     s->closed = true;
     sched_wake(s);
     if (s->peer) {
@@ -921,11 +1073,15 @@ void ksocket_close(ksocket_t *s) {
             sched_wake(peer);
         }
     }
-    for (int i = 0; i < s->accept_cnt; i++) {
-        if (s->accept_q[i]) {
-            ksocket_close(s->accept_q[i]);
-            s->accept_q[i] = NULL;
+    if (s->accept_q) {
+        for (int i = 0; i < s->accept_cnt; i++) {
+            if (s->accept_q[i]) {
+                ksocket_close(s->accept_q[i]);
+                s->accept_q[i] = NULL;
+            }
         }
+        kfree(s->accept_q);
+        s->accept_q = NULL;
     }
     s->accept_cnt = 0;
     if (s->rx_buf) { kfree(s->rx_buf); s->rx_buf = NULL; }
@@ -997,10 +1153,13 @@ static ssize_t do_sendmsg_one(proc_t *p, ksocket_t *s, vaddr_t umh, uint32_t fla
         return r;
     }
 
-    struct sock_iovec *iovs = (struct sock_iovec *)kmalloc(mh.msg_iovlen * sizeof(struct sock_iovec));
+    struct sock_iovec stack_iovs[16];
+    struct sock_iovec *iovs = (mh.msg_iovlen <= 16)
+                              ? stack_iovs
+                              : (struct sock_iovec *)kmalloc(mh.msg_iovlen * sizeof(struct sock_iovec));
     if (!iovs) return -ENOMEM;
     if (copy_from_user(iovs, mh.msg_iov, mh.msg_iovlen * sizeof(struct sock_iovec)) < 0) {
-        kfree(iovs);
+        if (iovs != stack_iovs) kfree(iovs);
         return -EFAULT;
     }
 
@@ -1010,13 +1169,13 @@ static ssize_t do_sendmsg_one(proc_t *p, ksocket_t *s, vaddr_t umh, uint32_t fla
         size_t sum = 0;
         for (size_t i = 0; i < mh.msg_iovlen; i++) {
             if (iovs[i].iov_len > (1ULL << 24) || sum + iovs[i].iov_len > (1ULL << 24)) {
-                kfree(iovs);
+                if (iovs != stack_iovs) kfree(iovs);
                 return -EMSGSIZE;
             }
             sum += iovs[i].iov_len;
         }
         if ((s->domain == AF_INET || s->domain == AF_INET6) && sum > MAX_UDP_PAYLOAD) {
-            kfree(iovs);
+            if (iovs != stack_iovs) kfree(iovs);
             return -EMSGSIZE;
         }
         if (mh.msg_iovlen == 1) {
@@ -1024,12 +1183,12 @@ static ssize_t do_sendmsg_one(proc_t *p, ksocket_t *s, vaddr_t umh, uint32_t fla
                                        flags, dest_len ? dest_sa : NULL, dest_len);
         } else {
             uint8_t *kbuf = (uint8_t *)kmalloc(sum ? sum : 1);
-            if (!kbuf) { kfree(iovs); return -ENOMEM; }
+            if (!kbuf) { if (iovs != stack_iovs) kfree(iovs); return -ENOMEM; }
             size_t off = 0;
             for (size_t i = 0; i < mh.msg_iovlen; i++) {
                 if (iovs[i].iov_len && copy_from_user(kbuf + off, iovs[i].iov_base, iovs[i].iov_len) < 0) {
                     kfree(kbuf);
-                    kfree(iovs);
+                    if (iovs != stack_iovs) kfree(iovs);
                     return -EFAULT;
                 }
                 off += iovs[i].iov_len;
@@ -1056,7 +1215,7 @@ static ssize_t do_sendmsg_one(proc_t *p, ksocket_t *s, vaddr_t umh, uint32_t fla
         }
     }
 
-    kfree(iovs);
+    if (iovs != stack_iovs) kfree(iovs);
     if (total == -EPIPE && !(flags & MSG_NOSIGNAL)) {
         proc_send_signal(p, SIGPIPE);
     }
@@ -1072,12 +1231,15 @@ static ssize_t do_recvmsg_one(ksocket_t *s, vaddr_t umh, uint32_t flags) {
     if (mh.msg_iovlen > 1024) return -EMSGSIZE;
     if (mh.msg_name && (int32_t)mh.msg_namelen < 0) return -EINVAL;
 
+    struct sock_iovec stack_iovs[16];
     struct sock_iovec *iovs = NULL;
     if (mh.msg_iovlen > 0) {
-        iovs = (struct sock_iovec *)kmalloc(mh.msg_iovlen * sizeof(struct sock_iovec));
+        iovs = (mh.msg_iovlen <= 16)
+               ? stack_iovs
+               : (struct sock_iovec *)kmalloc(mh.msg_iovlen * sizeof(struct sock_iovec));
         if (!iovs) return -ENOMEM;
         if (copy_from_user(iovs, mh.msg_iov, mh.msg_iovlen * sizeof(struct sock_iovec)) < 0) {
-            kfree(iovs);
+            if (iovs != stack_iovs) kfree(iovs);
             return -EFAULT;
         }
     }
@@ -1085,6 +1247,7 @@ static ssize_t do_recvmsg_one(ksocket_t *s, vaddr_t umh, uint32_t flags) {
     ssize_t total = 0;
     uint32_t out_flags = 0;
     kdgram_meta_t meta;
+    uint32_t dglen = 0;
     bool has_meta = false;
 
     if (sock_is_dgram_mode(s)) {
@@ -1093,32 +1256,34 @@ static ssize_t do_recvmsg_one(ksocket_t *s, vaddr_t umh, uint32_t flags) {
         if (mh.msg_iovlen <= 1) {
             vaddr_t base = (mh.msg_iovlen == 1) ? iovs[0].iov_base : 0;
             size_t  blen = (mh.msg_iovlen == 1) ? iovs[0].iov_len  : 0;
-            total = dgram_dequeue(s, true, base, blen, flags, &meta);
+            total = dgram_dequeue(s, true, base, blen, flags,
+                                  mh.msg_name ? &meta : NULL, &dglen);
             if (total >= 0) {
-                has_meta = true;
-                if (meta.len > blen) out_flags |= MSG_TRUNC;
+                has_meta = (mh.msg_name != 0);
+                if (dglen > blen) out_flags |= MSG_TRUNC;
             }
         } else {
             size_t cap = MIN(sum, (size_t)SOCK_DGRAM_BUF_CAP);
             uint8_t *kbuf = (uint8_t *)kmalloc(cap ? cap : 1);
-            if (!kbuf) { if (iovs) kfree(iovs); return -ENOMEM; }
+            if (!kbuf) { if (iovs && iovs != stack_iovs) kfree(iovs); return -ENOMEM; }
             ssize_t r = dgram_dequeue(s, false, (uint64_t)(uintptr_t)kbuf, cap,
-                                      flags & ~MSG_TRUNC, &meta);
+                                      flags & ~MSG_TRUNC,
+                                      mh.msg_name ? &meta : NULL, &dglen);
             if (r >= 0) {
-                has_meta = true;
+                has_meta = (mh.msg_name != 0);
                 size_t rem = (size_t)r, off = 0;
                 for (size_t i = 0; i < mh.msg_iovlen && rem > 0; i++) {
                     size_t ch = MIN(rem, iovs[i].iov_len);
                     if (ch && copy_to_user(iovs[i].iov_base, kbuf + off, ch) < 0) {
                         kfree(kbuf);
-                        if (iovs) kfree(iovs);
+                        if (iovs && iovs != stack_iovs) kfree(iovs);
                         return -EFAULT;
                     }
                     off += ch;
                     rem -= ch;
                 }
-                if (meta.len > cap) out_flags |= MSG_TRUNC;
-                total = (flags & MSG_TRUNC) ? (ssize_t)meta.len : r;
+                if (dglen > cap) out_flags |= MSG_TRUNC;
+                total = (flags & MSG_TRUNC) ? (ssize_t)dglen : r;
             } else {
                 total = r;
             }
@@ -1139,7 +1304,7 @@ static ssize_t do_recvmsg_one(ksocket_t *s, vaddr_t umh, uint32_t flags) {
         }
     }
 
-    if (iovs) kfree(iovs);
+    if (iovs && iovs != stack_iovs) kfree(iovs);
     if (total < 0) return total;
 
     if (mh.msg_name && mh.msg_namelen > 0) {
@@ -1271,7 +1436,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             uint16_t port = (uint16_t)((sa[2] << 8) | sa[3]);
             if (port > 0 && port < 1024 && p->euid != 0) return -EACCES;
             if (port > 0) {
-                for (int i = 0; i < MAX_SOCKETS; i++) {
+                for (int i = 0; i <= g_max_sock_slot; i++) {
                     ksocket_t *c = g_socks[i];
                     if (!c || c == s || c->closed || !c->bound || c->type != s->type) continue;
                     if (c->local_port != port) continue;
@@ -1288,6 +1453,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             s->local_ip = ip4;
             s->local_is_v4 = true;
             s->bound = true;
+            if (s->type == SOCK_DGRAM) g_udp_table_gen++;
         } else if (s->domain == AF_INET6) {
             if (salen < 28) return -EINVAL;
             if (fam != AF_INET6) return -EAFNOSUPPORT;
@@ -1299,7 +1465,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             uint16_t port = (uint16_t)((sa[2] << 8) | sa[3]);
             if (port > 0 && port < 1024 && p->euid != 0) return -EACCES;
             if (port > 0) {
-                for (int i = 0; i < MAX_SOCKETS; i++) {
+                for (int i = 0; i <= g_max_sock_slot; i++) {
                     ksocket_t *c = g_socks[i];
                     if (!c || c == s || c->closed || !c->bound || c->type != s->type) continue;
                     if (c->local_port != port) continue;
@@ -1317,6 +1483,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             s->local_is_v4 = is_v4;
             if (is_v4) s->local_ip = v4;
             s->bound = true;
+            if (s->type == SOCK_DGRAM) g_udp_table_gen++;
         } else if (s->domain == AF_UNIX) {
             if (fam != AF_UNIX) return -EINVAL;
             if (salen == 2) {
@@ -1329,7 +1496,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 s->bound = true;
             } else if (sa[2] == '\0') {
                 size_t plen = MIN((size_t)(salen - 2), sizeof(s->unix_path));
-                for (int i = 0; i < MAX_SOCKETS; i++) {
+                for (int i = 0; i <= g_max_sock_slot; i++) {
                     ksocket_t *c = g_socks[i];
                     if (c && c != s && !c->closed && c->bound && c->domain == AF_UNIX &&
                         c->unix_path_len == plen && memcmp(c->unix_path, sa + 2, plen) == 0) {
@@ -1393,6 +1560,10 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if ((f->sock->domain == AF_INET || f->sock->domain == AF_INET6) && !f->sock->bound) {
             sock_autobind_inet(f->sock);
         }
+        if (!f->sock->accept_q) {
+            f->sock->accept_q = (ksocket_t **)kzalloc(sizeof(ksocket_t *) * ACCEPT_Q_CAP);
+            if (!f->sock->accept_q) return -ENOMEM;
+        }
         f->sock->listening = true;
         return 0;
     }
@@ -1418,6 +1589,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 s->peer_ip = 0;
                 memset(s->peer_ip6, 0, 16);
                 s->peer_unix_len = 0;
+                g_udp_table_gen++;
                 return 0;
             }
             return -EAFNOSUPPORT;
@@ -1439,6 +1611,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 sock_autobind_inet(s);
                 s->peer = NULL; /* Dynamic 4-tuple/wildcard routing */
                 s->connected = true;
+                g_udp_table_gen++;
                 return 0;
             }
             if (s->connected) return -EISCONN;
@@ -1446,7 +1619,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             ksocket_t *srv = NULL;
             uint64_t retry_dl = 0;
             for (int tries = 0; tries < 16; tries++) {
-                for (int i = 0; i < MAX_SOCKETS; i++) {
+                for (int i = 0; i <= g_max_sock_slot; i++) {
                     ksocket_t *cand = g_socks[i];
                     if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
                     if (cand->local_port != port) continue;
@@ -1463,7 +1636,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 sched_yield();
             }
             if (!srv) return -ECONNREFUSED;
-            if (srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
+            if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
 
             sock_autobind_inet(s);
             ksocket_t *srv_side = sock_alloc(srv->domain, srv->type, srv->protocol, false);
@@ -1513,6 +1686,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 sock_autobind_inet(s);
                 s->peer = NULL;
                 s->connected = true;
+                g_udp_table_gen++;
                 return 0;
             }
             if (s->connected) return -EISCONN;
@@ -1520,7 +1694,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             ksocket_t *srv = NULL;
             uint64_t retry_dl = 0;
             for (int tries = 0; tries < 16; tries++) {
-                for (int i = 0; i < MAX_SOCKETS; i++) {
+                for (int i = 0; i <= g_max_sock_slot; i++) {
                     ksocket_t *cand = g_socks[i];
                     if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
                     if (cand->local_port != port) continue;
@@ -1537,7 +1711,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 sched_yield();
             }
             if (!srv) return -ECONNREFUSED;
-            if (srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
+            if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
 
             s->peer_is_v4 = is_v4;
             sock_autobind_inet(s);
@@ -1603,7 +1777,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 s->connected = true;
                 return 0;
             }
-            if (srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
+            if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
             ksocket_t *srv_side = sock_alloc(srv->domain, srv->type, srv->protocol, false);
             if (!srv_side) return -ENOMEM;
             srv_side->cred_pid = srv->cred_pid;
@@ -1634,7 +1808,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (frc < 0) return frc;
         ksocket_t *srv = f->sock;
         if (srv->type == SOCK_DGRAM || srv->type == SOCK_RAW) return -EOPNOTSUPP;
-        if (!srv->listening) return -EINVAL;
+        if (!srv->listening || !srv->accept_q) return -EINVAL;
         uint32_t ulen = 0;
         if (a1) {
             if (!a2) return -EFAULT;
@@ -1735,8 +1909,8 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         kdgram_meta_t meta;
         bool has_meta = false;
         if (sock_is_dgram_mode(s)) {
-            r = dgram_dequeue(s, true, a1, len, flags, &meta);
-            if (r >= 0) has_meta = true;
+            r = dgram_dequeue(s, true, a1, len, flags, a4 ? &meta : NULL, NULL);
+            if (r >= 0 && a4) has_meta = true;
         } else {
             r = stream_read_ex(s, true, a1, len, flags);
         }
@@ -2002,9 +2176,14 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             switch (optname) {
             case IPV6_V6ONLY:
                 s->v6only = (v != 0);
+                if (s->type == SOCK_DGRAM) g_udp_table_gen++;
                 return 0;
             case IPV6_ADDRFORM:
-                if (v == AF_INET) { s->domain = AF_INET; return 0; }
+                if (v == AF_INET) {
+                    s->domain = AF_INET;
+                    if (s->type == SOCK_DGRAM) g_udp_table_gen++;
+                    return 0;
+                }
                 return -EINVAL;
             case IPV6_CHECKSUM:
                 if (v != -1 && (v < 0 || (v & 1) != 0)) return -EINVAL;

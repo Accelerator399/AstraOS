@@ -73,8 +73,10 @@ static pid_t alloc_pid(void) {
 static void proc_user_trampoline(void) {
     proc_t *p = g_current;
     ASSERT(p != NULL && p->tf != NULL);
-    if (p->mm) arch_pgtbl_switch(p->mm->pgtbl_pa);
-    arch_fpu_restore(p->fpu_state);
+    if (p->mm && p->mm->pgtbl_pa != arch_pgtbl_current()) {
+        arch_pgtbl_switch(p->mm->pgtbl_pa);
+    }
+    arch_fpu_activate(p);
     arch_return_to_user(p->tf);
 }
 
@@ -205,12 +207,14 @@ static void proc_reap(proc_t *p) {
     bool was_detached = (p->state == PROC_ZOMBIE && p->ppid == 0 && old_pid != old_tgid);
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
+    arch_fpu_drop(p);
     pid_cache_clear(old_pid, p);
     p->state = PROC_UNUSED;
     p->pid = 0;
     if (was_detached && g_detached_zombies > 0) g_detached_zombies--;
     g_alloc_hint = (int)(p - g_procs);
     p->wait_chan = NULL;
+    p->wait_chan_cnt = 0;
     p->sleep_until_ns = 0;
     p->itimer_expire_ns[0] = 0;
     p->itimer_expire_ns[1] = 0;
@@ -542,7 +546,7 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     memcpy(child->sig_actions, parent->sig_actions, sizeof(parent->sig_actions));
     child->sig_mask = parent->sig_mask;
     memcpy(child->rlimits, parent->rlimits, sizeof(parent->rlimits));
-    arch_fpu_save(parent->fpu_state);
+    arch_fpu_flush(parent);
     memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
 
     if (flags & CLONE_VM) {
@@ -678,8 +682,8 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     p->sas_ss_size = 0;
     p->sas_ss_flags = SS_DISABLE;
     posix_timers_cleanup_tgid(p->tgid);
+    arch_fpu_drop(p);
     memset(p->fpu_state, 0, sizeof(p->fpu_state));
-    arch_fpu_restore(p->fpu_state);
 
     if (p->vfork_parent) {
         p->vfork_parent = 0;
@@ -800,6 +804,7 @@ void proc_exit(int exit_status, bool group_exit) {
         for (int i = 0; i < MAX_PROCS; i++) {
             proc_t *t = &g_procs[i];
             if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
+                arch_fpu_drop(t);
                 t->exit_code = exit_status;
                 t->state = PROC_ZOMBIE;
                 /* Only auto-reap non-leader sibling threads; keep leader's ppid so parent can waitpid() it! */
@@ -883,6 +888,7 @@ void proc_exit(int exit_status, bool group_exit) {
     }
 
     /* Release resources early to reclaim memory before parent wait4 */
+    arch_fpu_drop(p);
     if (p->fdt) { fd_table_unref(p->fdt); p->fdt = NULL; }
     mm_struct_t *mm = p->mm;
     p->mm = NULL;
@@ -1180,9 +1186,13 @@ int proc_send_signal_val(proc_t *p, int sig, int32_t si_code, pid_t sender_pid, 
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
     if (p->state == PROC_SLEEPING) {
-        if (proc_has_deliverable_signal(p) || (p->sig_wait_mask & bit) ||
-            p->wait_chan == &p->sig_pending) {
+        bool sig_wait = (p->wait_chan == &p->sig_pending);
+        for (uint8_t wi = 0; !sig_wait && wi < p->wait_chan_cnt; wi++) {
+            if (p->wait_chans[wi] == &p->sig_pending) sig_wait = true;
+        }
+        if (proc_has_deliverable_signal(p) || (p->sig_wait_mask & bit) || sig_wait) {
             p->wait_chan = NULL;
+            p->wait_chan_cnt = 0;
             p->sleep_until_ns = 0;
             sched_enqueue(p);
         }
@@ -1210,9 +1220,13 @@ int proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr) {
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
     if (p->state == PROC_SLEEPING) {
-        if (proc_has_deliverable_signal(p) || (p->sig_wait_mask & bit) ||
-            p->wait_chan == &p->sig_pending) {
+        bool sig_wait = (p->wait_chan == &p->sig_pending);
+        for (uint8_t wi = 0; !sig_wait && wi < p->wait_chan_cnt; wi++) {
+            if (p->wait_chans[wi] == &p->sig_pending) sig_wait = true;
+        }
+        if (proc_has_deliverable_signal(p) || (p->sig_wait_mask & bit) || sig_wait) {
             p->wait_chan = NULL;
+            p->wait_chan_cnt = 0;
             p->sleep_until_ns = 0;
             sched_enqueue(p);
         }
@@ -1714,6 +1728,7 @@ int64_t proc_sigreturn(trapframe_t *tf) {
     tf->era = sf.uc.mc_pc;
     for (int r = 1; r < 32; r++) tf->regs[r] = sf.uc.mc_gregs[r];
 #endif
+    arch_fpu_activate(p);
     return (int64_t)tf_get_ret(tf);
 }
 

@@ -710,7 +710,7 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
             }
             if (f & PTE_FLAG_X) pmm_mark_exec(pa);
             *pte = arch_make_pte(pa, f);
-            arch_tlb_flush_va(va);
+            arch_tlb_flush_mm_va(mm->pgtbl_pa, va);
         }
     }
     return 0;
@@ -823,7 +823,7 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
         }
     }
     shm_on_mm_clone(src, dst);
-    arch_tlb_flush_all();
+    arch_tlb_flush_mm(src->pgtbl_pa);
     return dst;
 }
 
@@ -864,7 +864,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             if (pmm_ref_get(old_pa) == 1) {
                 /* Single-owner fast path: upgrade in place without copying! */
                 *pte = arch_make_pte(old_pa, new_flags);
-                arch_tlb_flush_va(page_va);
+                arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
                 g_stats.cow_fast_upgrades++;
                 return 0;
             }
@@ -874,12 +874,12 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             memcpy(pa_to_va(new_pa), pa_to_va(old_pa), PAGE_SIZE);
             *pte = arch_make_pte(new_pa, new_flags);
             pmm_ref_dec(old_pa);
-            arch_tlb_flush_va(page_va);
+            arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
             g_stats.cow_page_copies++;
             return 0;
         }
         /* Spurious TLB stale fault */
-        arch_tlb_flush_va(page_va);
+        arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
         return 0;
     }
 
@@ -977,7 +977,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
     if (used_ro_cache) flags |= PTE_FLAG_COW;
     if (vma->flags & VMA_MAP_SHARED) flags |= PTE_FLAG_SHARED;
     *pte = arch_make_pte(pa, flags);
-    arch_tlb_flush_va(page_va);
+    arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
     if (need_icache) {
         arch_icache_flush();
     }
@@ -1022,46 +1022,29 @@ int copy_from_user(void *kdst, vaddr_t usrc, size_t len) {
     if (len == 0) return 0;
     proc_t *p = proc_current();
     if (!p || !p->mm) return -EFAULT;
-    if (mm_ensure_user_readable(p->mm, usrc, len) < 0) return -EFAULT;
-    arch_user_access_begin();
-    memcpy(kdst, (const void *)usrc, len);
-    arch_user_access_end();
-    return 0;
+    if (usrc < PAGE_SIZE || usrc >= USER_VA_MAX || len > USER_VA_MAX - usrc) return -EFAULT;
+    return arch_uaccess_copy(kdst, (const void *)usrc, len);
 }
 
 int copy_to_user(vaddr_t udst, const void *ksrc, size_t len) {
     if (len == 0) return 0;
     proc_t *p = proc_current();
     if (!p || !p->mm) return -EFAULT;
-    if (mm_ensure_user_writable(p->mm, udst, len) < 0) return -EFAULT;
-    arch_user_access_begin();
-    memcpy((void *)udst, ksrc, len);
-    arch_user_access_end();
-    return 0;
+    if (udst < PAGE_SIZE || udst >= USER_VA_MAX || len > USER_VA_MAX - udst) return -EFAULT;
+    return arch_uaccess_copy((void *)udst, ksrc, len);
 }
 
 int copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen) {
     proc_t *p = proc_current();
     if (!p || !p->mm || maxlen == 0) return -EFAULT;
-    size_t i = 0;
-    while (i + 1 < maxlen) {
-        vaddr_t cur = usrc + i;
-        if (mm_ensure_user_readable(p->mm, cur, 1) < 0) return -EFAULT;
-        size_t page_rem = PAGE_SIZE - (cur & (PAGE_SIZE - 1));
-        size_t chunk = MIN(page_rem, maxlen - 1 - i);
-        arch_user_access_begin();
-        const char *u = (const char *)cur;
-        for (size_t j = 0; j < chunk; j++) {
-            char c = u[j];
-            kdst[i + j] = c;
-            if (c == '\0') {
-                arch_user_access_end();
-                return (int)(i + j);
-            }
-        }
-        arch_user_access_end();
-        i += chunk;
-    }
+    if (usrc < PAGE_SIZE || usrc >= USER_VA_MAX) return -EFAULT;
+    size_t avail = (size_t)(USER_VA_MAX - usrc);
+    size_t cap = maxlen - 1;
+    size_t limit = (cap < avail) ? cap : avail;
+    ssize_t rc = arch_uaccess_strncpy(kdst, (const char *)usrc, limit);
+    if (rc >= 0) return (int)rc;
+    if (rc == -EFAULT) return -EFAULT;
+    if (avail < maxlen) return -EFAULT;
     kdst[maxlen - 1] = '\0';
     return -ENAMETOOLONG;
 }

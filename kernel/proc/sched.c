@@ -40,6 +40,8 @@ static uint64_t  g_bm_sleeping[BM_WORDS];
 static uint64_t  g_bm_timer[BM_WORDS];
 static uint64_t  g_bm_rt_timer[BM_WORDS];
 static void     *g_tracked_chan[MAX_PROCS];
+static void     *g_tracked_extra[MAX_PROCS][MAX_WAIT_CHANS];
+static uint8_t   g_tracked_extra_cnt[MAX_PROCS];
 static uint16_t  g_chan_waiters[CHAN_HASH_SIZE];
 static pid_t     g_tracked_grp[MAX_PROCS];
 static uint16_t  g_grp_cnt[GRP_HASH_SIZE];
@@ -108,6 +110,29 @@ void sched_sync_proc(proc_t *p) {
             g_chan_waiters[h]++;
         }
         g_tracked_chan[idx] = new_chan;
+    }
+
+    uint8_t new_ec = is_sleeping ? p->wait_chan_cnt : 0;
+    uint8_t old_ec = g_tracked_extra_cnt[idx];
+    if (__builtin_expect((old_ec | new_ec) != 0, 0)) {
+        for (uint8_t i = 0; i < old_ec; i++) {
+            void *ec = g_tracked_extra[idx][i];
+            if (ec) {
+                uint32_t h = chan_hash(ec);
+                if (g_chan_waiters[h] > 0) g_chan_waiters[h]--;
+                g_tracked_extra[idx][i] = NULL;
+            }
+        }
+        if (new_ec > MAX_WAIT_CHANS) new_ec = MAX_WAIT_CHANS;
+        for (uint8_t i = 0; i < new_ec; i++) {
+            void *ec = p->wait_chans[i];
+            g_tracked_extra[idx][i] = ec;
+            if (ec) {
+                uint32_t h = chan_hash(ec);
+                g_chan_waiters[h]++;
+            }
+        }
+        g_tracked_extra_cnt[idx] = new_ec;
     }
 
     bool is_normal_active = ((p->state == PROC_RUNNABLE || p->state == PROC_RUNNING) &&
@@ -187,10 +212,13 @@ void sched_init(void) {
     memset(g_bm_timer, 0, sizeof(g_bm_timer));
     memset(g_bm_rt_timer, 0, sizeof(g_bm_rt_timer));
     memset(g_tracked_chan, 0, sizeof(g_tracked_chan));
+    memset(g_tracked_extra, 0, sizeof(g_tracked_extra));
+    memset(g_tracked_extra_cnt, 0, sizeof(g_tracked_extra_cnt));
     memset(g_chan_waiters, 0, sizeof(g_chan_waiters));
     memset(g_tracked_grp, 0, sizeof(g_tracked_grp));
     memset(g_grp_cnt, 0, sizeof(g_grp_cnt));
     g_active_groups = 0;
+    arch_fpu_reset();
 }
 
 void sched_set_mode_rr(bool rr_mode) {
@@ -233,10 +261,11 @@ void sched_enqueue(proc_t *p) {
     arch_disable_irq();
     p->weight = nice_to_weight(p->nice);
     if (p->slice_ns == 0) p->slice_ns = DEFAULT_SLICE_NS;
+    uint64_t now = 0;
     if (g_current && g_current != p && g_current->state == PROC_RUNNING &&
         g_current->sched_priority == 0 && p->sched_priority == 0 &&
         !any_normal_runnable_other_than(-1)) {
-        uint64_t now = arch_time_ns();
+        now = arch_time_ns();
         uint64_t delta = (now > g_current->last_run_ns) ? (now - g_current->last_run_ns) : 0;
         g_current->last_run_ns = now;
         g_current->stime_ns += delta;
@@ -256,7 +285,7 @@ void sched_enqueue(proc_t *p) {
         if (p->sched_priority > g_current->sched_priority) {
             g_current->need_resched = true;
         }
-        uint64_t now = arch_time_ns();
+        if (!now) now = arch_time_ns();
         if (g_next_timer_ns > now + 1000000ULL + 20000ULL) {
             sched_rearm_timer(now, false);
         }
@@ -351,6 +380,7 @@ static void wakeup_timers(uint64_t now_ns) {
             if (p->state == PROC_SLEEPING && p->sleep_until_ns && now_ns >= p->sleep_until_ns) {
                 p->sleep_until_ns = 0;
                 p->wait_chan = NULL;
+                p->wait_chan_cnt = 0;
                 p->sleep_timed_out = true;
                 p->io_boost = true;
                 sched_enqueue(p);
@@ -578,6 +608,55 @@ static proc_t *pick_next_eevdf(void) {
     return best ? best : fallback;
 }
 
+/* Direct task-to-task context switch (IRQs must be disabled).
+ * Falls back to g_sched_ctx only when no runnable task exists (idle). */
+static void sched_switch_out(proc_t *p, uint64_t now) {
+    if (p->state == PROC_SLEEPING && p->sleep_until_ns &&
+        (g_next_timer_ns == 0 || g_next_timer_ns <= now || p->sleep_until_ns + 20000ULL < g_next_timer_ns)) {
+        sched_rearm_timer(now, false);
+    }
+    if (g_next_timer_ns == 0 || now >= g_next_timer_ns) {
+        wakeup_timers(now);
+    }
+    proc_t *next = pick_next_eevdf();
+    if (!next) {
+        arch_context_switch(&p->ctx, &g_sched_ctx);
+        return;
+    }
+    if (next == p) {
+        p->state = PROC_RUNNING;
+        sched_sync_proc(p);
+        if (p->vdeadline <= p->vruntime) {
+            update_vdeadline(p);
+        }
+        p->last_run_ns = now;
+        p->need_resched = false;
+        return;
+    }
+
+    g_current = next;
+    next->state = PROC_RUNNING;
+    sched_sync_proc(next);
+    if (next->vdeadline <= next->vruntime) {
+        update_vdeadline(next);
+    }
+    next->last_run_ns = now;
+    next->need_resched = false;
+    g_stats.sched_switches++;
+
+    if (g_next_timer_ns == 0 || g_next_timer_ns <= now ||
+        (g_next_timer_ns > now + 1020000ULL && sched_has_other_runnable(next)) ||
+        __builtin_expect((next->itimer_expire_ns[1] | next->itimer_expire_ns[2]) != 0, 0)) {
+        sched_rearm_timer(now, false);
+    }
+
+    if (next->mm && next->mm->pgtbl_pa != arch_pgtbl_current()) {
+        arch_pgtbl_switch(next->mm->pgtbl_pa);
+    }
+    arch_fpu_activate(next);
+    arch_context_switch(&p->ctx, &next->ctx);
+}
+
 void sched_yield(void) {
     proc_t *p = g_current;
     if (!p) return;
@@ -600,13 +679,7 @@ void sched_yield(void) {
         p->state = PROC_RUNNABLE;
         sched_sync_proc(p);
     }
-    arch_fpu_save(p->fpu_state);
-    arch_context_switch(&p->ctx, &g_sched_ctx);
-    /* Resumed */
-    if (g_current && g_current->mm && g_current->mm->pgtbl_pa != arch_pgtbl_current()) {
-        arch_pgtbl_switch(g_current->mm->pgtbl_pa);
-    }
-    arch_fpu_restore(p->fpu_state);
+    sched_switch_out(p, now);
     if (was_irq) arch_enable_irq();
 }
 
@@ -632,17 +705,58 @@ void sched_sleep(void *chan, uint64_t timeout_ns) {
         update_vdeadline(p);
     }
     p->wait_chan = chan;
+    p->wait_chan_cnt = 0;
     p->sleep_seq = ++g_sleep_seq;
     p->sleep_timed_out = false;
     p->sleep_until_ns = timeout_ns ? (now + timeout_ns) : 0;
     p->state = PROC_SLEEPING;
     sched_sync_proc(p);
-    arch_fpu_save(p->fpu_state);
-    arch_context_switch(&p->ctx, &g_sched_ctx);
-    if (g_current && g_current->mm && g_current->mm->pgtbl_pa != arch_pgtbl_current()) {
-        arch_pgtbl_switch(g_current->mm->pgtbl_pa);
+    sched_switch_out(p, now);
+    if (was_irq) arch_enable_irq();
+}
+
+void sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns) {
+    if (nchans <= 0 || !chans) {
+        sched_sleep(NULL, timeout_ns);
+        return;
     }
-    arch_fpu_restore(p->fpu_state);
+    if (nchans == 1) {
+        sched_sleep(chans[0], timeout_ns);
+        return;
+    }
+    proc_t *p = g_current;
+    if (!p) return;
+    bool was_irq = arch_irq_enabled();
+    arch_disable_irq();
+    uint64_t now = arch_time_ns();
+    if (p->state == PROC_RUNNING) {
+        uint64_t delta = (now > p->last_run_ns) ? (now - p->last_run_ns) : 0;
+        p->last_run_ns = now;
+        p->stime_ns += delta;
+        if (p->weight == 0) p->weight = (uint32_t)NICE0_WEIGHT;
+        uint32_t ew = effective_weight(p);
+        p->vruntime += scale_vtime(delta, ew);
+        if (p->sched_priority == 0 &&
+            !any_normal_runnable_other_than((int)(p - g_procs)) &&
+            p->vruntime > g_min_vruntime) {
+            g_min_vruntime = p->vruntime;
+        }
+        p->io_boost = false;
+        update_vdeadline(p);
+    }
+    p->wait_chan = chans[0];
+    int extra = nchans - 1;
+    if (extra > MAX_WAIT_CHANS) extra = MAX_WAIT_CHANS;
+    for (int i = 0; i < extra; i++) {
+        p->wait_chans[i] = chans[i + 1];
+    }
+    p->wait_chan_cnt = (uint8_t)extra;
+    p->sleep_seq = ++g_sleep_seq;
+    p->sleep_timed_out = false;
+    p->sleep_until_ns = timeout_ns ? (now + timeout_ns) : 0;
+    p->state = PROC_SLEEPING;
+    sched_sync_proc(p);
+    sched_switch_out(p, now);
     if (was_irq) arch_enable_irq();
 }
 
@@ -663,15 +777,11 @@ void sched_stop(void) {
         update_vdeadline(p);
     }
     p->wait_chan = NULL;
+    p->wait_chan_cnt = 0;
     p->sleep_until_ns = 0;
     p->state = PROC_STOPPED;
     sched_sync_proc(p);
-    arch_fpu_save(p->fpu_state);
-    arch_context_switch(&p->ctx, &g_sched_ctx);
-    if (g_current && g_current->mm && g_current->mm->pgtbl_pa != arch_pgtbl_current()) {
-        arch_pgtbl_switch(g_current->mm->pgtbl_pa);
-    }
-    arch_fpu_restore(p->fpu_state);
+    sched_switch_out(p, now);
     if (was_irq) arch_enable_irq();
 }
 
@@ -708,20 +818,32 @@ void sched_wake_n(void *chan, int max_wake) {
             int b = ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
-            if (p->state == PROC_SLEEPING && p->wait_chan == chan) {
-                p->wait_chan = NULL;
-                p->sleep_until_ns = 0;
-                p->io_boost = true;
-                g_stats.sched_io_boosts++;
-                sched_enqueue(p);
-                woken++;
-                if (max_wake > 0 && woken >= max_wake) {
-                    if (was_irq) arch_enable_irq();
-                    return;
+            if (p->state == PROC_SLEEPING) {
+                bool matched = (p->wait_chan == chan);
+                if (!matched && p->wait_chan_cnt > 0) {
+                    for (uint8_t i = 0; i < p->wait_chan_cnt; i++) {
+                        if (p->wait_chans[i] == chan) {
+                            matched = true;
+                            break;
+                        }
+                    }
                 }
-                if (g_chan_waiters[chan_hash(chan)] == 0) {
-                    if (was_irq) arch_enable_irq();
-                    return;
+                if (matched) {
+                    p->wait_chan = NULL;
+                    p->wait_chan_cnt = 0;
+                    p->sleep_until_ns = 0;
+                    p->io_boost = true;
+                    g_stats.sched_io_boosts++;
+                    sched_enqueue(p);
+                    woken++;
+                    if (max_wake > 0 && woken >= max_wake) {
+                        if (was_irq) arch_enable_irq();
+                        return;
+                    }
+                    if (g_chan_waiters[chan_hash(chan)] == 0) {
+                        if (was_irq) arch_enable_irq();
+                        return;
+                    }
                 }
             }
         }
@@ -762,6 +884,7 @@ int sched_futex_wake(void *chan, int max_wake) {
     for (int i = 0; i < limit; i++) {
         proc_t *p = g_futex_tmp[i];
         p->wait_chan = NULL;
+        p->wait_chan_cnt = 0;
         p->sleep_until_ns = 0;
         p->sleep_timed_out = false;
         p->futex_woken = true;
@@ -802,6 +925,7 @@ int sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req) {
         proc_t *p = g_futex_tmp[i];
         if (woken < max_wake) {
             p->wait_chan = NULL;
+            p->wait_chan_cnt = 0;
             p->sleep_until_ns = 0;
             p->sleep_timed_out = false;
             p->futex_woken = true;
@@ -853,6 +977,7 @@ void sched_run(void) {
         if (next->mm && next->mm->pgtbl_pa != arch_pgtbl_current()) {
             arch_pgtbl_switch(next->mm->pgtbl_pa);
         }
+        arch_fpu_activate(next);
         arch_context_switch(&g_sched_ctx, &next->ctx);
         g_current = NULL;
     }

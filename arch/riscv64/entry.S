@@ -363,3 +363,239 @@ arch_fpu_restore:
     ld      t0,  (32*8)(a0)
     fscsr   t0
     ret
+
+/*
+ * int arch_uaccess_copy(void *dst, const void *src, size_t len)
+ * Pure leaf assembly user-memory copy with exception fixup (zero PT pre-walk!).
+ * Uses only caller-saved registers (a0..a7, t0..t6) and strictly aligned 8B accesses.
+ * Returns 0 on success, -14 (-EFAULT) on unrecoverable user page fault.
+ */
+.balign 1024
+.global arch_uaccess_copy
+arch_uaccess_copy:
+    beqz    a2, .L_uac_zero
+    la      t0, .L_uac_fault
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+    li      t0, (1 << 18)
+    csrs    sstatus, t0
+
+    li      t2, 32
+    bltu    a2, t2, .L_uac_small
+
+    /* Align dst (a0) to 8 bytes */
+    andi    t2, a0, 7
+    beqz    t2, .L_uac_dst_aligned
+    li      t3, 8
+    sub     t2, t3, t2
+    sub     a2, a2, t2
+.L_uac_align_dst:
+    lbu     t3, 0(a1)
+    sb      t3, 0(a0)
+    addi    a1, a1, 1
+    addi    a0, a0, 1
+    addi    t2, t2, -1
+    bnez    t2, .L_uac_align_dst
+
+.L_uac_dst_aligned:
+    andi    t2, a1, 7
+    bnez    t2, .L_uac_unaligned
+
+    /* Both dst and src are 8-byte aligned */
+    andi    t3, a2, -128
+    beqz    t3, .L_uac_aligned_8
+    add     t5, a0, t3
+    andi    a2, a2, 127
+.L_uac_aligned_128:
+    ld      t4,   0(a1)
+    sd      t4,   0(a0)
+    ld      t4,   8(a1)
+    sd      t4,   8(a0)
+    ld      t4,  16(a1)
+    sd      t4,  16(a0)
+    ld      t4,  24(a1)
+    sd      t4,  24(a0)
+    ld      t4,  32(a1)
+    sd      t4,  32(a0)
+    ld      t4,  40(a1)
+    sd      t4,  40(a0)
+    ld      t4,  48(a1)
+    sd      t4,  48(a0)
+    ld      t4,  56(a1)
+    sd      t4,  56(a0)
+    ld      t4,  64(a1)
+    sd      t4,  64(a0)
+    ld      t4,  72(a1)
+    sd      t4,  72(a0)
+    ld      t4,  80(a1)
+    sd      t4,  80(a0)
+    ld      t4,  88(a1)
+    sd      t4,  88(a0)
+    ld      t4,  96(a1)
+    sd      t4,  96(a0)
+    ld      t4, 104(a1)
+    sd      t4, 104(a0)
+    ld      t4, 112(a1)
+    sd      t4, 112(a0)
+    ld      t4, 120(a1)
+    sd      t4, 120(a0)
+    addi    a1, a1, 128
+    addi    a0, a0, 128
+    bne     a0, t5, .L_uac_aligned_128
+    beqz    a2, .L_uac_ok
+
+.L_uac_aligned_8:
+    andi    t3, a2, -8
+    beqz    t3, .L_uac_tail
+    add     t5, a0, t3
+    andi    a2, a2, 7
+.L_uac_aligned_8_loop:
+    ld      t4, 0(a1)
+    sd      t4, 0(a0)
+    addi    a1, a1, 8
+    addi    a0, a0, 8
+    bne     a0, t5, .L_uac_aligned_8_loop
+    beqz    a2, .L_uac_ok
+    j       .L_uac_tail
+
+.L_uac_unaligned:
+    /* dst is 8-byte aligned, mis = t2 in 1..7, a2 >= 25.
+     * Load strictly aligned 8-byte words from s8 = a1 - mis.
+     * Invariant: unread src == a5 - 8 + mis; lookahead never crosses src + a2. */
+    slli    a3, t2, 3           /* shr = mis * 8 */
+    li      t3, 64
+    sub     a4, t3, a3          /* shl = 64 - mis * 8 */
+    sub     a5, a1, t2          /* s8 (aligned) */
+    ld      t4, 0(a5)           /* w0 */
+    addi    a5, a5, 8
+
+    li      t6, 40
+    bltu    a2, t6, .L_uac_unaligned_8_chk
+.L_uac_unaligned_32:
+    ld      t5,  0(a5)
+    srl     t0, t4, a3
+    sll     t3, t5, a4
+    or      t0, t0, t3
+    sd      t0,  0(a0)
+    ld      t4,  8(a5)
+    srl     t0, t5, a3
+    sll     t3, t4, a4
+    or      t0, t0, t3
+    sd      t0,  8(a0)
+    ld      t5, 16(a5)
+    srl     t0, t4, a3
+    sll     t3, t5, a4
+    or      t0, t0, t3
+    sd      t0, 16(a0)
+    ld      t4, 24(a5)
+    srl     t0, t5, a3
+    sll     t3, t4, a4
+    or      t0, t0, t3
+    sd      t0, 24(a0)
+    addi    a5, a5, 32
+    addi    a0, a0, 32
+    addi    a2, a2, -32
+    bgeu    a2, t6, .L_uac_unaligned_32
+
+.L_uac_unaligned_8_chk:
+    li      t6, 16
+    bltu    a2, t6, .L_uac_unaligned_done
+.L_uac_unaligned_8:
+    ld      t5, 0(a5)
+    srl     t0, t4, a3
+    sll     t3, t5, a4
+    or      t0, t0, t3
+    sd      t0, 0(a0)
+    mv      t4, t5
+    addi    a5, a5, 8
+    addi    a0, a0, 8
+    addi    a2, a2, -8
+    bgeu    a2, t6, .L_uac_unaligned_8
+
+.L_uac_unaligned_done:
+    add     a1, a5, t2
+    addi    a1, a1, -8
+    j       .L_uac_tail
+
+.L_uac_small:
+    or      t2, a0, a1
+    andi    t2, t2, 7
+    bnez    t2, .L_uac_tail
+    li      t3, 8
+    bltu    a2, t3, .L_uac_tail
+.L_uac_small_8:
+    ld      t4, 0(a1)
+    sd      t4, 0(a0)
+    addi    a1, a1, 8
+    addi    a0, a0, 8
+    addi    a2, a2, -8
+    bgeu    a2, t3, .L_uac_small_8
+
+.L_uac_tail:
+    beqz    a2, .L_uac_ok
+.L_uac_tail_loop:
+    lbu     t4, 0(a1)
+    sb      t4, 0(a0)
+    addi    a1, a1, 1
+    addi    a0, a0, 1
+    addi    a2, a2, -1
+    bnez    a2, .L_uac_tail_loop
+
+.L_uac_ok:
+    sd      zero, 0(t1)
+    li      t0, (1 << 18)
+    csrc    sstatus, t0
+.L_uac_zero:
+    li      a0, 0
+    ret
+
+.L_uac_fault:
+    la      t1, g_uaccess_fixup_pc
+    sd      zero, 0(t1)
+    li      t0, (1 << 18)
+    csrc    sstatus, t0
+    li      a0, -14
+    ret
+
+/*
+ * ssize_t arch_uaccess_strncpy(char *kdst, const char *usrc, size_t limit)
+ * Copies bytes from user string until '\0' or limit bytes copied.
+ * Returns length (>= 0) if '\0' found, -1 if limit reached without '\0', -14 (-EFAULT) on fault.
+ */
+.balign 128
+.global arch_uaccess_strncpy
+arch_uaccess_strncpy:
+    beqz    a2, .L_uas_full
+    la      t0, .L_uas_fault
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+    li      t0, (1 << 18)
+    csrs    sstatus, t0
+    li      a3, 0
+.L_uas_loop:
+    lbu     t2, 0(a1)
+    sb      t2, 0(a0)
+    beqz    t2, .L_uas_nul
+    addi    a1, a1, 1
+    addi    a0, a0, 1
+    addi    a3, a3, 1
+    bltu    a3, a2, .L_uas_loop
+    sd      zero, 0(t1)
+    li      t0, (1 << 18)
+    csrc    sstatus, t0
+.L_uas_full:
+    li      a0, -1
+    ret
+.L_uas_nul:
+    sd      zero, 0(t1)
+    li      t0, (1 << 18)
+    csrc    sstatus, t0
+    mv      a0, a3
+    ret
+.L_uas_fault:
+    la      t1, g_uaccess_fixup_pc
+    sd      zero, 0(t1)
+    li      t0, (1 << 18)
+    csrc    sstatus, t0
+    li      a0, -14
+    ret

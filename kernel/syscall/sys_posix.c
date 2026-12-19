@@ -2161,6 +2161,7 @@ static int ptrace_write_remote(mm_struct_t *mm, vaddr_t va, const void *ksrc, si
             memcpy(pa_to_va(npa), pa_to_va(pa), PAGE_SIZE);
             pmm_ref_dec(pa);
             *pte = arch_make_pte(npa, (fl & ~PTE_FLAG_COW));
+            arch_tlb_flush_mm_va(mm->pgtbl_pa, pg);
             pa = npa;
         }
         memcpy((uint8_t *)pa_to_va(pa) + off, in + done, ch);

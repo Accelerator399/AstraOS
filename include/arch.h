@@ -147,6 +147,8 @@ void     arch_pgtbl_switch(paddr_t root_pa);
 paddr_t  arch_pgtbl_current(void);
 void     arch_tlb_flush_all(void);
 void     arch_tlb_flush_va(vaddr_t va);
+void     arch_tlb_flush_mm(paddr_t root_pa);
+void     arch_tlb_flush_mm_va(paddr_t root_pa, vaddr_t va);
 void     arch_icache_flush(void);
 
 int      arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags);
@@ -159,16 +161,24 @@ paddr_t  arch_pte_to_pa(pte_t pte);
 uint32_t arch_pte_to_flags(pte_t pte);
 pte_t    arch_make_pte(paddr_t pa, uint32_t flags);
 
-/* Context switch & user-mode return */
+/* Context switch, lazy FPU management & user-mode return */
+struct proc;
 void     arch_context_switch(context_t *old_ctx, context_t *new_ctx);
 void     arch_fpu_save(uint64_t state[34]);
 void     arch_fpu_restore(const uint64_t state[34]);
+void     arch_fpu_activate(struct proc *p);
+void     arch_fpu_flush(struct proc *p);
+void     arch_fpu_drop(struct proc *p);
+void     arch_fpu_reset(void);
 void     arch_init_user_tf(trapframe_t *tf, vaddr_t entry, vaddr_t user_sp, vaddr_t kernel_sp);
 void     arch_return_to_user(trapframe_t *tf) __attribute__((noreturn));
 
-/* Safe user-memory access (SUM-enabled on RV64, direct on LA64) */
+/* Safe user-memory access (SUM-enabled on RV64, direct on LA64) + fixup fastpath */
+extern volatile uintptr_t g_uaccess_fixup_pc;
 void     arch_user_access_begin(void);
 void     arch_user_access_end(void);
+int      arch_uaccess_copy(void *dst, const void *src, size_t len);
+ssize_t  arch_uaccess_strncpy(char *kdst, const char *usrc, size_t limit);
 
 /* Block device init (VirtIO-MMIO on RV64, VirtIO-PCI on LA64) */
 int      arch_blk_init(void);

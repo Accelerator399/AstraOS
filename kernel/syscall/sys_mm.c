@@ -492,7 +492,6 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         paddr_t old_pa = 0;
                         if (arch_mmu_unmap(mm->pgtbl_pa, va, &old_pa) == 0 && old_pa) {
                             pmm_ref_dec(old_pa);
-                            arch_tlb_flush_va(va);
                         }
                     }
                 }

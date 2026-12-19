@@ -32,6 +32,89 @@ static uint64_t la_freq_hz = 100000000ULL;
 static uint64_t boot_ticks = 0;
 static paddr_t  current_pgdl = 0;
 
+volatile uintptr_t g_uaccess_fixup_pc = 0;
+static proc_t *g_fpu_owner = NULL;
+static bool    la_fpu_enabled = true;
+
+/* Hardware ASID allocation table (1..la_asid_max; 0 reserved for _zero_pt_pa) */
+#define LA_ASID_HT_SIZE 2048U
+#define LA_ASID_HT_MASK (LA_ASID_HT_SIZE - 1U)
+#define LA_ASID_CAP     1023U
+static paddr_t  la_asid_pa[LA_ASID_HT_SIZE];
+static uint16_t la_asid_id[LA_ASID_HT_SIZE];
+static uint16_t la_asid_max  = LA_ASID_CAP;
+static uint16_t la_asid_next = 1;
+static uint16_t la_cur_asid  = 0;
+
+static inline uint32_t la_asid_hash(paddr_t pa) {
+    uint64_t x = pa >> 12;
+    x ^= x >> 11;
+    return (uint32_t)(x & LA_ASID_HT_MASK);
+}
+
+static uint16_t la_asid_lookup(paddr_t pa) {
+    uint32_t idx = la_asid_hash(pa);
+    for (uint32_t step = 0; step < LA_ASID_HT_SIZE; step++) {
+        paddr_t k = la_asid_pa[idx];
+        if (k == pa) return la_asid_id[idx];
+        if (k == 0) return 0;
+        idx = (idx + 1U) & LA_ASID_HT_MASK;
+    }
+    return 0;
+}
+
+static void la_asid_insert(paddr_t pa, uint16_t id) {
+    uint32_t idx = la_asid_hash(pa);
+    for (uint32_t step = 0; step < LA_ASID_HT_SIZE; step++) {
+        if (la_asid_pa[idx] == 0 || la_asid_pa[idx] == pa) {
+            la_asid_pa[idx] = pa;
+            la_asid_id[idx] = id;
+            return;
+        }
+        idx = (idx + 1U) & LA_ASID_HT_MASK;
+    }
+}
+
+static uint16_t la_asid_remove(paddr_t pa) {
+    uint32_t idx = la_asid_hash(pa);
+    for (uint32_t step = 0; step < LA_ASID_HT_SIZE; step++) {
+        paddr_t k = la_asid_pa[idx];
+        if (k == 0) return 0;
+        if (k == pa) {
+            uint16_t old_id = la_asid_id[idx];
+            uint32_t hole = idx;
+            uint32_t cur = (hole + 1U) & LA_ASID_HT_MASK;
+            while (la_asid_pa[cur] != 0) {
+                uint32_t home = la_asid_hash(la_asid_pa[cur]);
+                if (((cur - home) & LA_ASID_HT_MASK) >= ((cur - hole) & LA_ASID_HT_MASK)) {
+                    la_asid_pa[hole] = la_asid_pa[cur];
+                    la_asid_id[hole] = la_asid_id[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1U) & LA_ASID_HT_MASK;
+            }
+            la_asid_pa[hole] = 0;
+            la_asid_id[hole] = 0;
+            return old_id;
+        }
+        idx = (idx + 1U) & LA_ASID_HT_MASK;
+    }
+    return 0;
+}
+
+static uint16_t la_asid_get(paddr_t root_pa) {
+    uint16_t id = la_asid_lookup(root_pa);
+    if (id != 0) return id;
+    if (la_asid_next > la_asid_max) {
+        asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
+        memset(la_asid_pa, 0, sizeof(la_asid_pa));
+        la_asid_next = 1;
+    }
+    id = la_asid_next++;
+    la_asid_insert(root_pa, id);
+    return id;
+}
+
 static inline uint64_t csrrd_u64(int csr) {
     /* Use specific inline wrappers below since csrrd takes immediate */
     (void)csr;
@@ -74,6 +157,14 @@ void arch_early_init(void) {
     }
     boot_ticks = read_rdtime();
     current_pgdl = (paddr_t)(uintptr_t)_zero_pt_pa;
+    la_cur_asid = 0;
+    uint32_t asidbits = (uint32_t)((CSR_READ(0x18) >> 16) & 0xFFU);
+    if (asidbits >= 1 && asidbits <= 10) {
+        uint32_t m = (1U << asidbits) - 1U;
+        la_asid_max = (uint16_t)((m > LA_ASID_CAP) ? LA_ASID_CAP : m);
+    } else {
+        la_asid_max = LA_ASID_CAP;
+    }
 
     /* Init NS16550A UART */
     volatile uint8_t *uart = (volatile uint8_t *)mmio_va(LA_UART0_PA);
@@ -235,8 +326,32 @@ void arch_tlb_flush_all(void) {
 }
 
 void arch_tlb_flush_va(vaddr_t va) {
-    /* invtlb op 0x5: invalidate matching ASID (0) and VA */
-    asm volatile("invtlb 0x5, $zero, %0" :: "r"(va) : "memory");
+    /* invtlb op 0x5: invalidate matching current ASID and VA */
+    uint64_t a = la_cur_asid;
+    asm volatile("invtlb 0x5, %0, %1" :: "r"(a), "r"(va) : "memory");
+}
+
+void arch_tlb_flush_mm(paddr_t root_pa) {
+    paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    if (!root_pa) {
+        arch_tlb_flush_all();
+        return;
+    }
+    uint16_t a = (root_pa == current_pgdl) ? la_cur_asid : la_asid_lookup(root_pa);
+    if (a != 0 || root_pa == zpa) {
+        asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)a) : "memory");
+    }
+}
+
+void arch_tlb_flush_mm_va(paddr_t root_pa, vaddr_t va) {
+    if (root_pa == current_pgdl) {
+        arch_tlb_flush_va(va);
+        return;
+    }
+    uint16_t a = la_asid_lookup(root_pa);
+    if (a != 0) {
+        asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)a), "r"(va) : "memory");
+    }
 }
 
 void arch_icache_flush(void) {
@@ -274,14 +389,22 @@ void arch_pgtbl_destroy(paddr_t root_pa) {
     if (current_pgdl == root_pa) {
         arch_pgtbl_switch(zpa);
     }
+    uint16_t old_asid = la_asid_remove(root_pa);
+    if (old_asid != 0) {
+        asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)old_asid) : "memory");
+    }
     free_pgtbl_level(root_pa, 2);
 }
 
 void arch_pgtbl_switch(paddr_t root_pa) {
-    if (!root_pa) root_pa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    if (!root_pa) root_pa = zpa;
+    uint16_t asid = (root_pa == zpa) ? 0 : la_asid_get(root_pa);
+    if (root_pa == current_pgdl && asid == la_cur_asid) return;
     current_pgdl = root_pa;
-    CSR_WRITE(0x19, root_pa); /* CSR_PGDL */
-    arch_tlb_flush_all();
+    la_cur_asid = asid;
+    CSR_WRITE(0x18, (uint64_t)asid); /* CSR_ASID */
+    CSR_WRITE(0x19, root_pa);        /* CSR_PGDL */
 }
 
 paddr_t arch_pgtbl_current(void) {
@@ -397,7 +520,7 @@ int arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags) {
     pte_t *pte = arch_mmu_walk(root_pa, va, true);
     if (!pte) return -1;
     *pte = arch_make_pte(pa, flags);
-    if (root_pa == current_pgdl) arch_tlb_flush_va(va);
+    arch_tlb_flush_mm_va(root_pa, va);
     return 0;
 }
 
@@ -406,8 +529,39 @@ int arch_mmu_unmap(paddr_t root_pa, vaddr_t va, paddr_t *old_pa) {
     if (!pte || !(*pte & LA_PTE_P)) return -1;
     if (old_pa) *old_pa = arch_pte_to_pa(*pte);
     *pte = 0;
-    if (root_pa == current_pgdl) arch_tlb_flush_va(va);
+    arch_tlb_flush_mm_va(root_pa, va);
     return 0;
+}
+
+void arch_fpu_activate(struct proc *p) {
+    bool want = (p != NULL && g_fpu_owner == p);
+    if (want != la_fpu_enabled) {
+        CSR_WRITE(0x2, want ? 1ULL : 0ULL); /* CSR_EUEN.FPE */
+        la_fpu_enabled = want;
+    }
+}
+
+void arch_fpu_flush(struct proc *p) {
+    if (p && g_fpu_owner == p) {
+        arch_fpu_save(p->fpu_state);
+        la_fpu_enabled = true;
+    }
+}
+
+void arch_fpu_drop(struct proc *p) {
+    if (p && g_fpu_owner == p) {
+        g_fpu_owner = NULL;
+        if (la_fpu_enabled) {
+            CSR_WRITE(0x2, 0ULL);
+            la_fpu_enabled = false;
+        }
+    }
+}
+
+void arch_fpu_reset(void) {
+    g_fpu_owner = NULL;
+    CSR_WRITE(0x2, 0ULL);
+    la_fpu_enabled = false;
 }
 
 void arch_init_user_tf(trapframe_t *tf, vaddr_t entry, vaddr_t user_sp, vaddr_t kernel_sp) {
@@ -460,6 +614,17 @@ void la_trap_handler(trapframe_t *tf) {
         return;
     }
 
+    /* Lazy FPU activation: FPD (0xF = Floating-Point instruction Disabled) */
+    if (ecode == 0xF && from_user && g_current) {
+        if (g_fpu_owner && g_fpu_owner != g_current) {
+            arch_fpu_save(g_fpu_owner->fpu_state);
+        }
+        arch_fpu_restore(g_current->fpu_state);
+        g_fpu_owner = g_current;
+        la_fpu_enabled = true;
+        return;
+    }
+
     /* Page faults:
      * 0x1 = PIL (load invalid), 0x2 = PIS (store invalid), 0x3 = PIF (fetch invalid)
      * 0x4 = PME (page modify exception -> CoW!), 0x5 = PNR, 0x6 = PNX, 0x7 = PPI
@@ -467,10 +632,17 @@ void la_trap_handler(trapframe_t *tf) {
     if (ecode >= 1 && ecode <= 7) {
         bool is_write = (ecode == 2 || ecode == 4);
         bool is_exec  = (ecode == 3 || ecode == 6);
+        uintptr_t saved_fixup = g_uaccess_fixup_pc;
+        g_uaccess_fixup_pc = 0;
         if (g_current && g_current->mm && tf->badv < USER_VA_MAX) {
             if (mm_handle_fault(g_current->mm, tf->badv, is_write, is_exec) == 0) {
+                g_uaccess_fixup_pc = saved_fixup;
                 return;
             }
+        }
+        if (!from_user && saved_fixup != 0 && tf->badv < USER_VA_MAX) {
+            tf->era = saved_fixup;
+            return;
         }
         if (from_user && g_current) {
             if (g_current->sig_actions[SIGSEGV].sa_handler == SIG_DFL) {
@@ -482,6 +654,13 @@ void la_trap_handler(trapframe_t *tf) {
             proc_check_signals(tf);
             return;
         }
+    }
+
+    /* Address error during kernel uaccess copy (0x8 = ADEF/ADEM) */
+    if (!from_user && ecode == 8 && g_uaccess_fixup_pc != 0 && tf->badv < USER_VA_MAX) {
+        tf->era = g_uaccess_fixup_pc;
+        g_uaccess_fixup_pc = 0;
+        return;
     }
 
     if (from_user && g_current) {

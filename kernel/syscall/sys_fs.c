@@ -601,6 +601,39 @@ static void *file_wait_channel(proc_t *p, file_t *f, uint64_t *min_timer_rem) {
     return NULL;
 }
 
+static inline int fs_ctz64(uint64_t x) {
+    static const uint8_t debruijn[64] = {
+         0,  1, 48,  2, 57, 49, 28,  3,
+        61, 58, 50, 42, 38, 29, 17,  4,
+        62, 55, 59, 36, 53, 51, 43, 22,
+        45, 39, 33, 30, 24, 18, 12,  5,
+        63, 47, 56, 27, 60, 41, 37, 16,
+        54, 35, 52, 21, 44, 32, 23, 11,
+        46, 26, 40, 15, 34, 20, 31, 10,
+        25, 14, 19,  9, 13,  8,  7,  6
+    };
+    return (int)debruijn[((x & (uint64_t)(-(int64_t)x)) * 0x03F79D71B4CB0A89ULL) >> 58];
+}
+
+#define MAX_POLL_WCHANS (1 + MAX_WAIT_CHANS)
+
+static inline void wait_add_chan(void **wchans, int *wcnt, bool *overflow, void *ch) {
+    if (!ch) {
+        *overflow = true;
+        return;
+    }
+    int n = *wcnt;
+    for (int i = 0; i < n; i++) {
+        if (wchans[i] == ch) return;
+    }
+    if (n < MAX_POLL_WCHANS) {
+        wchans[n] = ch;
+        *wcnt = n + 1;
+    } else {
+        *overflow = true;
+    }
+}
+
 /* ==================== POSIX Permission Helpers ==================== */
 
 static bool file_can_read_mode(file_t *f) {
@@ -687,6 +720,9 @@ static __attribute__((noinline)) int64_t do_sys_read(file_t *f, vaddr_t ubuf, si
     if (f->type == FILE_TYPE_PIPE) {
         return pipe_read_user(f, ubuf, len);
     }
+    if (f->type == FILE_TYPE_SOCKET) {
+        return ksocket_read_user(f->sock, ubuf, len);
+    }
     if (file_is_ext4_fast(f)) {
         return file_ext4_read_user(f, ubuf, len);
     }
@@ -718,6 +754,9 @@ static __attribute__((noinline)) int64_t do_sys_read(file_t *f, vaddr_t ubuf, si
 static __attribute__((noinline)) int64_t do_sys_write(file_t *f, vaddr_t ubuf, size_t len) {
     if (f->type == FILE_TYPE_PIPE) {
         return pipe_write_user(f, ubuf, len);
+    }
+    if (f->type == FILE_TYPE_SOCKET) {
+        return ksocket_write_user(f->sock, ubuf, len);
     }
     if (file_is_ext4_fast(f)) {
         return file_ext4_write_user(f, ubuf, len);
@@ -755,6 +794,31 @@ static __attribute__((noinline)) int64_t do_sys_readv_writev(file_t *f, bool is_
     if (iovcnt == 0 || max_len == 0) {
         if (iovs && iovs != stack_iovs) kfree(iovs);
         return 0;
+    }
+
+    if (f->type == FILE_TYPE_SOCKET && (!ksocket_is_dgram(f->sock) || iovcnt == 1)) {
+        bool is_dgram = ksocket_is_dgram(f->sock);
+        ssize_t total = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            size_t rem = iovs[i].iov_len;
+            vaddr_t uptr = iovs[i].iov_base;
+            if (rem == 0) continue;
+            if (uptr == 0 || uptr >= USER_VA_MAX) {
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : -EFAULT;
+            }
+            if (is_rd && total > 0 && !ksocket_can_read(f->sock)) break;
+            ssize_t r = is_rd ? ksocket_read_user(f->sock, uptr, rem)
+                              : ksocket_write_user(f->sock, uptr, rem);
+            if (r < 0) {
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : r;
+            }
+            total += r;
+            if (r == 0 || (size_t)r < rem || is_dgram) break;
+        }
+        if (iovs != stack_iovs) kfree(iovs);
+        return total;
     }
 
     if (file_is_ext4_fast(f)) {
@@ -1120,14 +1184,6 @@ static void fill_statx_from_kstat(const struct kstat *st, struct linux_statx *sx
     sx->stx_dev_minor = (uint32_t)(st->st_dev & 0xFF);
     sx->stx_rdev_major = (uint32_t)(st->st_rdev >> 8);
     sx->stx_rdev_minor = (uint32_t)(st->st_rdev & 0xFF);
-}
-
-static bool file_ready_read(file_t *f) {
-    return (file_poll_mask(proc_current(), f) & (POLLIN | POLLHUP | POLLERR)) != 0;
-}
-
-static bool file_ready_write(file_t *f) {
-    return (file_poll_mask(proc_current(), f) & (POLLOUT | POLLERR)) != 0;
 }
 
 int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
@@ -2490,15 +2546,21 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         size_t nfds = (size_t)a1;
         if (nfds > p->rlimits[7].rlim_cur && nfds > MAX_FD) return -EINVAL;
         if (a3 && a4 != sizeof(uint64_t)) return -EINVAL;
+        uint64_t timeout_ns = 0;
         uint64_t deadline = 0;
         bool has_timeout = false;
+        bool deadline_set = false;
         if (a2) {
             struct timespec ts;
             if (copy_from_user(&ts, a2, sizeof(ts)) < 0) return -EFAULT;
             if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
             has_timeout = true;
-            uint64_t dt = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-            deadline = arch_time_ns() + dt;
+            timeout_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        }
+        struct pollfd stack_pfds[32];
+        bool use_stack = (nfds > 0 && nfds <= 32);
+        if (use_stack) {
+            if (copy_from_user(stack_pfds, a0, nfds * sizeof(struct pollfd)) < 0) return -EFAULT;
         }
         uint64_t saved_mask = p->sig_mask;
         bool restore_mask = false;
@@ -2508,51 +2570,78 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             p->sig_mask = new_mask & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
             restore_mask = true;
         }
+        size_t scan_n = (nfds < MAX_FD) ? nfds : MAX_FD;
         for (;;) {
             int ready = 0;
-            void *wait_chan = NULL;
-            int wait_cnt = 0;
+            void *wchans[MAX_POLL_WCHANS];
+            int wcnt = 0;
+            bool wait_overflow = false;
             uint64_t min_timer_rem = 0;
-            for (size_t i = 0; i < nfds && i < MAX_FD; i++) {
-                struct pollfd pfd;
-                if (copy_from_user(&pfd, a0 + i * sizeof(pfd), sizeof(pfd)) < 0) {
-                    if (restore_mask) p->sig_mask = saved_mask;
-                    return -EFAULT;
+            for (size_t i = 0; i < scan_n; i++) {
+                struct pollfd local_pfd;
+                struct pollfd *pp = use_stack ? &stack_pfds[i] : &local_pfd;
+                if (!use_stack) {
+                    if (copy_from_user(pp, a0 + i * sizeof(*pp), sizeof(*pp)) < 0) {
+                        if (restore_mask) p->sig_mask = saved_mask;
+                        return -EFAULT;
+                    }
                 }
-                pfd.revents = 0;
-                if (pfd.fd >= 0) {
-                    file_t *f = fd_get(p->fdt, pfd.fd);
+                pp->revents = 0;
+                if (pp->fd >= 0) {
+                    file_t *f = fd_get(p->fdt, pp->fd);
                     if (!f) {
-                        pfd.revents = POLLNVAL;
+                        pp->revents = POLLNVAL;
                         ready++;
                     } else {
                         uint32_t mask = file_poll_mask(p, f);
-                        uint32_t want = (uint32_t)(uint16_t)pfd.events | POLLERR | POLLHUP;
-                        pfd.revents = (int16_t)(mask & want);
-                        if (pfd.revents) {
+                        uint32_t want = (uint32_t)(uint16_t)pp->events | POLLERR | POLLHUP;
+                        pp->revents = (int16_t)(mask & want);
+                        if (pp->revents) {
                             ready++;
                         } else {
                             void *ch = file_wait_channel(p, f, &min_timer_rem);
-                            if (ch) {
-                                if (!wait_chan) wait_chan = ch;
-                                wait_cnt++;
-                            }
+                            wait_add_chan(wchans, &wcnt, &wait_overflow, ch);
                         }
                     }
                 }
-                if (copy_to_user(a0 + i * sizeof(pfd), &pfd, sizeof(pfd)) < 0) {
-                    if (restore_mask) p->sig_mask = saved_mask;
-                    return -EFAULT;
+                if (!use_stack) {
+                    if (copy_to_user(a0 + i * sizeof(*pp), pp, sizeof(*pp)) < 0) {
+                        if (restore_mask) p->sig_mask = saved_mask;
+                        return -EFAULT;
+                    }
                 }
             }
             if (ready > 0) {
+                if (use_stack && copy_to_user(a0, stack_pfds, nfds * sizeof(struct pollfd)) < 0) {
+                    if (restore_mask) p->sig_mask = saved_mask;
+                    return -EFAULT;
+                }
                 if (restore_mask) p->sig_mask = saved_mask;
                 return ready;
             }
-            uint64_t now = arch_time_ns();
-            if (has_timeout && now >= deadline) {
-                if (restore_mask) p->sig_mask = saved_mask;
-                return 0;
+            uint64_t now = 0;
+            if (has_timeout) {
+                if (timeout_ns == 0) {
+                    if (use_stack && copy_to_user(a0, stack_pfds, nfds * sizeof(struct pollfd)) < 0) {
+                        if (restore_mask) p->sig_mask = saved_mask;
+                        return -EFAULT;
+                    }
+                    if (restore_mask) p->sig_mask = saved_mask;
+                    return 0;
+                }
+                now = arch_time_ns();
+                if (!deadline_set) {
+                    deadline = now + timeout_ns;
+                    deadline_set = true;
+                }
+                if (now >= deadline) {
+                    if (use_stack && copy_to_user(a0, stack_pfds, nfds * sizeof(struct pollfd)) < 0) {
+                        if (restore_mask) p->sig_mask = saved_mask;
+                        return -EFAULT;
+                    }
+                    if (restore_mask) p->sig_mask = saved_mask;
+                    return 0;
+                }
             }
             if (proc_has_deliverable_signal(p)) {
                 if (restore_mask) {
@@ -2564,14 +2653,14 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             uint64_t sleep_ns;
             if (has_timeout) {
                 uint64_t rem = deadline - now;
-                sleep_ns = (wait_cnt <= 1) ? rem : MIN(rem, 1000000ULL);
+                sleep_ns = (!wait_overflow) ? rem : MIN(rem, 1000000ULL);
             } else {
-                sleep_ns = (wait_cnt == 1 && wait_chan) ? 0 : 1000000ULL;
+                sleep_ns = (!wait_overflow && wcnt > 0) ? 0 : 1000000ULL;
             }
             if (min_timer_rem > 0 && (sleep_ns == 0 || min_timer_rem < sleep_ns)) {
                 sleep_ns = min_timer_rem;
             }
-            sched_sleep(wait_chan, sleep_ns);
+            sched_sleep_multi(wchans, wcnt, sleep_ns);
         }
     }
 
@@ -2579,26 +2668,45 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         int nfds = (int)(int32_t)a0;
         if (nfds < 0) return -EINVAL;
         if (nfds > MAX_FD) nfds = MAX_FD;
+        int nwords = (nfds + 63) >> 6;
         uint64_t rmask[MAX_FD / 64];
         uint64_t wmask[MAX_FD / 64];
         uint64_t emask[MAX_FD / 64];
-        memset(rmask, 0, sizeof(rmask));
-        memset(wmask, 0, sizeof(wmask));
-        memset(emask, 0, sizeof(emask));
         size_t mask_bytes = (size_t)((nfds + 7) / 8);
         if (mask_bytes > sizeof(rmask)) mask_bytes = sizeof(rmask);
-        if (a1 && mask_bytes && copy_from_user(rmask, a1, mask_bytes) < 0) return -EFAULT;
-        if (a2 && mask_bytes && copy_from_user(wmask, a2, mask_bytes) < 0) return -EFAULT;
-        if (a3 && mask_bytes && copy_from_user(emask, a3, mask_bytes) < 0) return -EFAULT;
+        if (nwords > 0) {
+            size_t zbytes = (size_t)nwords * sizeof(uint64_t);
+            if (a1) {
+                memset(rmask, 0, zbytes);
+                if (mask_bytes && copy_from_user(rmask, a1, mask_bytes) < 0) return -EFAULT;
+            }
+            if (a2) {
+                memset(wmask, 0, zbytes);
+                if (mask_bytes && copy_from_user(wmask, a2, mask_bytes) < 0) return -EFAULT;
+            }
+            if (a3) {
+                memset(emask, 0, zbytes);
+                if (mask_bytes && copy_from_user(emask, a3, mask_bytes) < 0) return -EFAULT;
+            }
+            int tail_bits = nfds & 63;
+            if (tail_bits != 0) {
+                uint64_t tail_mask = (1ULL << tail_bits) - 1ULL;
+                if (a1) rmask[nwords - 1] &= tail_mask;
+                if (a2) wmask[nwords - 1] &= tail_mask;
+                if (a3) emask[nwords - 1] &= tail_mask;
+            }
+        }
 
         bool has_to = false;
+        bool deadline_set = false;
+        uint64_t timeout_ns = 0;
         uint64_t deadline = 0;
         if (a4) {
             struct timespec ts;
             if (copy_from_user(&ts, a4, sizeof(ts)) < 0) return -EFAULT;
             if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
             has_to = true;
-            deadline = arch_time_ns() + (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            timeout_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
         }
         uint64_t saved_mask = p->sig_mask;
         bool restore_mask = false;
@@ -2617,37 +2725,69 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             uint64_t or_m[MAX_FD / 64];
             uint64_t ow_m[MAX_FD / 64];
             uint64_t oe_m[MAX_FD / 64];
-            memset(or_m, 0, sizeof(or_m));
-            memset(ow_m, 0, sizeof(ow_m));
-            memset(oe_m, 0, sizeof(oe_m));
+            if (nwords > 0) {
+                size_t zbytes = (size_t)nwords * sizeof(uint64_t);
+                if (a1) memset(or_m, 0, zbytes);
+                if (a2) memset(ow_m, 0, zbytes);
+                if (a3) memset(oe_m, 0, zbytes);
+            }
             int ready = 0;
-            void *wait_chan = NULL;
-            int wait_cnt = 0;
+            void *wchans[MAX_POLL_WCHANS];
+            int wcnt = 0;
+            bool wait_overflow = false;
             uint64_t min_timer_rem = 0;
-            for (int fd = 0; fd < nfds; fd++) {
-                int w = fd / 64, b = fd % 64;
-                bool want_r = a1 && ((rmask[w] >> b) & 1ULL);
-                bool want_w = a2 && ((wmask[w] >> b) & 1ULL);
-                bool want_e = a3 && ((emask[w] >> b) & 1ULL);
-                if (!want_r && !want_w && !want_e) continue;
-                file_t *f = fd_get(p->fdt, fd);
-                if (!f) {
-                    if (restore_mask) p->sig_mask = saved_mask;
-                    return -EBADF;
-                }
-                bool fd_rdy = false;
-                if (want_r && file_ready_read(f))  { or_m[w] |= (1ULL << b); ready++; fd_rdy = true; }
-                if (want_w && file_ready_write(f)) { ow_m[w] |= (1ULL << b); ready++; fd_rdy = true; }
-                if (!fd_rdy && (want_r || want_w)) {
-                    void *ch = file_wait_channel(p, f, &min_timer_rem);
-                    if (ch) {
-                        if (!wait_chan) wait_chan = ch;
-                        wait_cnt++;
+            for (int w = 0; w < nwords; w++) {
+                uint64_t rw = a1 ? rmask[w] : 0;
+                uint64_t ww = a2 ? wmask[w] : 0;
+                uint64_t ew = a3 ? emask[w] : 0;
+                uint64_t active = rw | ww | ew;
+                while (active) {
+                    int b = fs_ctz64(active);
+                    uint64_t bit = 1ULL << b;
+                    active &= active - 1;
+                    int fd = (w << 6) + b;
+                    file_t *f = fd_get(p->fdt, fd);
+                    if (!f) {
+                        if (restore_mask) p->sig_mask = saved_mask;
+                        return -EBADF;
+                    }
+                    bool want_r = (rw & bit) != 0;
+                    bool want_w = (ww & bit) != 0;
+                    bool fd_rdy = false;
+                    if (want_r || want_w) {
+                        uint32_t pm = file_poll_mask(p, f);
+                        if (want_r && (pm & (POLLIN | POLLHUP | POLLERR))) {
+                            or_m[w] |= bit;
+                            ready++;
+                            fd_rdy = true;
+                        }
+                        if (want_w && (pm & (POLLOUT | POLLERR))) {
+                            ow_m[w] |= bit;
+                            ready++;
+                            fd_rdy = true;
+                        }
+                        if (!fd_rdy) {
+                            void *ch = file_wait_channel(p, f, &min_timer_rem);
+                            wait_add_chan(wchans, &wcnt, &wait_overflow, ch);
+                        }
                     }
                 }
             }
-            uint64_t now = arch_time_ns();
-            if (ready > 0 || (has_to && now >= deadline)) {
+            bool done = (ready > 0);
+            uint64_t now = 0;
+            if (!done && has_to) {
+                if (timeout_ns == 0) {
+                    done = true;
+                } else {
+                    now = arch_time_ns();
+                    if (!deadline_set) {
+                        deadline = now + timeout_ns;
+                        deadline_set = true;
+                    }
+                    if (now >= deadline) done = true;
+                }
+            }
+            if (done) {
                 if (a1 && mask_bytes && copy_to_user(a1, or_m, mask_bytes) < 0) {
                     if (restore_mask) p->sig_mask = saved_mask;
                     return -EFAULT;
@@ -2673,14 +2813,14 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             uint64_t sleep_ns;
             if (has_to) {
                 uint64_t rem = deadline - now;
-                sleep_ns = (wait_cnt <= 1) ? rem : MIN(rem, 1000000ULL);
+                sleep_ns = (!wait_overflow) ? rem : MIN(rem, 1000000ULL);
             } else {
-                sleep_ns = (wait_cnt == 1 && wait_chan) ? 0 : 1000000ULL;
+                sleep_ns = (!wait_overflow && wcnt > 0) ? 0 : 1000000ULL;
             }
             if (min_timer_rem > 0 && (sleep_ns == 0 || min_timer_rem < sleep_ns)) {
                 sleep_ns = min_timer_rem;
             }
-            sched_sleep(wait_chan, sleep_ns);
+            sched_sleep_multi(wchans, wcnt, sleep_ns);
         }
     }
 
@@ -2888,19 +3028,21 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
 
         bool has_to = false;
+        bool deadline_set = false;
+        uint64_t timeout_ns = 0;
         uint64_t deadline = 0;
         if (nr == SYS_epoll_pwait) {
             int32_t to_ms = (int32_t)a3;
             if (to_ms >= 0) {
                 has_to = true;
-                deadline = arch_time_ns() + (uint64_t)to_ms * 1000000ULL;
+                timeout_ns = (uint64_t)to_ms * 1000000ULL;
             }
         } else if (a3 != 0) {
             struct timespec ts;
             if (copy_from_user(&ts, a3, sizeof(ts)) < 0) return -EFAULT;
             if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
             has_to = true;
-            deadline = arch_time_ns() + (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            timeout_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
         }
 
         uint64_t saved_mask = p->sig_mask;
@@ -2916,8 +3058,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         kepoll_t *ep = epf->epoll;
         for (;;) {
             int nready = 0;
-            void *wait_chan = NULL;
-            int wait_cnt = 0;
+            void *wchans[MAX_POLL_WCHANS];
+            int wcnt = 0;
+            bool wait_overflow = false;
             uint64_t min_timer_rem = 0;
 
             for (int i = 0; i < MAX_EPOLL_ITEMS; i++) {
@@ -2949,10 +3092,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                     }
                 } else {
                     void *ch = file_wait_channel(p, tf, &min_timer_rem);
-                    if (ch) {
-                        if (!wait_chan) wait_chan = ch;
-                        wait_cnt++;
-                    }
+                    wait_add_chan(wchans, &wcnt, &wait_overflow, ch);
                 }
             }
 
@@ -2960,10 +3100,21 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 if (restore_mask) p->sig_mask = saved_mask;
                 return nready;
             }
-            uint64_t now = arch_time_ns();
-            if (has_to && now >= deadline) {
-                if (restore_mask) p->sig_mask = saved_mask;
-                return 0;
+            uint64_t now = 0;
+            if (has_to) {
+                if (timeout_ns == 0) {
+                    if (restore_mask) p->sig_mask = saved_mask;
+                    return 0;
+                }
+                now = arch_time_ns();
+                if (!deadline_set) {
+                    deadline = now + timeout_ns;
+                    deadline_set = true;
+                }
+                if (now >= deadline) {
+                    if (restore_mask) p->sig_mask = saved_mask;
+                    return 0;
+                }
             }
             if (proc_has_deliverable_signal(p)) {
                 if (restore_mask) {
@@ -2975,14 +3126,14 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             uint64_t sleep_ns;
             if (has_to) {
                 uint64_t rem = deadline - now;
-                sleep_ns = (wait_cnt <= 1) ? rem : MIN(rem, 1000000ULL);
+                sleep_ns = (!wait_overflow) ? rem : MIN(rem, 1000000ULL);
             } else {
-                sleep_ns = (wait_cnt == 1 && wait_chan) ? 0 : 1000000ULL;
+                sleep_ns = (!wait_overflow && wcnt > 0) ? 0 : 1000000ULL;
             }
             if (min_timer_rem > 0 && (sleep_ns == 0 || min_timer_rem < sleep_ns)) {
                 sleep_ns = min_timer_rem;
             }
-            sched_sleep(wait_chan, sleep_ns);
+            sched_sleep_multi(wchans, wcnt, sleep_ns);
         }
     }
 
@@ -3381,7 +3532,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             S_ISFIFO(f->vn->mode) || S_ISSOCK(f->vn->mode)) {
             return -EINVAL;
         }
-        if (f->vn->dev == 1) ext4_sync();
+        if (vnode_is_ext4(f->vn)) ext4_sync();
         return 0;
     }
 

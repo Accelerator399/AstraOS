@@ -1,5 +1,8 @@
 #include "string.h"
 
+/* Align bulk copy/fill routines so hot loops never straddle a 4 KiB page
+ * boundary (which breaks QEMU TCG direct TB chaining via goto_tb). */
+__attribute__((aligned(1024)))
 void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -90,6 +93,7 @@ void *memmove(void *dst, const void *src, size_t n) {
     return dst;
 }
 
+__attribute__((aligned(512)))
 void *memset(void *dst, int c, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     uint8_t b = (uint8_t)c;
@@ -103,11 +107,13 @@ void *memset(void *dst, int c, size_t n) {
         w |= w << 16;
         w |= w << 32;
         uint64_t *d8 = (uint64_t *)d;
-        while (n >= 64) {
-            d8[0] = w; d8[1] = w; d8[2] = w; d8[3] = w;
-            d8[4] = w; d8[5] = w; d8[6] = w; d8[7] = w;
-            d8 += 8;
-            n -= 64;
+        while (n >= 128) {
+            d8[0]  = w; d8[1]  = w; d8[2]  = w; d8[3]  = w;
+            d8[4]  = w; d8[5]  = w; d8[6]  = w; d8[7]  = w;
+            d8[8]  = w; d8[9]  = w; d8[10] = w; d8[11] = w;
+            d8[12] = w; d8[13] = w; d8[14] = w; d8[15] = w;
+            d8 += 16;
+            n -= 128;
         }
         while (n >= 8) {
             *d8++ = w;

@@ -320,6 +320,9 @@ size_t  procfs_dump_sysvipc_msg(char *buf, size_t cap);
 /* Loopback socket helpers */
 ssize_t ksocket_read(ksocket_t *s, void *buf, size_t len);
 ssize_t ksocket_write(ksocket_t *s, const void *buf, size_t len);
+ssize_t ksocket_read_user(ksocket_t *s, vaddr_t ubuf, size_t len);
+ssize_t ksocket_write_user(ksocket_t *s, vaddr_t ubuf, size_t len);
+bool    ksocket_is_dgram(ksocket_t *s);
 void    ksocket_close(ksocket_t *s);
 bool    ksocket_can_read(ksocket_t *s);
 bool    ksocket_can_write(ksocket_t *s);

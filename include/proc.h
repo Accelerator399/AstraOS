@@ -6,9 +6,10 @@
 #include "mm.h"
 #include "fs.h"
 
-#define MAX_PROCS     1280
-#define KSTACK_SIZE   (40 * 1024) /* 40 KiB kernel stack per task */
-#define NSIG          64
+#define MAX_PROCS      1280
+#define MAX_WAIT_CHANS 16
+#define KSTACK_SIZE    (40 * 1024) /* 40 KiB kernel stack per task */
+#define NSIG           64
 
 typedef enum proc_state {
     PROC_UNUSED = 0,
@@ -145,7 +146,9 @@ typedef struct proc {
     vaddr_t      set_child_tid;
     vaddr_t      robust_list_head;
     size_t       robust_list_len;
-    void        *wait_chan;       /* Sleep channel (futex addr, pipe, proc, etc.) */
+    void        *wait_chan;       /* Primary sleep channel (futex addr, pipe, proc, etc.) */
+    void        *wait_chans[MAX_WAIT_CHANS]; /* Extra sleep channels for poll/select/epoll */
+    uint8_t      wait_chan_cnt;   /* Active count in wait_chans[] */
     uint64_t     sleep_until_ns;  /* 0 = indefinite sleep */
     uint64_t     sleep_seq;       /* Monotonic sleep sequence for FIFO futex wakeup */
 
@@ -268,6 +271,7 @@ void    sched_enqueue(proc_t *p);
 void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
+void    sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns);
 void    sched_stop(void);
 void    sched_wake(void *chan);
 void    sched_wake_n(void *chan, int max_wake);
