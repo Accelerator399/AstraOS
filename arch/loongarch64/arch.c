@@ -123,6 +123,9 @@ uint64_t arch_time_ticks(void) {
 
 uint64_t arch_time_ns(void) {
     uint64_t dt = read_rdtime() - boot_ticks;
+    if (__builtin_expect(la_freq_hz == 100000000ULL, 1)) {
+        return dt * 10ULL;
+    }
     /* Avoid overflow: split seconds and remainder ticks */
     uint64_t sec = dt / la_freq_hz;
     uint64_t rem = dt % la_freq_hz;
@@ -132,6 +135,8 @@ uint64_t arch_time_ns(void) {
 static bool     g_rtc_cached = false;
 static uint64_t g_rtc_base_sec = 0;
 static uint64_t g_rtc_base_mono_ns = 0;
+static uint64_t g_rtc_cached_sec = 0;
+static uint64_t g_rtc_next_sec_ns = 0;
 
 uint64_t arch_rtc_epoch_sec(void) {
     if (!g_rtc_cached) {
@@ -157,11 +162,20 @@ uint64_t arch_rtc_epoch_sec(void) {
             uint64_t days = (uint64_t)(y * 365 + leaps + mdays[mon - 1] + (day - 1));
             g_rtc_base_sec = days * 86400ULL + (uint64_t)hour * 3600ULL + (uint64_t)min * 60ULL + (uint64_t)sec;
         }
+        g_rtc_cached_sec  = g_rtc_base_sec;
+        g_rtc_next_sec_ns = g_rtc_base_mono_ns + 1000000000ULL;
         g_rtc_cached = true;
+        return g_rtc_cached_sec;
     }
     uint64_t now_ns = arch_time_ns();
-    uint64_t elapsed_sec = (now_ns >= g_rtc_base_mono_ns) ? ((now_ns - g_rtc_base_mono_ns) / 1000000000ULL) : 0;
-    return g_rtc_base_sec + elapsed_sec;
+    if (now_ns < g_rtc_next_sec_ns) {
+        return g_rtc_cached_sec;
+    }
+    uint64_t elapsed = (now_ns >= g_rtc_base_mono_ns) ? (now_ns - g_rtc_base_mono_ns) : 0;
+    uint64_t elapsed_sec = elapsed / 1000000000ULL;
+    g_rtc_cached_sec  = g_rtc_base_sec + elapsed_sec;
+    g_rtc_next_sec_ns = g_rtc_base_mono_ns + (elapsed_sec + 1ULL) * 1000000000ULL;
+    return g_rtc_cached_sec;
 }
 
 void arch_timer_set_next(uint64_t delta_ns) {
@@ -350,6 +364,28 @@ vaddr_t arch_mmu_next_mapped(paddr_t root_pa, vaddr_t va, vaddr_t end) {
         uint64_t i0 = (va >> 12) & 0x1FF;
         while (i0 < 512 && va < end) {
             if (pt0[i0] & LA_PTE_P) return va;
+            i0++;
+            va += PAGE_SIZE;
+        }
+    }
+    return end;
+}
+
+vaddr_t arch_mmu_check_user_range(paddr_t root_pa, vaddr_t start, vaddr_t end, bool need_write) {
+    uint64_t mask = need_write ? (LA_PTE_P | LA_PTE_D) : (LA_PTE_P | LA_PTE_NR);
+    uint64_t want = need_write ? (LA_PTE_P | LA_PTE_D) : LA_PTE_P;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    vaddr_t va = start;
+    while (va < end) {
+        uint64_t e2 = pt2[(va >> 30) & 0x1FF];
+        if (!e2) return va;
+        uint64_t *pt1 = (uint64_t *)pa_to_va((paddr_t)e2);
+        uint64_t e1 = pt1[(va >> 21) & 0x1FF];
+        if (!e1) return va;
+        uint64_t *pt0 = (uint64_t *)pa_to_va((paddr_t)e1);
+        uint64_t i0 = (va >> 12) & 0x1FF;
+        while (i0 < 512 && va < end) {
+            if ((pt0[i0] & mask) != want) return va;
             i0++;
             va += PAGE_SIZE;
         }

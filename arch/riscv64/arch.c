@@ -102,6 +102,8 @@ uint64_t arch_time_ns(void) {
 static bool     g_rtc_cached = false;
 static uint64_t g_rtc_base_wall_ns = 0;
 static uint64_t g_rtc_base_mono_ns = 0;
+static uint64_t g_rtc_cached_sec = 0;
+static uint64_t g_rtc_next_sec_ns = 0;
 
 uint64_t arch_rtc_epoch_sec(void) {
     if (!g_rtc_cached) {
@@ -110,11 +112,20 @@ uint64_t arch_rtc_epoch_sec(void) {
         uint32_t hi = rtc[1];
         g_rtc_base_wall_ns = ((uint64_t)hi << 32) | lo;
         g_rtc_base_mono_ns = arch_time_ns();
+        g_rtc_cached_sec   = g_rtc_base_wall_ns / 1000000000ULL;
+        g_rtc_next_sec_ns  = g_rtc_base_mono_ns + (1000000000ULL - (g_rtc_base_wall_ns % 1000000000ULL));
         g_rtc_cached = true;
+        return g_rtc_cached_sec;
     }
     uint64_t now_ns = arch_time_ns();
+    if (now_ns < g_rtc_next_sec_ns) {
+        return g_rtc_cached_sec;
+    }
     uint64_t elapsed = (now_ns >= g_rtc_base_mono_ns) ? (now_ns - g_rtc_base_mono_ns) : 0;
-    return (g_rtc_base_wall_ns + elapsed) / 1000000000ULL;
+    uint64_t total = g_rtc_base_wall_ns + elapsed;
+    g_rtc_cached_sec  = total / 1000000000ULL;
+    g_rtc_next_sec_ns = now_ns + (1000000000ULL - (total % 1000000000ULL));
+    return g_rtc_cached_sec;
 }
 
 void arch_timer_set_next(uint64_t delta_ns) {
@@ -314,6 +325,27 @@ vaddr_t arch_mmu_next_mapped(paddr_t root_pa, vaddr_t va, vaddr_t end) {
         uint64_t i0 = (va >> 12) & 0x1FF;
         while (i0 < 512 && va < end) {
             if (pt0[i0] & (RV_PTE_V | RV_PTE_PROTNONE)) return va;
+            i0++;
+            va += PAGE_SIZE;
+        }
+    }
+    return end;
+}
+
+vaddr_t arch_mmu_check_user_range(paddr_t root_pa, vaddr_t start, vaddr_t end, bool need_write) {
+    uint64_t req = RV_PTE_V | (need_write ? RV_PTE_W : RV_PTE_R);
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    vaddr_t va = start;
+    while (va < end) {
+        uint64_t e2 = pt2[(va >> 30) & 0x1FF];
+        if (!(e2 & RV_PTE_V) || (e2 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) return va;
+        uint64_t *pt1 = (uint64_t *)pa_to_va(((e2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t e1 = pt1[(va >> 21) & 0x1FF];
+        if (!(e1 & RV_PTE_V) || (e1 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) return va;
+        uint64_t *pt0 = (uint64_t *)pa_to_va(((e1 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i0 = (va >> 12) & 0x1FF;
+        while (i0 < 512 && va < end) {
+            if ((pt0[i0] & req) != req) return va;
             i0++;
             va += PAGE_SIZE;
         }

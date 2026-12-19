@@ -331,10 +331,11 @@ static void ro_cache_insert(vnode_t *vn, off_t foff, paddr_t pa, bool is_exec) {
     e->ino      = vn->ino;
     e->file_off = foff;
     e->pa       = pa;
+    vn->ro_cached = true;
 }
 
 void mm_invalidate_vnode_cache(struct vnode *vn) {
-    if (!vn || g_ro_cache_count == 0) return;
+    if (!vn || !vn->ro_cached || g_ro_cache_count == 0) return;
     if (vn->dev != 1 && !vnode_is_tmpfs(vn)) return;
     dev_t dk = ro_cache_dev_key(vn);
     for (uint32_t s = 0; s < RO_CACHE_SETS; s++) {
@@ -349,10 +350,11 @@ void mm_invalidate_vnode_cache(struct vnode *vn) {
             }
         }
     }
+    vn->ro_cached = false;
 }
 
 void mm_invalidate_vnode_range(struct vnode *vn, off_t off, size_t len) {
-    if (!vn || len == 0 || g_ro_cache_count == 0) return;
+    if (!vn || !vn->ro_cached || len == 0 || g_ro_cache_count == 0) return;
     if (vn->dev != 1 && !vnode_is_tmpfs(vn)) return;
     if (len > 64ULL * PAGE_SIZE) {
         mm_invalidate_vnode_cache(vn);
@@ -989,12 +991,12 @@ int mm_ensure_user_readable(mm_struct_t *mm, vaddr_t va, size_t len) {
     }
     vaddr_t p = PAGE_ALIGN_DOWN(va);
     vaddr_t end = PAGE_ALIGN_UP(va + len);
-    for (; p < end; p += PAGE_SIZE) {
-        pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, p, false);
-        if (!pte || !arch_pte_is_valid(*pte) || !(arch_pte_to_flags(*pte) & PTE_FLAG_R)) {
-            int rc = mm_handle_fault(mm, p, false, false);
-            if (rc < 0) return -EFAULT;
-        }
+    while (p < end) {
+        p = arch_mmu_check_user_range(mm->pgtbl_pa, p, end, false);
+        if (p >= end) break;
+        int rc = mm_handle_fault(mm, p, false, false);
+        if (rc < 0) return -EFAULT;
+        p += PAGE_SIZE;
     }
     return 0;
 }
@@ -1006,12 +1008,12 @@ int mm_ensure_user_writable(mm_struct_t *mm, vaddr_t va, size_t len) {
     }
     vaddr_t p = PAGE_ALIGN_DOWN(va);
     vaddr_t end = PAGE_ALIGN_UP(va + len);
-    for (; p < end; p += PAGE_SIZE) {
-        pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, p, false);
-        if (!pte || !arch_pte_is_valid(*pte) || !(arch_pte_to_flags(*pte) & PTE_FLAG_W)) {
-            int rc = mm_handle_fault(mm, p, true, false);
-            if (rc < 0) return -EFAULT;
-        }
+    while (p < end) {
+        p = arch_mmu_check_user_range(mm->pgtbl_pa, p, end, true);
+        if (p >= end) break;
+        int rc = mm_handle_fault(mm, p, true, false);
+        if (rc < 0) return -EFAULT;
+        p += PAGE_SIZE;
     }
     return 0;
 }

@@ -28,6 +28,8 @@ typedef struct bcache_buf {
 void          bcache_init(size_t num_buffers);
 bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no);
 bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no);
+bcache_buf_t *bcache_get_overwrite(blk_dev_t *dev, uint64_t block_no);
+void          bcache_discard(blk_dev_t *dev, uint64_t block_no);
 void          bcache_mark_dirty(bcache_buf_t *buf);
 void          bcache_put(bcache_buf_t *buf);
 void          bcache_sync_all(void);

@@ -677,9 +677,18 @@ static int copy_validate_iovs_ex(vaddr_t uiov, int iovcnt,
     return 0;
 }
 
+static inline bool file_is_ext4_fast(const file_t *f) {
+    return f->type == FILE_TYPE_VNODE && f->vn &&
+           vnode_is_ext4(f->vn) && S_ISREG(f->vn->mode) &&
+           !f->is_memfd && f->vn->shared_map_pages == 0;
+}
+
 static __attribute__((noinline)) int64_t do_sys_read(file_t *f, vaddr_t ubuf, size_t len) {
     if (f->type == FILE_TYPE_PIPE) {
         return pipe_read_user(f, ubuf, len);
+    }
+    if (file_is_ext4_fast(f)) {
+        return file_ext4_read_user(f, ubuf, len);
     }
     uint8_t stack_buf[4096];
     size_t cap = 0;
@@ -709,6 +718,9 @@ static __attribute__((noinline)) int64_t do_sys_read(file_t *f, vaddr_t ubuf, si
 static __attribute__((noinline)) int64_t do_sys_write(file_t *f, vaddr_t ubuf, size_t len) {
     if (f->type == FILE_TYPE_PIPE) {
         return pipe_write_user(f, ubuf, len);
+    }
+    if (file_is_ext4_fast(f)) {
+        return file_ext4_write_user(f, ubuf, len);
     }
     uint8_t stack_buf[4096];
     size_t cap = 0;
@@ -743,6 +755,29 @@ static __attribute__((noinline)) int64_t do_sys_readv_writev(file_t *f, bool is_
     if (iovcnt == 0 || max_len == 0) {
         if (iovs && iovs != stack_iovs) kfree(iovs);
         return 0;
+    }
+
+    if (file_is_ext4_fast(f)) {
+        ssize_t total = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            size_t rem = iovs[i].iov_len;
+            vaddr_t uptr = iovs[i].iov_base;
+            if (rem == 0) continue;
+            if (uptr == 0 || uptr >= USER_VA_MAX) {
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : -EFAULT;
+            }
+            ssize_t r = is_rd ? file_ext4_read_user(f, uptr, rem)
+                              : file_ext4_write_user(f, uptr, rem);
+            if (r < 0) {
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : r;
+            }
+            total += r;
+            if ((size_t)r < rem) break;
+        }
+        if (iovs != stack_iovs) kfree(iovs);
+        return total;
     }
 
     uint8_t stack_buf[4096];
@@ -802,6 +837,10 @@ static __attribute__((noinline)) int64_t do_sys_readv_writev(file_t *f, bool is_
 }
 
 static __attribute__((noinline)) int64_t do_sys_pread_pwrite(file_t *f, bool is_rd, vaddr_t ubuf, size_t len, off_t off) {
+    if (file_is_ext4_fast(f)) {
+        return is_rd ? ext4_read_user(f->vn, ubuf, len, off)
+                     : ext4_write_user(f->vn, ubuf, len, off);
+    }
     uint8_t stack_buf[4096];
     size_t cap = 0;
     uint8_t *kbuf = io_buf_acquire(len, stack_buf, sizeof(stack_buf), &cap);
@@ -855,6 +894,38 @@ static __attribute__((noinline)) int64_t do_sys_preadv_pwritev(file_t *f, bool i
     if (iovcnt == 0 || max_len == 0) {
         if (iovs && iovs != stack_iovs) kfree(iovs);
         return 0;
+    }
+
+    if (file_is_ext4_fast(f)) {
+        ssize_t total = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            size_t rem = iovs[i].iov_len;
+            vaddr_t uptr = iovs[i].iov_base;
+            if (rem == 0) continue;
+            if (uptr == 0 || uptr >= USER_VA_MAX) {
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : -EFAULT;
+            }
+            ssize_t r;
+            if (use_cur_off) {
+                r = is_rd ? file_ext4_read_user(f, uptr, rem)
+                          : file_ext4_write_user(f, uptr, rem);
+            } else if (is_rd) {
+                r = ext4_read_user(f->vn, uptr, rem, off + total);
+            } else {
+                off_t woff = (is_v2 && (rwf & 0x10U /* RWF_APPEND */))
+                             ? f->vn->size : (off + total);
+                r = ext4_write_user(f->vn, uptr, rem, woff);
+            }
+            if (r < 0) {
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : r;
+            }
+            total += r;
+            if ((size_t)r < rem) break;
+        }
+        if (iovs != stack_iovs) kfree(iovs);
+        return total;
     }
 
     uint8_t stack_buf[4096];

@@ -390,7 +390,7 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     arch_init_timer();
 
     /* 3. Initialize Block Cache & VirtIO-blk Driver */
-    bcache_init(2048); /* 8 MiB Adaptive LRU-2 Block Cache */
+    bcache_init(16384); /* 64 MiB Adaptive LRU-2 Block Cache */
     if (arch_blk_init() < 0) {
         kpanic("No VirtIO block device found!");
     }

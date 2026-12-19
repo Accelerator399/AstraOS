@@ -1,4 +1,5 @@
 #include "fs.h"
+#include "ext4.h"
 #include "mm.h"
 #include "proc.h"
 #include "arch.h"
@@ -1059,6 +1060,52 @@ ssize_t file_write(file_t *f, const void *buf, size_t len) {
         mm_notify_vnode_write(f->vn, buf, (size_t)n, woff);
         f->offset += n;
         if (g_inotify_active > 0) inotify_emit_path(f->path, f->vn, IN_MODIFY);
+    }
+    return n;
+}
+
+ssize_t file_ext4_read_user(file_t *f, vaddr_t ubuf, size_t len) {
+    if (!f || !f->vn) return -EBADF;
+    if (S_ISDIR(f->vn->mode)) return -EISDIR;
+    if (__builtin_expect(f->vn->shared_map_pages > 0, 0)) mm_sync_vnode(f->vn);
+    ssize_t n = ext4_read_user(f->vn, ubuf, len, f->offset);
+    if (n >= 0 && len > 0) {
+        uint64_t mf = 0;
+        if (f->path[0]) {
+            if (__builtin_expect(f->mount_gen != g_mount_gen, 0)) {
+                f->mount_flags = vfs_path_mount_flags(f->path);
+                f->mount_gen = g_mount_gen;
+            }
+            mf = f->mount_flags;
+        }
+        if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
+            if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
+                f->vn->atime = (int64_t)arch_rtc_epoch_sec();
+            }
+        }
+    }
+    if (n > 0) {
+        f->offset += n;
+        if (__builtin_expect(g_inotify_active > 0, 0)) {
+            inotify_emit_path(f->path, f->vn, IN_ACCESS);
+        }
+    }
+    return n;
+}
+
+ssize_t file_ext4_write_user(file_t *f, vaddr_t ubuf, size_t len) {
+    if (!f || !f->vn) return -EBADF;
+    if (S_ISDIR(f->vn->mode)) return -EISDIR;
+    if (f->flags & O_APPEND) {
+        f->offset = f->vn->size;
+    }
+    off_t woff = f->offset;
+    ssize_t n = ext4_write_user(f->vn, ubuf, len, woff);
+    if (n > 0) {
+        f->offset += n;
+        if (__builtin_expect(g_inotify_active > 0, 0)) {
+            inotify_emit_path(f->path, f->vn, IN_MODIFY);
+        }
     }
     return n;
 }

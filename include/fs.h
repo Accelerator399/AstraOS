@@ -190,6 +190,7 @@ typedef struct vnode {
     struct file       *lease_file;
     uint32_t           fs_flags;    /* FS_IOC_GETFLAGS / FS_IOC_SETFLAGS */
     uint32_t           shared_map_pages; /* Active entries in VMM shared-page cache */
+    bool               ro_cached;        /* Has/had pages inserted into RO page cache */
     bool               tmpfs_shared_mapped; /* Disables RO page cache once MAP_SHARED */
     bool               no_link;     /* O_TMPFILE | O_EXCL: cannot be linked */
 } vnode_t;
@@ -320,6 +321,8 @@ void        file_ref(file_t *f);
 void        file_unref(file_t *f);
 ssize_t     file_read(file_t *f, void *buf, size_t len);
 ssize_t     file_write(file_t *f, const void *buf, size_t len);
+ssize_t     file_ext4_read_user(file_t *f, vaddr_t ubuf, size_t len);
+ssize_t     file_ext4_write_user(file_t *f, vaddr_t ubuf, size_t len);
 
 fd_table_t *fd_table_create(void);
 fd_table_t *fd_table_clone(fd_table_t *src);

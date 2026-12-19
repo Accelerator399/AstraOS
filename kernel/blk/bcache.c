@@ -38,7 +38,7 @@ int blk_write(blk_dev_t *dev, uint64_t lba, uint32_t count, const void *buf) {
     return dev->write_sectors(dev, lba, count, buf);
 }
 
-#define BCACHE_HASH_BUCKETS 512
+#define BCACHE_HASH_BUCKETS 4096
 
 typedef struct lru_list {
     bcache_buf_t *head; /* MRU */
@@ -52,6 +52,7 @@ static size_t        pool_size = 0;
 static size_t        protected_limit = 0;
 static lru_list_t    tier_list[2]; /* 0 = probation, 1 = protected */
 static bool          prefetch_enabled = true;
+static bcache_buf_t *last_hit_buf = NULL;
 
 /* Sequential stream detector */
 static blk_dev_t *last_miss_dev = NULL;
@@ -59,7 +60,7 @@ static uint64_t   last_miss_blk = 0;
 static uint32_t   seq_streak    = 0;
 
 static inline uint32_t hash_blk(uint64_t block_no) {
-    return (uint32_t)((block_no * 2654435761ULL) >> 23) & (BCACHE_HASH_BUCKETS - 1);
+    return (uint32_t)((block_no * 11400714819323198485ULL) >> 52);
 }
 
 static void lru_remove(bcache_buf_t *b) {
@@ -80,6 +81,17 @@ static void lru_push_head(bcache_buf_t *b, uint8_t tier) {
     if (l->head) l->head->lru_prev = b;
     else l->tail = b;
     l->head = b;
+    l->count++;
+}
+
+static void lru_push_tail(bcache_buf_t *b, uint8_t tier) {
+    lru_list_t *l = &tier_list[tier];
+    b->tier = tier;
+    b->lru_next = NULL;
+    b->lru_prev = l->tail;
+    if (l->tail) l->tail->lru_next = b;
+    else l->head = b;
+    l->tail = b;
     l->count++;
 }
 
@@ -135,6 +147,7 @@ static bcache_buf_t *evict_victim(void) {
     for (int t = 0; t < 2; t++) {
         for (bcache_buf_t *b = tier_list[t].tail; b; b = b->lru_prev) {
             if (b->refcount == 0) {
+                if (b == last_hit_buf) last_hit_buf = NULL;
                 flush_buf(b);
                 hash_remove(b);
                 lru_remove(b);
@@ -152,6 +165,7 @@ static bcache_buf_t *evict_victim(void) {
 void bcache_init(size_t num_buffers) {
     pool_size = num_buffers;
     protected_limit = (num_buffers * 3) / 4;
+    last_hit_buf = NULL;
     memset(hash_table, 0, sizeof(hash_table));
     memset(tier_list, 0, sizeof(tier_list));
 
@@ -192,20 +206,25 @@ static bcache_buf_t *bcache_load_one(blk_dev_t *dev, uint64_t block_no, bool is_
 }
 
 bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no) {
-    bcache_buf_t *b = hash_lookup(dev, block_no);
+    bcache_buf_t *b = last_hit_buf;
+    if (!b || !b->valid || b->dev != dev || b->block_no != block_no) {
+        b = hash_lookup(dev, block_no);
+    }
     if (b) {
+        last_hit_buf = b;
         g_stats.bcache_hits++;
-        if (b->prefetched) {
+        if (__builtin_expect(b->prefetched, 0)) {
             b->prefetched = false;
             g_stats.bcache_prefetch_hits++;
         }
         b->refcount++;
         b->access_cnt++;
-        lru_remove(b);
         if (b->tier == 0 && b->access_cnt >= 2) {
+            lru_remove(b);
             lru_push_head(b, 1);
             demote_if_needed();
-        } else {
+        } else if (tier_list[b->tier].head != b) {
+            lru_remove(b);
             lru_push_head(b, b->tier);
         }
         return b;
@@ -215,6 +234,7 @@ bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no) {
     b = bcache_load_one(dev, block_no, false);
     if (!b) return NULL;
     b->refcount = 1;
+    last_hit_buf = b;
 
     /* Adaptive sequential read-ahead prefetch */
     if (prefetch_enabled) {
@@ -243,9 +263,18 @@ bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no) {
 }
 
 bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no) {
-    bcache_buf_t *b = hash_lookup(dev, block_no);
+    bcache_buf_t *b = last_hit_buf;
+    if (!b || !b->valid || b->dev != dev || b->block_no != block_no) {
+        b = hash_lookup(dev, block_no);
+    }
     if (b) {
+        last_hit_buf = b;
         b->refcount++;
+        b->access_cnt++;
+        if (tier_list[b->tier].head != b) {
+            lru_remove(b);
+            lru_push_head(b, b->tier);
+        }
         memset(b->data, 0, BCACHE_BLOCK_SIZE);
         b->dirty = true;
         return b;
@@ -261,7 +290,62 @@ bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no) {
     memset(b->data, 0, BCACHE_BLOCK_SIZE);
     hash_insert(b);
     lru_push_head(b, 0);
+    last_hit_buf = b;
     return b;
+}
+
+bcache_buf_t *bcache_get_overwrite(blk_dev_t *dev, uint64_t block_no) {
+    bcache_buf_t *b = last_hit_buf;
+    if (!b || !b->valid || b->dev != dev || b->block_no != block_no) {
+        b = hash_lookup(dev, block_no);
+    }
+    if (b) {
+        last_hit_buf = b;
+        g_stats.bcache_hits++;
+        if (__builtin_expect(b->prefetched, 0)) {
+            b->prefetched = false;
+        }
+        b->refcount++;
+        b->access_cnt++;
+        b->dirty = true;
+        if (b->tier == 0 && b->access_cnt >= 2) {
+            lru_remove(b);
+            lru_push_head(b, 1);
+            demote_if_needed();
+        } else if (tier_list[b->tier].head != b) {
+            lru_remove(b);
+            lru_push_head(b, b->tier);
+        }
+        return b;
+    }
+    b = evict_victim();
+    b->dev = dev;
+    b->block_no = block_no;
+    b->valid = true;
+    b->dirty = true;
+    b->prefetched = false;
+    b->access_cnt = 1;
+    b->refcount = 1;
+    hash_insert(b);
+    lru_push_head(b, 0);
+    last_hit_buf = b;
+    return b;
+}
+
+void bcache_discard(blk_dev_t *dev, uint64_t block_no) {
+    bcache_buf_t *b = last_hit_buf;
+    if (!b || !b->valid || b->dev != dev || b->block_no != block_no) {
+        b = hash_lookup(dev, block_no);
+    }
+    if (!b || b->refcount > 0) return;
+    if (b == last_hit_buf) last_hit_buf = NULL;
+    hash_remove(b);
+    lru_remove(b);
+    b->valid = false;
+    b->dirty = false;
+    b->prefetched = false;
+    b->access_cnt = 0;
+    lru_push_tail(b, 0);
 }
 
 void bcache_mark_dirty(bcache_buf_t *buf) {
