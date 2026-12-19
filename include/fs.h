@@ -63,7 +63,7 @@
 #define SEEK_CUR 1
 #define SEEK_END 2
 
-#define MAX_PATH 512
+#define MAX_PATH 1024
 #define MAX_NAME 255
 #define MAX_FD   512
 
@@ -160,6 +160,8 @@ typedef struct vnode_ops {
     int     (*symlink)(struct vnode *dir, const char *name, const char *target);
     int     (*rename)(struct vnode *old_dir, const char *old_name,
                       struct vnode *new_dir, const char *new_name);
+    int     (*rename_exchange)(struct vnode *old_dir, const char *old_name,
+                               struct vnode *new_dir, const char *new_name);
     int     (*readdir)(struct vnode *dir, off_t *off, char *name_out, size_t name_max,
                        ino_t *ino_out, uint8_t *type_out);
     int     (*readlink)(struct vnode *vn, char *buf, size_t max_len);
@@ -187,6 +189,7 @@ typedef struct vnode {
     uint8_t            lease_state; /* 0=none(F_UNLCK), 1=F_RDLCK, 2=F_WRLCK */
     struct file       *lease_file;
     uint32_t           fs_flags;    /* FS_IOC_GETFLAGS / FS_IOC_SETFLAGS */
+    bool               no_link;     /* O_TMPFILE | O_EXCL: cannot be linked */
 } vnode_t;
 
 #define FILE_TYPE_VNODE    0
@@ -296,8 +299,11 @@ const char *vfs_path_fstype(const char *path);
 bool        vfs_is_mounted_path(const char *path);
 int         vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
                             vnode_t **out_vn, char *resolved_path);
+int         vfs_lookup_path_ex(const char *cwd, const char *path, bool follow_last,
+                               bool use_real_id, vnode_t **out_vn, char *resolved_path);
 int         vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last,
                                      vnode_t **out_vn, char *resolved_path);
+int         vfs_check_perm(vnode_t *vn, int want_rwx, bool use_real_id);
 int         vfs_lookup_parent(const char *cwd, const char *path,
                               vnode_t **out_dir, char *leaf_name, char *resolved_dir);
 int         vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz);
@@ -372,6 +378,7 @@ vnode_t    *procfs_create_root(void);
 pid_t       procfs_vnode_pid(vnode_t *vn);
 uint64_t    procfs_vnode_pid_gen(vnode_t *vn);
 bool        procfs_is_magic_ns(vnode_t *vn);
+vnode_t    *procfs_magic_fd_vnode(vnode_t *vn);
 vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_root_dev(dev_t dev);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);

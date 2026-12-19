@@ -43,6 +43,9 @@
 #define SHMMAX        33554432UL /* 32 MiB */
 #define SHMALL        8192UL     /* pages */
 #define SHMMNI        64
+#define SHM_HUGETLB   04000
+
+size_t g_shmmax = SHMMAX;
 #define SHMSEG        64
 
 /* SEM constants */
@@ -297,7 +300,10 @@ static int64_t do_shmget(int32_t key, size_t size, int flags) {
         if (!(flags & IPC_CREAT)) return -ENOENT;
     }
 
-    if (size < SHMMIN || size > SHMMAX) return -EINVAL;
+    if (size < SHMMIN || size > g_shmmax) return -EINVAL;
+    if (flags & SHM_HUGETLB) {
+        return -EINVAL;
+    }
     size_t npages = PAGE_ALIGN_UP(size) >> PAGE_SHIFT;
     if (npages == 0 || shm_total_pages() + npages > SHMALL) return -ENOSPC;
 
@@ -489,7 +495,7 @@ static int64_t do_shmctl(int32_t shmid, int cmd, vaddr_t buf) {
     if (cmd == IPC_INFO) {
         struct linux_shminfo64 info;
         memset(&info, 0, sizeof(info));
-        info.shmmax = SHMMAX;
+        info.shmmax = g_shmmax;
         info.shmmin = SHMMIN;
         info.shmmni = SHMMNI;
         info.shmseg = SHMSEG;

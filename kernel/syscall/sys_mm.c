@@ -82,7 +82,9 @@ static int mm_populate_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
         if (!v || v->prot == 0) continue;
         pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, va, false);
         if (!pte || !arch_pte_is_valid(*pte)) {
-            int rc = mm_handle_fault(mm, va, false, false);
+            bool is_w = !(v->prot & VMA_PROT_READ) && ((v->prot & VMA_PROT_WRITE) != 0);
+            bool is_x = !(v->prot & (VMA_PROT_READ | VMA_PROT_WRITE)) && ((v->prot & VMA_PROT_EXEC) != 0);
+            int rc = mm_handle_fault(mm, va, is_w, is_x);
             if (rc == -ENOMEM) return -ENOMEM;
         }
     }
@@ -354,7 +356,7 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                     tail_v->end = grow_end;
                 } else {
                     int rc = mm_add_vma(mm, grow_start, grow_end, old_v->prot, old_v->flags,
-                                        old_v->vn, old_v->vn ? old_v->file_off + (off_t)old_len : 0, 0);
+                                        old_v->vn, old_v->vn ? old_v->file_off + (off_t)(grow_start - old_v->start) : 0, 0);
                     if (rc < 0) return rc;
                 }
                 if (old_v->flags & VMA_LOCKED) mm_recount_locked(mm);
@@ -373,13 +375,15 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         uint32_t saved_prot  = old_v->prot;
         uint32_t saved_flags = old_v->flags;
         vnode_t *saved_vn    = old_v->vn;
-        off_t    saved_off   = old_v->file_off;
+        off_t    saved_off   = old_v->vn ? (old_v->file_off + (off_t)(old_addr - old_v->start)) : 0;
         if (saved_vn) vnode_ref(saved_vn);
 
         int rc = mm_add_vma(mm, new_addr, new_addr + new_len, saved_prot, saved_flags,
                             saved_vn, saved_off, 0);
-        if (saved_vn) vnode_unref(saved_vn);
-        if (rc < 0) return rc;
+        if (rc < 0) {
+            if (saved_vn) vnode_unref(saved_vn);
+            return rc;
+        }
 
         size_t copy_len = MIN(old_len, new_len);
         for (size_t off = 0; off < copy_len; off += PAGE_SIZE) {
@@ -388,9 +392,13 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 paddr_t pa = arch_pte_to_pa(*spte);
                 uint32_t f = arch_pte_to_flags(*spte);
                 pmm_ref_inc(pa);
+                if (saved_vn && (saved_flags & VMA_MAP_SHARED) && S_ISREG(saved_vn->mode)) {
+                    mm_shared_file_page_inc(saved_vn, saved_off + (off_t)off, pa);
+                }
                 arch_mmu_map(mm->pgtbl_pa, new_addr + off, pa, f);
             }
         }
+        if (saved_vn) vnode_unref(saved_vn);
         mm_remove_range(mm, old_addr, old_addr + old_len);
         mm_recount_locked(mm);
         arch_tlb_flush_all();
@@ -558,6 +566,41 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             v->flags &= ~VMA_LOCKED;
         }
         mm->locked_pages = 0;
+        return 0;
+    }
+
+    case SYS_remap_file_pages: {
+        if (!mm) return -EINVAL;
+        vaddr_t addr = a0;
+        size_t size  = (size_t)a1;
+        uint32_t prot = (uint32_t)a2;
+        uint64_t pgoff = a3;
+        uint32_t flags = (uint32_t)a4;
+        if (prot != 0) return -EINVAL;
+        /* Allow MAP_SHARED, MAP_NONBLOCK (0x10000), MAP_POPULATE (0x08000), MAP_LOCKED (0x02000) */
+        if (flags & ~(uint32_t)(VMA_MAP_SHARED | 0x10000U | 0x08000U | 0x02000U)) return -EINVAL;
+        if ((addr & (PAGE_SIZE - 1)) != 0 || (size & (PAGE_SIZE - 1)) != 0) return -EINVAL;
+        if (size == 0) return -EINVAL;
+        if (addr + size <= addr || addr + size > USER_VA_MAX) return -EINVAL;
+        if (pgoff > ((uint64_t)0x7FFFFFFFFFFFFFFFULL >> PAGE_SHIFT)) return -EINVAL;
+
+        vma_t *first = mm_find_vma(mm, addr);
+        if (!first || !(first->flags & VMA_MAP_SHARED) || !first->vn) return -EINVAL;
+        vnode_t *vn = first->vn;
+        uint32_t saved_prot  = first->prot;
+        uint32_t saved_flags = first->flags;
+        for (vaddr_t cur = addr; cur < addr + size; ) {
+            vma_t *v = mm_find_vma(mm, cur);
+            if (!v || !(v->flags & VMA_MAP_SHARED) || v->vn != vn) return -EINVAL;
+            cur = MIN(v->end, addr + size);
+        }
+        vnode_ref(vn);
+        int rc = mm_add_vma(mm, addr, addr + size, saved_prot, saved_flags,
+                            vn, (off_t)(pgoff << PAGE_SHIFT), 0);
+        vnode_unref(vn);
+        if (rc < 0) return rc;
+        mm_recount_locked(mm);
+        arch_tlb_flush_all();
         return 0;
     }
 

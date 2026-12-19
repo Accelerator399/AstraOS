@@ -2190,6 +2190,8 @@ static int64_t do_ptrace(int64_t request, pid_t pid, uint64_t addr, uint64_t dat
     if (request == PTRACE_TRACEME) {
         if (cur->tracer_pid != 0) return -EPERM;
         cur->tracer_pid = cur->ppid;
+        proc_t *par = proc_find(cur->ppid);
+        if (par) par->has_tracees = true;
         cur->ptrace_opts = 0;
         cur->ptrace_syscall_stop = false;
         cur->ptrace_in_syscall = false;
@@ -2207,6 +2209,7 @@ static int64_t do_ptrace(int64_t request, pid_t pid, uint64_t addr, uint64_t dat
         int prc = ptrace_check_perm(cur, t);
         if (prc < 0) return prc;
         t->tracer_pid = cur->pid;
+        cur->has_tracees = true;
         t->ptrace_opts = (request == PTRACE_SEIZE) ? (uint32_t)data : 0;
         t->ptrace_syscall_stop = false;
         t->ptrace_in_syscall = false;

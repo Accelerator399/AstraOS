@@ -6,8 +6,8 @@
 #include "mm.h"
 #include "fs.h"
 
-#define MAX_PROCS     512
-#define KSTACK_SIZE   (24 * 1024) /* 24 KiB kernel stack per task */
+#define MAX_PROCS     1280
+#define KSTACK_SIZE   (40 * 1024) /* 40 KiB kernel stack per task */
 #define NSIG          64
 
 typedef enum proc_state {
@@ -147,6 +147,7 @@ typedef struct proc {
     size_t       robust_list_len;
     void        *wait_chan;       /* Sleep channel (futex addr, pipe, proc, etc.) */
     uint64_t     sleep_until_ns;  /* 0 = indefinite sleep */
+    uint64_t     sleep_seq;       /* Monotonic sleep sequence for FIFO futex wakeup */
 
     /* Credentials & personality */
     uid_t        uid, euid, suid, fsuid;
@@ -158,6 +159,11 @@ typedef struct proc {
     uint64_t     cap_inheritable;
     uint64_t     proc_gen;
     bool         has_ctty;
+    bool         has_execed;
+    bool         has_children;
+    bool         has_threads;
+    bool         has_tracees;
+    bool         sleep_timed_out;
     uint32_t     personality;
     int          oom_score_adj;
     int          pdeath_sig;
@@ -260,6 +266,8 @@ void    sched_sleep(void *chan, uint64_t timeout_ns);
 void    sched_stop(void);
 void    sched_wake(void *chan);
 void    sched_wake_n(void *chan, int max_wake);
+int     sched_futex_wake(void *chan, int max_wake);
+int     sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req);
 void    sched_tick(uint64_t now_ns);
 void    sched_rearm_now(void);
 void    sched_run(void) __attribute__((noreturn));

@@ -114,8 +114,10 @@
 #define MSG_MORE       0x8000U
 #define MSG_WAITFORONE 0x10000U
 
+#define SIOCATMARK     0x8905U
 #define SIOCGIFCONF    0x8912U
 #define SIOCGIFFLAGS   0x8913U
+#define SIOCSIFFLAGS   0x8914U
 #define SIOCGIFADDR    0x8915U
 #define SIOCGIFNETMASK 0x891BU
 #define SIOCGIFMTU     0x8921U
@@ -702,6 +704,7 @@ static ssize_t sock_send_internal(proc_t *p, ksocket_t *s, bool from_user, uint6
     }
 
     /* SOCK_DGRAM / SOCK_RAW */
+    if (flags & MSG_OOB) return -EOPNOTSUPP;
     if ((s->domain == AF_INET || s->domain == AF_INET6) && len > MAX_UDP_PAYLOAD) {
         return -EMSGSIZE;
     }
@@ -809,7 +812,19 @@ int32_t ksocket_fionread(ksocket_t *s) {
 }
 
 int64_t ksocket_ioctl(ksocket_t *s, uint64_t req, uint64_t arg) {
-    (void)s;
+    if (req == SIOCATMARK) {
+        if (!s || s->type != SOCK_STREAM) return -ENOTTY;
+        int32_t atmark = 0;
+        if (copy_to_user(arg, &atmark, sizeof(atmark)) < 0) return -EFAULT;
+        return 0;
+    }
+    if (req == SIOCSIFFLAGS) {
+        uint8_t ifr[40];
+        if (copy_from_user(ifr, arg, sizeof(ifr)) < 0) return -EFAULT;
+        ifr[15] = '\0';
+        if (strcmp((char *)ifr, "lo") != 0 && ifr[0] != '\0') return -ENODEV;
+        return 0;
+    }
     if (req == SIOCGIFCONF) {
         struct { int32_t ifc_len; uint32_t _pad; vaddr_t ifc_buf; } ifc;
         if (copy_from_user(&ifc, arg, sizeof(ifc)) < 0) return -EFAULT;
@@ -1989,7 +2004,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 return -ENOPROTOOPT;
             }
         }
-        return -EOPNOTSUPP;
+        return -ENOPROTOOPT;
     }
 
     case SYS_getsockopt: {

@@ -603,32 +603,6 @@ static void *file_wait_channel(proc_t *p, file_t *f, uint64_t *min_timer_rem) {
 
 /* ==================== POSIX Permission Helpers ==================== */
 
-static int vfs_check_perm(vnode_t *vn, int want_rwx, bool use_real_id) {
-    if (!vn || want_rwx == 0) return 0;
-    proc_t *p = proc_current();
-    if (!p) return 0;
-    uid_t uid = use_real_id ? p->uid : p->fsuid;
-    gid_t gid = use_real_id ? p->gid : p->fsgid;
-    if (uid == 0) {
-        /* Root always has R_OK and W_OK; for X_OK on non-dirs, at least one x bit must be set */
-        if ((want_rwx & 1) && !S_ISDIR(vn->mode) && (vn->mode & 0111) == 0) {
-            return -EACCES;
-        }
-        return 0;
-    }
-    int perm;
-    if (uid == vn->uid) {
-        perm = (int)((vn->mode >> 6) & 7);
-    } else {
-        bool in_grp = (gid == vn->gid);
-        for (int i = 0; !in_grp && i < p->ngroups; i++) {
-            if (p->groups[i] == vn->gid) in_grp = true;
-        }
-        perm = in_grp ? (int)((vn->mode >> 3) & 7) : (int)(vn->mode & 7);
-    }
-    return ((perm & want_rwx) == want_rwx) ? 0 : -EACCES;
-}
-
 static bool file_can_read_mode(file_t *f) {
     if (!f || (f->flags & O_PATH)) return false;
     if (f->type == FILE_TYPE_PIPE) return !f->pipe_is_write;
@@ -842,14 +816,17 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             rc = vfs_check_perm(dir, 2 | 1, false);
             mode_t dir_mode = dir->mode;
             gid_t  dir_gid  = dir->gid;
+            dev_t  dir_dev  = dir->dev;
             vnode_unref(dir);
             if (rc < 0) return rc;
             mode_t cmode = (mode & ~p->umask) & 07777;
             vn = tmpfs_create_unlinked(cmode);
             if (!vn) return -ENOMEM;
-            vn->mode = (vn->mode & S_IFMT) | cmode;
-            vn->uid  = p->fsuid;
-            vn->gid  = (dir_mode & 02000) ? dir_gid : p->fsgid;
+            vn->dev     = dir_dev;
+            vn->mode    = (vn->mode & S_IFMT) | cmode;
+            vn->uid     = p->fsuid;
+            vn->gid     = (dir_mode & 02000) ? dir_gid : p->fsgid;
+            vn->no_link = (flags & O_EXCL) != 0;
             newly_created = true;
             strcpy(resolved, "/tmp/(unlinked)");
         } else {
@@ -1375,10 +1352,12 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         file_t *f = fd_get(p->fdt, (int)a0);
         if (!f || f->type != FILE_TYPE_VNODE || !f->vn) return -EBADF;
         if (!S_ISDIR(f->vn->mode) || !f->vn->ops || !f->vn->ops->readdir) return -ENOTDIR;
+        if (f->vn->nlink == 0) return -ENOENT;
         size_t count = (size_t)a2;
+        if (count == 0) return -EINVAL;
         size_t pos = 0;
 
-        while (pos + sizeof(struct linux_dirent64) + 4 < count) {
+        while (pos < count) {
             off_t saved_off = f->offset;
             char name[MAX_NAME + 1];
             ino_t ino = 0;
@@ -1582,6 +1561,17 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (flags & ~AT_REMOVEDIR) return -EINVAL;
         int rc = copy_str_from_user(path, a1, sizeof(path));
         if (rc < 0) return rc;
+        if (path[0] == '\0') return -ENOENT;
+        if (flags & AT_REMOVEDIR) {
+            size_t plen = strlen(path);
+            while (plen > 0 && path[plen - 1] == '/') plen--;
+            if (plen == 0) return -EBUSY; /* "/" */
+            size_t comp_start = plen;
+            while (comp_start > 0 && path[comp_start - 1] != '/') comp_start--;
+            size_t clen = plen - comp_start;
+            if (clen == 1 && path[comp_start] == '.') return -EINVAL;
+            if (clen == 2 && path[comp_start] == '.' && path[comp_start + 1] == '.') return -ENOTEMPTY;
+        }
         char base[MAX_PATH];
         rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
         if (rc < 0) return rc;
@@ -1590,6 +1580,13 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         char pdir[MAX_PATH];
         rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
         if (rc < 0) return rc;
+        if (!S_ISDIR(parent->mode)) { vnode_unref(parent); return -ENOTDIR; }
+        if (flags & AT_REMOVEDIR) {
+            char tpath[MAX_PATH];
+            if (strcmp(pdir, "/") == 0) ksnprintf(tpath, sizeof(tpath), "/%s", leaf);
+            else ksnprintf(tpath, sizeof(tpath), "%s/%s", pdir, leaf);
+            if (vfs_is_mounted_path(tpath)) { vnode_unref(parent); return -EBUSY; }
+        }
         if (vfs_path_mount_flags(pdir) & MS_RDONLY) { vnode_unref(parent); return -EROFS; }
         if (vfs_check_perm(parent, 2 | 1, false) < 0) { vnode_unref(parent); return -EACCES; }
         if (!parent->ops || !parent->ops->unlink) { vnode_unref(parent); return -EROFS; }
@@ -1644,19 +1641,31 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
     case SYS_linkat: {
         int olddirfd = (int)(int32_t)a0;
         int newdirfd = (int)(int32_t)a2;
+        int flags    = (int)(int32_t)a4;
+        if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -EINVAL;
         char oldp[MAX_PATH], newp[MAX_PATH];
         int rc = copy_str_from_user(oldp, a1, sizeof(oldp));
         if (rc < 0) return rc;
         rc = copy_str_from_user(newp, a3, sizeof(newp));
         if (rc < 0) return rc;
-        char oldbase[MAX_PATH], newbase[MAX_PATH];
-        rc = resolve_dirfd_base(olddirfd, oldp, oldbase, sizeof(oldbase));
-        if (rc < 0) return rc;
+        char newbase[MAX_PATH];
         rc = resolve_dirfd_base(newdirfd, newp, newbase, sizeof(newbase));
         if (rc < 0) return rc;
         vnode_t *target = NULL, *parent = NULL;
-        rc = vfs_lookup_path(oldbase, oldp, true, &target, NULL);
-        if (rc < 0) return rc;
+        if ((flags & AT_EMPTY_PATH) && oldp[0] == '\0') {
+            file_t *of = fd_get(p->fdt, olddirfd);
+            if (!of || of->type != FILE_TYPE_VNODE || !of->vn) return -EBADF;
+            target = of->vn;
+            vnode_ref(target);
+        } else {
+            char oldbase[MAX_PATH];
+            rc = resolve_dirfd_base(olddirfd, oldp, oldbase, sizeof(oldbase));
+            if (rc < 0) return rc;
+            rc = vfs_lookup_path(oldbase, oldp, (flags & AT_SYMLINK_FOLLOW) != 0, &target, NULL);
+            if (rc < 0) return rc;
+        }
+        if (target->no_link) { vnode_unref(target); return -ENOENT; }
+        if (S_ISDIR(target->mode)) { vnode_unref(target); return -EPERM; }
         char leaf[MAX_NAME + 1];
         char pdir[MAX_PATH];
         rc = vfs_lookup_parent(newbase, newp, &parent, leaf, pdir);
@@ -1721,6 +1730,11 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
     case SYS_renameat:
     case SYS_renameat2: {
         int olddirfd = (int)(int32_t)a0, newdirfd = (int)(int32_t)a2;
+        uint32_t flags = (nr == SYS_renameat2) ? (uint32_t)a4 : 0;
+        /* RENAME_NOREPLACE=1, RENAME_EXCHANGE=2, RENAME_WHITEOUT=4 */
+        if (flags & ~7U) return -EINVAL;
+        if ((flags & 2U) && (flags & (1U | 4U))) return -EINVAL;
+        if (flags & 4U) return -EINVAL;
         char oldp[MAX_PATH], newp[MAX_PATH];
         int rc = copy_str_from_user(oldp, a1, sizeof(oldp));
         if (rc < 0) return rc;
@@ -1752,7 +1766,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         ino_t sino = 0;
         bool sis_dir = false;
         bool has_src = false;
-        if (g_inotify_active > 0 && odir->ops && odir->ops->lookup) {
+        if (odir->ops && odir->ops->lookup) {
             vnode_t *svn = NULL;
             if (odir->ops->lookup(odir, oleaf, &svn) == 0 && svn) {
                 sdev = svn->dev;
@@ -1762,8 +1776,29 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 vnode_unref(svn);
             }
         }
-        rc = (odir->ops && odir->ops->rename && odir->ops == ndir->ops)
-             ? odir->ops->rename(odir, oleaf, ndir, nleaf) : -EXDEV;
+        if (flags & 1U /* RENAME_NOREPLACE */) {
+            if (!has_src) {
+                vnode_unref(odir);
+                vnode_unref(ndir);
+                return -ENOENT;
+            }
+            if (ndir->ops && ndir->ops->lookup) {
+                vnode_t *dvn = NULL;
+                if (ndir->ops->lookup(ndir, nleaf, &dvn) == 0 && dvn) {
+                    vnode_unref(dvn);
+                    vnode_unref(odir);
+                    vnode_unref(ndir);
+                    return -EEXIST;
+                }
+            }
+        }
+        if (flags & 2U /* RENAME_EXCHANGE */) {
+            rc = (odir->ops && odir->ops->rename_exchange && odir->ops == ndir->ops)
+                 ? odir->ops->rename_exchange(odir, oleaf, ndir, nleaf) : -EINVAL;
+        } else {
+            rc = (odir->ops && odir->ops->rename && odir->ops == ndir->ops)
+                 ? odir->ops->rename(odir, oleaf, ndir, nleaf) : -EXDEV;
+        }
         if (rc == 0 && g_inotify_active > 0) {
             uint32_t cookie = inotify_next_cookie();
             uint32_t dir_bit = sis_dir ? IN_ISDIR : 0;
@@ -1933,7 +1968,11 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc < 0) return rc;
         vnode_t *vn = NULL;
         char resolved[MAX_PATH];
-        rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, resolved);
+        bool use_real_id = !(flags & AT_EACCESS);
+        rc = vfs_lookup_path_ex(base, path, !(flags & AT_SYMLINK_NOFOLLOW), use_real_id, &vn, resolved);
+        if (rc == -ENOENT) {
+            rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, resolved);
+        }
         if (rc < 0) return rc;
         uint64_t mf = vfs_path_mount_flags(resolved);
         int perm_rc = 0;
@@ -3146,6 +3185,22 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 
     case SYS_utimensat: {
         int dirfd = (int)(int32_t)a0;
+        int flags = (int)(int32_t)a3;
+        if (flags & ~AT_SYMLINK_NOFOLLOW) return -EINVAL;
+        struct timespec ts[2];
+        bool set_now_only = (a2 == 0);
+        bool both_omit    = false;
+        if (a2 != 0) {
+            if (copy_from_user(ts, a2, sizeof(ts)) < 0) return -EFAULT;
+            for (int i = 0; i < 2; i++) {
+                if (ts[i].tv_nsec != 0x3fffffffLL && ts[i].tv_nsec != 0x3ffffffeLL &&
+                    (ts[i].tv_nsec < 0 || ts[i].tv_nsec >= 1000000000LL)) {
+                    return -EINVAL;
+                }
+            }
+            both_omit    = (ts[0].tv_nsec == 0x3ffffffeLL && ts[1].tv_nsec == 0x3ffffffeLL);
+            set_now_only = (ts[0].tv_nsec == 0x3fffffffLL && ts[1].tv_nsec == 0x3fffffffLL);
+        }
         vnode_t *vn = NULL;
         char resolved[MAX_PATH];
         resolved[0] = '\0';
@@ -3163,20 +3218,33 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             char base[MAX_PATH];
             rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
             if (rc < 0) return rc;
-            rc = smart_vfs_lookup(base, path, !((int)a3 & AT_SYMLINK_NOFOLLOW), &vn, resolved);
+            rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, resolved);
             if (rc < 0) return rc;
+        }
+        if (both_omit) {
+            vnode_unref(vn);
+            return 0;
         }
         if (resolved[0] && (vfs_path_mount_flags(resolved) & MS_RDONLY)) {
             vnode_unref(vn);
             return -EROFS;
+        }
+        if (set_now_only) {
+            if (p->fsuid != 0 && p->fsuid != vn->uid && vfs_check_perm(vn, 2, false) < 0) {
+                vnode_unref(vn);
+                return -EACCES;
+            }
+        } else {
+            if (p->fsuid != 0 && p->fsuid != vn->uid) {
+                vnode_unref(vn);
+                return -EPERM;
+            }
         }
         int64_t now = (int64_t)arch_rtc_epoch_sec();
         if (a2 == 0) {
             vn->atime = now;
             vn->mtime = now;
         } else {
-            struct timespec ts[2];
-            if (copy_from_user(ts, a2, sizeof(ts)) < 0) { vnode_unref(vn); return -EFAULT; }
             /* UTIME_NOW = 0x3fffffff, UTIME_OMIT = 0x3ffffffe */
             if (ts[0].tv_nsec == 0x3fffffffLL) vn->atime = now;
             else if (ts[0].tv_nsec != 0x3ffffffeLL) vn->atime = ts[0].tv_sec;

@@ -91,6 +91,10 @@ static void shared_file_page_inc(vnode_t *vn, off_t foff, paddr_t pa) {
     }
 }
 
+void mm_shared_file_page_inc(vnode_t *vn, off_t foff, paddr_t pa) {
+    shared_file_page_inc(vn, foff, pa);
+}
+
 static void shared_file_page_put(vnode_t *vn, off_t foff, paddr_t pa) {
     if (!vn || g_shared_file_pages_cnt == 0) return;
     shared_file_page_t *ent = shared_file_page_find(vn->dev, vn->ino, foff);
@@ -252,6 +256,16 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
     if (start >= USER_VA_MAX) return 0;
     if (end > USER_VA_MAX) end = USER_VA_MAX;
 
+    /* Fast-path: if no existing VMA overlaps [start, end), there is nothing to unmap */
+    bool has_overlap = false;
+    for (vma_t *v = mm->vmas; v; v = v->next) {
+        if (v->end <= start) continue;
+        if (v->start >= end) break;
+        has_overlap = true;
+        break;
+    }
+    if (!has_overlap) return 0;
+
     /* Flush and release shared file-backed page cache entries before unmapping */
     if (g_shared_file_pages_cnt > 0 && mm->pgtbl_pa) {
         for (vma_t *v = mm->vmas; v; v = v->next) {
@@ -260,7 +274,9 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
             if (!(v->flags & VMA_MAP_SHARED) || !v->vn || !S_ISREG(v->vn->mode)) continue;
             vaddr_t seg_s = MAX(start, v->start);
             vaddr_t seg_e = MIN(end, v->end);
-            for (vaddr_t va = seg_s; va < seg_e; va += PAGE_SIZE) {
+            for (vaddr_t va = arch_mmu_next_mapped(mm->pgtbl_pa, seg_s, seg_e);
+                 va < seg_e;
+                 va = arch_mmu_next_mapped(mm->pgtbl_pa, va + PAGE_SIZE, seg_e)) {
                 pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, va, false);
                 if (!pte || !arch_pte_is_valid(*pte)) continue;
                 off_t foff = v->file_off + (off_t)(va - v->start);
@@ -269,8 +285,10 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
         }
     }
 
-    /* Unmap and unref physical pages in range */
-    for (vaddr_t va = start; va < end; va += PAGE_SIZE) {
+    /* Unmap and unref physical pages in range (skipping unmapped subtrees) */
+    for (vaddr_t va = arch_mmu_next_mapped(mm->pgtbl_pa, start, end);
+         va < end;
+         va = arch_mmu_next_mapped(mm->pgtbl_pa, va + PAGE_SIZE, end)) {
         paddr_t old_pa = 0;
         if (arch_mmu_unmap(mm->pgtbl_pa, va, &old_pa) == 0) {
             pmm_ref_dec(old_pa);
@@ -412,7 +430,9 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
 
         v->prot = prot;
         uint32_t new_flags = prot_to_pte_flags(prot);
-        for (vaddr_t va = v->start; va < v->end; va += PAGE_SIZE) {
+        for (vaddr_t va = arch_mmu_next_mapped(mm->pgtbl_pa, v->start, v->end);
+             va < v->end;
+             va = arch_mmu_next_mapped(mm->pgtbl_pa, va + PAGE_SIZE, v->end)) {
             pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, va, false);
             if (!pte || !arch_pte_is_valid(*pte)) continue;
             paddr_t pa = arch_pte_to_pa(*pte);
@@ -486,10 +506,13 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
         }
 
         bool is_shared = (v->flags & VMA_MAP_SHARED) != 0;
-        for (vaddr_t va = v->start; va < v->end; va += PAGE_SIZE) {
+        bool mat_anon_shared = (is_shared && !v->vn && (v->end - v->start) <= (16ULL << 20));
+        for (vaddr_t va = mat_anon_shared ? v->start : arch_mmu_next_mapped(src->pgtbl_pa, v->start, v->end);
+             va < v->end;
+             va = mat_anon_shared ? (va + PAGE_SIZE) : arch_mmu_next_mapped(src->pgtbl_pa, va + PAGE_SIZE, v->end)) {
             pte_t *spte = arch_mmu_walk(src->pgtbl_pa, va, false);
             if (!spte || !arch_pte_is_valid(*spte)) {
-                if (is_shared && !v->vn && (v->end - v->start) <= (16ULL << 20)) {
+                if (mat_anon_shared) {
                     /* Materialize anonymous MAP_SHARED page so parent & child share one frame */
                     paddr_t pa = pmm_alloc_page();
                     if (!pa) {

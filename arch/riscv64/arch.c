@@ -279,6 +279,38 @@ pte_t *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc) {
     return &pt[idx0];
 }
 
+vaddr_t arch_mmu_next_mapped(paddr_t root_pa, vaddr_t va, vaddr_t end) {
+    va = PAGE_ALIGN_DOWN(va);
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    while (va < end) {
+        uint64_t i2 = (va >> 30) & 0x1FF;
+        uint64_t e2 = pt2[i2];
+        if (!(e2 & RV_PTE_V) || (e2 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) {
+            vaddr_t next = ((va >> 30) + 1ULL) << 30;
+            if (next <= va || next >= end) return end;
+            va = next;
+            continue;
+        }
+        uint64_t *pt1 = (uint64_t *)pa_to_va(((e2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i1 = (va >> 21) & 0x1FF;
+        uint64_t e1 = pt1[i1];
+        if (!(e1 & RV_PTE_V) || (e1 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) {
+            vaddr_t next = ((va >> 21) + 1ULL) << 21;
+            if (next <= va || next >= end) return end;
+            va = next;
+            continue;
+        }
+        uint64_t *pt0 = (uint64_t *)pa_to_va(((e1 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i0 = (va >> 12) & 0x1FF;
+        while (i0 < 512 && va < end) {
+            if (pt0[i0] & (RV_PTE_V | RV_PTE_PROTNONE)) return va;
+            i0++;
+            va += PAGE_SIZE;
+        }
+    }
+    return end;
+}
+
 int arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags) {
     pte_t *pte = arch_mmu_walk(root_pa, va, true);
     if (!pte) return -1;

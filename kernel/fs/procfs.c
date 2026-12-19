@@ -82,7 +82,7 @@ static sysctl_item_t g_sysctls[] = {
     { PROC_SYS_KERNEL_DIR, "pid_max",            "32768\n" },
     { PROC_SYS_KERNEL_DIR, "ns_last_pid",        "1\n" },
     { PROC_SYS_KERNEL_DIR, "tainted",            "0\n" },
-    { PROC_SYS_KERNEL_DIR, "threads-max",        "512\n" },
+    { PROC_SYS_KERNEL_DIR, "threads-max",        "1280\n" },
     { PROC_SYS_KERNEL_DIR, "msgmni",             "64\n" },
     { PROC_SYS_KERNEL_DIR, "msgmax",             "8192\n" },
     { PROC_SYS_KERNEL_DIR, "msgmnb",             "16384\n" },
@@ -160,8 +160,33 @@ uint64_t procfs_vnode_pid_gen(vnode_t *vn) {
     return (uint64_t)(vn->ino >= 0x100000ULL ? (vn->ino - 0x100000ULL) : 0);
 }
 
+extern size_t g_shmmax;
+
 bool procfs_is_magic_ns(vnode_t *vn) {
     return vn && vn->ops == &procfs_ops && PROC_KIND(vn) == PROC_PID_NS_LINK;
+}
+
+vnode_t *procfs_magic_fd_vnode(vnode_t *vn) {
+    if (!vn || vn->ops != &procfs_ops || PROC_KIND(vn) != PROC_PID_FD_LINK) return NULL;
+    proc_t *t = proc_resolve_target(vn);
+    if (!t || !t->fdt) return NULL;
+    file_t *f = fd_get(t->fdt, (int)PROC_ARG(vn));
+    if (!f || f->type != FILE_TYPE_VNODE || !f->vn) return NULL;
+    vnode_ref(f->vn);
+    return f->vn;
+}
+
+static bool parse_u64_str(const char *s, uint64_t *out) {
+    if (!s || !*s) return false;
+    uint64_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (0xFFFFFFFFFFFFFFFFULL - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    *out = v;
+    return true;
 }
 
 static const char *const g_ns_names[] = {
@@ -290,6 +315,7 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
         if (it->dir_kind == PROC_SYS_KERNEL_DIR) {
             if (strcmp(it->name, "pid_max") == 0)     return (size_t)ksnprintf(buf, cap, "%u\n", g_pid_max);
             if (strcmp(it->name, "ns_last_pid") == 0) return (size_t)ksnprintf(buf, cap, "%d\n", (g_next_pid > 1) ? (g_next_pid - 1) : 1);
+            if (strcmp(it->name, "shmmax") == 0)      return (size_t)ksnprintf(buf, cap, "%lu\n", (unsigned long)g_shmmax);
             if (strcmp(it->name, "hostname") == 0)    return (size_t)ksnprintf(buf, cap, "%s\n", g_hostname);
             if (strcmp(it->name, "domainname") == 0)  return (size_t)ksnprintf(buf, cap, "%s\n", g_domainname);
         } else if (it->dir_kind == PROC_SYS_FS_MQUEUE_DIR) {
@@ -554,6 +580,10 @@ static ssize_t procfs_write(vnode_t *vn, const void *buf, size_t len, off_t off)
                 uint32_t v = 0;
                 if (!parse_uint_str(trimmed, &v) || v >= g_pid_max) return -EINVAL;
                 g_next_pid = (pid_t)(v + 1);
+            } else if (strcmp(it->name, "shmmax") == 0) {
+                uint64_t v64 = 0;
+                if (!parse_u64_str(trimmed, &v64)) return -EINVAL;
+                g_shmmax = (size_t)v64;
             } else if (strcmp(it->name, "hostname") == 0) {
                 if (slen > 64) return -EINVAL;
                 memcpy(g_hostname, trimmed, slen);

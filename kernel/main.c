@@ -231,7 +231,6 @@ static void run_ltp_range(const char *scope, char first_min, char first_max, uin
     envp[ei++] = "TERM=vt100";
     envp[ei++] = "TMPDIR=/tmp";
     envp[ei++] = env_ltproot;
-    envp[ei++] = "LTP_TIMEOUT_MUL=1";
     envp[ei++] = "LTP_COLORIZE_OUTPUT=0";
     envp[ei++] = "KCONFIG_PATH=/proc/config";
 #if defined(ARCH_LOONGARCH64)

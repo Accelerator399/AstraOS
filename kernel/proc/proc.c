@@ -17,8 +17,25 @@ proc_t  g_procs[MAX_PROCS];
 proc_t *g_current = NULL;
 uint32_t g_pid_max = 32768;
 pid_t g_next_pid = 1;
+static pid_t g_pid_highwater = 0;
+static int   g_detached_zombies = 0;
+static int   g_alloc_hint = 0;
+#define PID_CACHE_SIZE 2048
+static proc_t *g_pid_cache[PID_CACHE_SIZE];
+
+static inline void pid_cache_set(proc_t *p) {
+    if (p && p->pid > 0) g_pid_cache[(uint32_t)p->pid & (PID_CACHE_SIZE - 1U)] = p;
+}
+
+static inline void pid_cache_clear(pid_t pid, proc_t *p) {
+    if (pid > 0) {
+        uint32_t h = (uint32_t)pid & (PID_CACHE_SIZE - 1U);
+        if (g_pid_cache[h] == p) g_pid_cache[h] = NULL;
+    }
+}
 
 static bool pid_in_use(pid_t cand) {
+    if (cand > g_pid_highwater) return false;
     for (int i = 0; i < MAX_PROCS; i++) {
         if (g_procs[i].state == PROC_UNUSED) continue;
         if (g_procs[i].pid == cand || g_procs[i].tgid == cand ||
@@ -32,6 +49,7 @@ static bool pid_in_use(pid_t cand) {
 static pid_t alloc_pid(void) {
     if (g_next_pid == 1 && !pid_in_use(1)) {
         g_next_pid = 2;
+        if (1 > g_pid_highwater) g_pid_highwater = 1;
         return 1;
     }
     uint32_t limit = (g_pid_max > 300U && g_pid_max <= 4194304U) ? g_pid_max : 32768U;
@@ -42,6 +60,7 @@ static pid_t alloc_pid(void) {
             uint32_t next = cand + 1U;
             if (next >= limit) next = 2U;
             g_next_pid = (pid_t)next;
+            if ((pid_t)cand > g_pid_highwater) g_pid_highwater = (pid_t)cand;
             return (pid_t)cand;
         }
         cand++;
@@ -82,7 +101,11 @@ static uint64_t g_next_proc_gen = 1;
 
 void proc_init(void) {
     memset(g_procs, 0, sizeof(g_procs));
+    memset(g_pid_cache, 0, sizeof(g_pid_cache));
     g_next_pid = 1;
+    g_pid_highwater = 0;
+    g_detached_zombies = 0;
+    g_alloc_hint = 0;
     g_current = NULL;
 
     /* Create PID 1 kernel runner thread */
@@ -102,8 +125,14 @@ proc_t *proc_current(void) {
 }
 
 proc_t *proc_find(pid_t pid) {
+    if (pid <= 0) return NULL;
+    proc_t *cached = g_pid_cache[(uint32_t)pid & (PID_CACHE_SIZE - 1U)];
+    if (cached && cached->state != PROC_UNUSED && cached->pid == pid) {
+        return cached;
+    }
     for (int i = 0; i < MAX_PROCS; i++) {
         if (g_procs[i].state != PROC_UNUSED && g_procs[i].pid == pid) {
+            pid_cache_set(&g_procs[i]);
             return &g_procs[i];
         }
     }
@@ -114,18 +143,23 @@ static void proc_reap(proc_t *p);
 
 proc_t *proc_alloc(void) {
     /* First reap any exited detached/non-leader threads (ppid == 0 && ZOMBIE) */
-    for (int i = 0; i < MAX_PROCS; i++) {
-        if (g_procs[i].state == PROC_ZOMBIE && g_procs[i].ppid == 0 && &g_procs[i] != g_current) {
-            proc_reap(&g_procs[i]);
+    if (g_detached_zombies > 0) {
+        for (int i = 0; i < MAX_PROCS; i++) {
+            if (g_procs[i].state == PROC_ZOMBIE && g_procs[i].ppid == 0 && &g_procs[i] != g_current) {
+                proc_reap(&g_procs[i]);
+                if (g_detached_zombies <= 0) break;
+            }
         }
     }
-    for (int i = 0; i < MAX_PROCS; i++) {
+    for (int step = 0; step < MAX_PROCS; step++) {
+        int i = (g_alloc_hint + step) % MAX_PROCS;
         if (g_procs[i].state == PROC_UNUSED) {
+            g_alloc_hint = (i + 1) % MAX_PROCS;
             proc_t *p = &g_procs[i];
             memset(p, 0, sizeof(*p));
             p->kstack = (uint8_t *)kmalloc(KSTACK_SIZE);
             if (!p->kstack) return NULL;
-            memset(p->kstack, 0, KSTACK_SIZE);
+            memset(p->kstack + KSTACK_SIZE - 1024, 0, 1024);
             pid_t new_pid = alloc_pid();
             if (new_pid < 0) {
                 kfree(p->kstack);
@@ -133,6 +167,7 @@ proc_t *proc_alloc(void) {
                 return NULL;
             }
             p->pid = new_pid;
+            pid_cache_set(p);
             p->proc_gen = g_next_proc_gen++;
             p->has_ctty = true;
             p->cap_effective   = 0x1FFFFFFFFFFULL;
@@ -166,10 +201,14 @@ static void proc_reap(proc_t *p) {
     if (!p || p == g_current) return;
     pid_t old_pid  = p->pid;
     pid_t old_tgid = p->tgid;
+    bool was_detached = (p->state == PROC_ZOMBIE && p->ppid == 0 && old_pid != old_tgid);
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
+    pid_cache_clear(old_pid, p);
     p->state = PROC_UNUSED;
     p->pid = 0;
+    if (was_detached && g_detached_zombies > 0) g_detached_zombies--;
+    g_alloc_hint = (int)(p - g_procs);
     p->wait_chan = NULL;
     p->sleep_until_ns = 0;
     p->itimer_expire_ns[0] = 0;
@@ -381,6 +420,7 @@ pid_t proc_spawn_kernel_exec(const char *path, const char *const argv[],
     if (!p) return -ENOMEM;
 
     p->ppid = g_current ? g_current->pid : 1;
+    if (g_current) g_current->has_children = true;
     strncpy(p->cwd, cwd ? cwd : "/", MAX_PATH - 1);
     p->cwd_mount_id = vfs_path_mount_id(p->cwd);
     p->fdt = fd_table_create();
@@ -404,6 +444,7 @@ pid_t proc_spawn_kernel_exec(const char *path, const char *const argv[],
     if (rc < 0) { proc_reap(p); return rc; }
 
     strncpy(p->exe_path, real_path, MAX_PATH - 1);
+    p->has_execed = true;
     set_comm_from_path(p, path);
 
     vaddr_t ktop = (vaddr_t)(uintptr_t)(p->kstack + KSTACK_SIZE);
@@ -428,10 +469,22 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
         child->tgid = parent->tgid;
         child->ppid = parent->ppid;
         child->exit_signal = 0;
+        parent->has_threads = true;
+        child->has_threads = true;
+        if (parent->pid != parent->tgid) {
+            proc_t *leader = proc_find(parent->tgid);
+            if (leader) leader->has_threads = true;
+        }
     } else {
         child->tgid = child->pid;
         child->ppid = ((flags & CLONE_PARENT) && parent->pid != 1) ? parent->ppid : parent->pid;
         child->exit_signal = (int)(flags & 0xFF);
+        if (child->ppid == parent->pid) {
+            parent->has_children = true;
+        } else {
+            proc_t *rp = proc_find(child->ppid);
+            if (rp) rp->has_children = true;
+        }
     }
     child->pgid = parent->pgid;
     child->sid  = parent->sid;
@@ -455,6 +508,7 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     child->cap_permitted   = parent->cap_permitted;
     child->cap_inheritable = parent->cap_inheritable;
     child->has_ctty        = parent->has_ctty;
+    child->has_execed      = false;
     child->personality = parent->personality;
     child->oom_score_adj = parent->oom_score_adj;
     child->timer_slack_ns = parent->timer_slack_ns;
@@ -556,12 +610,12 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     }
     child->vruntime = parent->vruntime;
     child->io_boost = true;
-    sched_enqueue(child);
     if (!is_vfork && !(flags & CLONE_THREAD)) {
-        /* Child runs first on fork() for fast fork+exec and fewer CoW faults */
-        parent->vruntime += 500000ULL;
+        /* Child runs first on fork() via io_boost shorter slice without inflating parent->vruntime */
+        parent->io_boost = false;
         parent->need_resched = true;
     }
+    sched_enqueue(child);
     if (is_vfork) {
         while (child->pid == cpid &&
                child->state != PROC_UNUSED &&
@@ -602,6 +656,7 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
 
     fd_close_cloexec(p->fdt);
     strncpy(p->exe_path, real_path, MAX_PATH - 1);
+    p->has_execed = true;
     set_comm_from_path(p, path);
     p->sched_group = p->pid;
     sched_sync_proc(p);
@@ -620,6 +675,7 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     p->sas_ss_flags = SS_DISABLE;
     posix_timers_cleanup_tgid(p->tgid);
     memset(p->fpu_state, 0, sizeof(p->fpu_state));
+    arch_fpu_restore(p->fpu_state);
 
     if (p->vfork_parent) {
         p->vfork_parent = 0;
@@ -736,7 +792,7 @@ void proc_exit(int exit_status, bool group_exit) {
         p->clear_child_tid = 0;
     }
 
-    if (group_exit) {
+    if (group_exit && p->has_threads) {
         for (int i = 0; i < MAX_PROCS; i++) {
             proc_t *t = &g_procs[i];
             if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
@@ -745,6 +801,7 @@ void proc_exit(int exit_status, bool group_exit) {
                 /* Only auto-reap non-leader sibling threads; keep leader's ppid so parent can waitpid() it! */
                 if (t->pid != t->tgid) {
                     t->ppid = 0;
+                    g_detached_zombies++;
                 }
                 sched_sync_proc(t);
                 if (t->mm) { mm_unref(t->mm); t->mm = NULL; }
@@ -758,51 +815,60 @@ void proc_exit(int exit_status, bool group_exit) {
     }
 
     /* Detach any tracees traced by this exiting process */
-    for (int i = 0; i < MAX_PROCS; i++) {
-        proc_t *t = &g_procs[i];
-        if (t->state == PROC_UNUSED || t->tracer_pid != p->pid) continue;
-        uint32_t opts = t->ptrace_opts;
-        t->tracer_pid = 0;
-        t->ptrace_opts = 0;
-        t->ptrace_syscall_stop = false;
-        t->ptrace_in_syscall = false;
-        t->ptrace_resume_sig = 0;
-        if (opts & (1U << 20) /* PTRACE_O_EXITKILL */) {
-            if (t->state != PROC_ZOMBIE) proc_send_signal(t, SIGKILL);
-        } else if (t->state == PROC_STOPPED) {
-            t->stop_sig = 0;
-            t->stop_reported = false;
-            sched_enqueue(t);
+    if (p->has_tracees) {
+        for (int i = 0; i < MAX_PROCS; i++) {
+            proc_t *t = &g_procs[i];
+            if (t->state == PROC_UNUSED || t->tracer_pid != p->pid) continue;
+            uint32_t opts = t->ptrace_opts;
+            t->tracer_pid = 0;
+            t->ptrace_opts = 0;
+            t->ptrace_syscall_stop = false;
+            t->ptrace_in_syscall = false;
+            t->ptrace_resume_sig = 0;
+            if (opts & (1U << 20) /* PTRACE_O_EXITKILL */) {
+                if (t->state != PROC_ZOMBIE) proc_send_signal(t, SIGKILL);
+            } else if (t->state == PROC_STOPPED) {
+                t->stop_sig = 0;
+                t->stop_reported = false;
+                sched_enqueue(t);
+            }
         }
     }
 
     /* Reparent any living children to nearest subreaper ancestor (or PID 1) */
-    pid_t reaper_pid = 1;
-    {
-        pid_t cur_ppid = p->ppid;
-        for (int hop = 0; hop < 64 && cur_ppid > 1; hop++) {
-            proc_t *anc = proc_find(cur_ppid);
-            if (!anc || anc->state == PROC_ZOMBIE) break;
-            if (anc->is_subreaper) {
-                reaper_pid = anc->pid;
-                break;
+    if (p->has_children) {
+        pid_t reaper_pid = 1;
+        {
+            pid_t cur_ppid = p->ppid;
+            for (int hop = 0; hop < 64 && cur_ppid > 1; hop++) {
+                proc_t *anc = proc_find(cur_ppid);
+                if (!anc || anc->state == PROC_ZOMBIE) break;
+                if (anc->is_subreaper) {
+                    reaper_pid = anc->pid;
+                    break;
+                }
+                cur_ppid = anc->ppid;
             }
-            cur_ppid = anc->ppid;
         }
-    }
-    bool wake_reaper = false;
-    for (int i = 0; i < MAX_PROCS; i++) {
-        if (g_procs[i].state != PROC_UNUSED && g_procs[i].ppid == p->pid) {
-            if (g_procs[i].state != PROC_ZOMBIE && g_procs[i].pdeath_sig > 0) {
-                proc_send_signal(&g_procs[i], g_procs[i].pdeath_sig);
+        bool wake_reaper = false;
+        bool moved_any = false;
+        for (int i = 0; i < MAX_PROCS; i++) {
+            if (g_procs[i].state != PROC_UNUSED && g_procs[i].ppid == p->pid) {
+                if (g_procs[i].state != PROC_ZOMBIE && g_procs[i].pdeath_sig > 0) {
+                    proc_send_signal(&g_procs[i], g_procs[i].pdeath_sig);
+                }
+                g_procs[i].ppid = reaper_pid;
+                moved_any = true;
+                if (g_procs[i].state == PROC_ZOMBIE) wake_reaper = true;
             }
-            g_procs[i].ppid = reaper_pid;
-            if (g_procs[i].state == PROC_ZOMBIE) wake_reaper = true;
         }
-    }
-    if (wake_reaper) {
-        proc_t *reaper = proc_find(reaper_pid);
-        if (reaper) sched_wake(reaper);
+        if (moved_any) {
+            proc_t *reaper = proc_find(reaper_pid);
+            if (reaper) {
+                reaper->has_children = true;
+                if (wake_reaper) sched_wake(reaper);
+            }
+        }
     }
 
     /* Release POSIX advisory file locks, timers, and SysV SEM_UNDO when the process exits */
@@ -827,10 +893,11 @@ void proc_exit(int exit_status, bool group_exit) {
         /* Threads created with CLONE_THREAD are not waited on via wait4(); auto-reap! */
         p->state = PROC_ZOMBIE;
         p->ppid = 0; /* Mark for immediate reaping by scheduler/proc_alloc */
+        g_detached_zombies++;
         sched_sync_proc(p);
         /* If group_exit or this was the last living thread in the group, notify leader's parent */
         bool any_other_live = false;
-        if (!group_exit) {
+        if (!group_exit && p->has_threads) {
             for (int i = 0; i < MAX_PROCS; i++) {
                 proc_t *t = &g_procs[i];
                 if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
@@ -857,7 +924,7 @@ void proc_exit(int exit_status, bool group_exit) {
         p->state = PROC_ZOMBIE;
         sched_sync_proc(p);
         bool any_other_live = false;
-        if (!group_exit) {
+        if (!group_exit && p->has_threads) {
             for (int i = 0; i < MAX_PROCS; i++) {
                 proc_t *t = &g_procs[i];
                 if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
@@ -900,7 +967,17 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
 
     for (;;) {
         bool has_child = false;
-        for (int i = 0; i < MAX_PROCS; i++) {
+        int start_i = 0, end_i = MAX_PROCS;
+        if (pid > 0) {
+            proc_t *target = proc_find(pid);
+            if (target) {
+                start_i = (int)(target - g_procs);
+                end_i = start_i + 1;
+            } else {
+                end_i = 0;
+            }
+        }
+        for (int i = start_i; i < end_i; i++) {
             proc_t *c = &g_procs[i];
             if (c->state == PROC_UNUSED) continue;
             bool is_traced = (c->tracer_pid == cur->pid);
@@ -913,7 +990,7 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
             has_child = true;
             if (c->state == PROC_ZOMBIE) {
                 bool thread_alive = false;
-                if (c->pid == c->tgid) {
+                if (c->pid == c->tgid && c->has_threads) {
                     for (int j = 0; j < MAX_PROCS; j++) {
                         proc_t *t = &g_procs[j];
                         if (t != c && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == c->tgid) {
@@ -1617,6 +1694,7 @@ int64_t proc_sigreturn(trapframe_t *tf) {
 #define FUTEX_CMD_MASK        (~(128 | 256))
 
 static void *futex_chan(mm_struct_t *mm, vaddr_t uaddr) {
+    mm_ensure_user_readable(mm, uaddr, 4);
     pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, PAGE_ALIGN_DOWN(uaddr), false);
     if (pte && arch_pte_is_valid(*pte)) {
         paddr_t pa = arch_pte_to_pa(*pte) | (uaddr & (PAGE_SIZE - 1));
@@ -1629,6 +1707,7 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
                  vaddr_t uaddr2, uint32_t val3) {
     proc_t *p = g_current;
     if (!p || !p->mm) return -EINVAL;
+    if ((uaddr & 3ULL) != 0) return -EINVAL;
     int cmd = op & FUTEX_CMD_MASK;
 
     if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
@@ -1652,7 +1731,6 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
         }
         if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
         void *ch = futex_chan(p->mm, uaddr);
-        uint64_t start = arch_time_ns();
         sched_sleep(ch, timeout_ns);
         /* Check if a SIGKILL arrived while sleeping */
         if (p->sig_pending & (1ULL << (SIGKILL - 1))) {
@@ -1660,7 +1738,7 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
             return -EINTR;
         }
         if (proc_has_deliverable_signal(p)) return timeout_or_val2 ? -EINTR : -ERESTARTSYS;
-        if (timeout_ns && arch_time_ns() >= start + timeout_ns) {
+        if (timeout_ns && p->sleep_timed_out) {
             return -ETIMEDOUT;
         }
         return 0;
@@ -1670,21 +1748,11 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
         void *ch = futex_chan(p->mm, uaddr);
         int max_w = (int)val;
         if (max_w <= 0) return 0;
-        int woken = 0;
-        for (int i = 0; i < MAX_PROCS && woken < max_w; i++) {
-            proc_t *t = &g_procs[i];
-            if (t->state == PROC_SLEEPING && t->wait_chan == ch) {
-                t->wait_chan = NULL;
-                t->sleep_until_ns = 0;
-                t->io_boost = true;
-                sched_enqueue(t);
-                woken++;
-            }
-        }
-        return woken;
+        return sched_futex_wake(ch, max_w);
     }
 
     if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE) {
+        if ((uaddr2 & 3ULL) != 0 || (int)val < 0 || (int)timeout_or_val2 < 0) return -EINVAL;
         if (cmd == FUTEX_CMP_REQUEUE) {
             uint32_t cur = 0;
             if (copy_from_user(&cur, uaddr, sizeof(cur)) < 0) return -EFAULT;
@@ -1692,26 +1760,7 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
         }
         void *ch1 = futex_chan(p->mm, uaddr);
         void *ch2 = futex_chan(p->mm, uaddr2);
-        int woken = 0;
-        int requeued = 0;
-        int max_wake = (int)val;
-        int max_req  = (int)timeout_or_val2;
-        for (int i = 0; i < MAX_PROCS; i++) {
-            proc_t *t = &g_procs[i];
-            if (t->state == PROC_SLEEPING && t->wait_chan == ch1) {
-                if (woken < max_wake) {
-                    t->wait_chan = NULL;
-                    t->sleep_until_ns = 0;
-                    sched_enqueue(t);
-                    woken++;
-                } else if (requeued < max_req) {
-                    t->wait_chan = ch2;
-                    sched_sync_proc(t);
-                    requeued++;
-                }
-            }
-        }
-        return woken + requeued;
+        return sched_futex_requeue(ch1, ch2, (int)val, (int)timeout_or_val2);
     }
 
     return -ENOSYS;

@@ -68,8 +68,8 @@ int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_
         strcpy(combined + blen, path);
     }
 
-    const char *segs[64];
-    size_t slens[64];
+    const char *segs[128];
+    size_t slens[128];
     int nsegs = 0;
 
     const char *p = combined;
@@ -84,11 +84,10 @@ int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_
         } else if (len == 2 && start[0] == '.' && start[1] == '.') {
             if (nsegs > 0) nsegs--;
         } else {
-            if (nsegs < 64) {
-                segs[nsegs] = start;
-                slens[nsegs] = len;
-                nsegs++;
-            }
+            if (nsegs >= 128) return -ENAMETOOLONG;
+            segs[nsegs] = start;
+            slens[nsegs] = len;
+            nsegs++;
         }
     }
 
@@ -412,8 +411,35 @@ static vfs_mount_t *find_best_mount(const char *norm_path, const char **rel_out)
     return best;
 }
 
+int vfs_check_perm(vnode_t *vn, int want_rwx, bool use_real_id) {
+    if (!vn || want_rwx == 0) return 0;
+    proc_t *p = proc_current();
+    if (!p) return 0;
+    uid_t uid = use_real_id ? p->uid : p->fsuid;
+    gid_t gid = use_real_id ? p->gid : p->fsgid;
+    if (uid == 0) {
+        /* Root always has R_OK and W_OK; for X_OK on non-dirs, at least one x bit must be set */
+        if ((want_rwx & 1) && !S_ISDIR(vn->mode) && (vn->mode & 0111) == 0) {
+            return -EACCES;
+        }
+        return 0;
+    }
+    int perm;
+    if (uid == vn->uid) {
+        perm = (int)((vn->mode >> 6) & 7);
+    } else {
+        bool in_grp = (gid == vn->gid);
+        for (int i = 0; !in_grp && i < p->ngroups; i++) {
+            if (p->groups[i] == vn->gid) in_grp = true;
+        }
+        perm = in_grp ? (int)((vn->mode >> 3) & 7) : (int)(vn->mode & 7);
+    }
+    return ((perm & want_rwx) == want_rwx) ? 0 : -EACCES;
+}
+
 static int vfs_lookup_path_internal(const char *cwd, const char *path, bool follow_last,
-                                    bool touch_expire, vnode_t **out_vn, char *resolved_path) {
+                                    bool touch_expire, bool use_real_id,
+                                    vnode_t **out_vn, char *resolved_path) {
     if (!path || path[0] == '\0') return -ENOENT;
 
     char work_cwd[MAX_PATH];
@@ -466,6 +492,10 @@ static int vfs_lookup_path_internal(const char *cwd, const char *path, bool foll
                 vnode_unref(cur);
                 return -ENOTDIR;
             }
+            if (vfs_check_perm(cur, 1 /* X_OK */, use_real_id) < 0) {
+                vnode_unref(cur);
+                return -EACCES;
+            }
 
             vnode_t *next = NULL;
             rc = cur->ops->lookup(cur, name, &next);
@@ -485,6 +515,12 @@ static int vfs_lookup_path_internal(const char *cwd, const char *path, bool foll
             /* Follow symlink if applicable (iteratively, zero stack recursion) */
             if (S_ISLNK(cur->mode) && (!is_last || eff_follow) &&
                 !(is_last && procfs_is_magic_ns(cur))) {
+                vnode_t *mfd = procfs_magic_fd_vnode(cur);
+                if (mfd) {
+                    vnode_unref(cur);
+                    cur = mfd;
+                    continue;
+                }
                 if (mnt->flags & MS_NOSYMFOLLOW) {
                     vnode_unref(cur);
                     return -ELOOP;
@@ -537,12 +573,17 @@ static int vfs_lookup_path_internal(const char *cwd, const char *path, bool foll
 
 int vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
                     vnode_t **out_vn, char *resolved_path) {
-    return vfs_lookup_path_internal(cwd, path, follow_last, true, out_vn, resolved_path);
+    return vfs_lookup_path_internal(cwd, path, follow_last, true, false, out_vn, resolved_path);
+}
+
+int vfs_lookup_path_ex(const char *cwd, const char *path, bool follow_last,
+                       bool use_real_id, vnode_t **out_vn, char *resolved_path) {
+    return vfs_lookup_path_internal(cwd, path, follow_last, true, use_real_id, out_vn, resolved_path);
 }
 
 int vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last,
                              vnode_t **out_vn, char *resolved_path) {
-    return vfs_lookup_path_internal(cwd, path, follow_last, false, out_vn, resolved_path);
+    return vfs_lookup_path_internal(cwd, path, follow_last, false, false, out_vn, resolved_path);
 }
 
 int vfs_lookup_parent(const char *cwd, const char *path,

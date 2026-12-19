@@ -417,9 +417,27 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
     case SYS_setpgid: {
         pid_t target = (pid_t)(int32_t)a0;
         pid_t pgid   = (pid_t)(int32_t)a1;
+        if (pgid < 0) return -EINVAL;
+        if (target < 0) return -ESRCH;
         proc_t *t = target ? proc_find(target) : p;
-        if (!t) return -ESRCH;
-        t->pgid = pgid ? pgid : t->pid;
+        if (!t || t->state == PROC_ZOMBIE) return -ESRCH;
+        if (t != p && t->ppid != p->tgid) return -ESRCH;
+        if (t != p && t->has_execed) return -EACCES;
+        if (t->sid != p->sid || t->pid == t->sid) return -EPERM;
+        pid_t np = pgid ? pgid : t->pid;
+        if (np != t->pid) {
+            bool found_pg = false;
+            for (int i = 0; i < MAX_PROCS; i++) {
+                proc_t *q = &g_procs[i];
+                if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE &&
+                    q->sid == p->sid && q->pgid == np) {
+                    found_pg = true;
+                    break;
+                }
+            }
+            if (!found_pg) return -EPERM;
+        }
+        t->pgid = np;
         return 0;
     }
     case SYS_getpgid: {
@@ -447,8 +465,14 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         return 0;
 
     case SYS_get_robust_list: {
-        if (a1) copy_to_user(a1, &p->robust_list_head, sizeof(vaddr_t));
-        if (a2) copy_to_user(a2, &p->robust_list_len, sizeof(size_t));
+        pid_t pid = (pid_t)(int32_t)a0;
+        if (pid < 0) return -EINVAL;
+        proc_t *t = pid ? proc_find(pid) : p;
+        if (!t || t->state == PROC_ZOMBIE) return -ESRCH;
+        if (t != p && p->euid != 0 && p->euid != t->uid && p->euid != t->euid) return -EPERM;
+        if (!a1 || !a2) return -EFAULT;
+        if (copy_to_user(a1, &t->robust_list_head, sizeof(vaddr_t)) < 0) return -EFAULT;
+        if (copy_to_user(a2, &t->robust_list_len, sizeof(size_t)) < 0) return -EFAULT;
         return 0;
     }
 
@@ -487,7 +511,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
 
     case SYS_sched_setscheduler: {
         pid_t pid = (pid_t)(int32_t)a0;
-        int policy = (int)(int32_t)a1 & ~0x40000000; /* strip SCHED_RESET_ON_FORK */
+        int raw_policy = (int)(int32_t)a1;
+        bool reset_on_fork = (raw_policy & 0x40000000) != 0;
+        int policy = raw_policy & ~0x40000000; /* strip SCHED_RESET_ON_FORK */
         if (pid < 0 || !a2) return -EINVAL;
         proc_t *t = (pid == 0) ? p : proc_find(pid);
         if (!t) return -ESRCH;
@@ -502,6 +528,8 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         }
         t->sched_policy = policy;
         t->sched_priority = prio;
+        if (reset_on_fork) t->sched_flags |= 1ULL;
+        else t->sched_flags &= ~1ULL;
         sched_sync_proc(t);
         return 0;
     }
@@ -511,7 +539,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (pid < 0) return -EINVAL;
         proc_t *t = (pid == 0) ? p : proc_find(pid);
         if (!t) return -ESRCH;
-        return t->sched_policy;
+        return t->sched_policy | ((t->sched_flags & 1ULL) ? 0x40000000 : 0);
     }
 
     case SYS_sched_setparam: {
@@ -663,11 +691,72 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         return 0;
     }
 
-    case SYS_setpriority:
-        p->nice = (int)(int32_t)a2;
-        return 0;
-    case SYS_getpriority:
-        return 20 - p->nice;
+    case SYS_setpriority: {
+        int which = (int)(int32_t)a0;
+        int who   = (int)(int32_t)a1;
+        int prio  = (int)(int32_t)a2;
+        if (which < 0 || which > 2) return -EINVAL;
+        if (who < 0) return -ESRCH;
+        if (prio < -20) prio = -20;
+        if (prio > 19)  prio = 19;
+        int64_t err = -ESRCH;
+        for (int i = 0; i < MAX_PROCS; i++) {
+            proc_t *t = &g_procs[i];
+            if (t->state == PROC_UNUSED || t->state == PROC_ZOMBIE) continue;
+            bool match = false;
+            if (which == 0 /* PRIO_PROCESS */) {
+                pid_t target = (who == 0) ? p->pid : (pid_t)who;
+                match = (t->pid == target);
+            } else if (which == 1 /* PRIO_PGRP */) {
+                pid_t target = (who == 0) ? p->pgid : (pid_t)who;
+                match = (t->pgid == target);
+            } else { /* PRIO_USER */
+                uid_t target = (who == 0) ? p->uid : (uid_t)who;
+                match = (t->uid == target);
+            }
+            if (!match) continue;
+            if (p->euid != 0 && p->euid != t->uid && p->euid != t->euid) {
+                err = -EPERM;
+                continue;
+            }
+            if (prio < t->nice && p->euid != 0) {
+                err = -EACCES;
+                continue;
+            }
+            t->nice = prio;
+            sched_sync_proc(t);
+            if (err == -ESRCH) err = 0;
+        }
+        return err;
+    }
+    case SYS_getpriority: {
+        int which = (int)(int32_t)a0;
+        int who   = (int)(int32_t)a1;
+        if (which < 0 || which > 2) return -EINVAL;
+        if (who < 0) return -ESRCH;
+        bool found = false;
+        int best_nice = 20;
+        for (int i = 0; i < MAX_PROCS; i++) {
+            proc_t *t = &g_procs[i];
+            if (t->state == PROC_UNUSED || t->state == PROC_ZOMBIE) continue;
+            bool match = false;
+            if (which == 0 /* PRIO_PROCESS */) {
+                pid_t target = (who == 0) ? p->pid : (pid_t)who;
+                match = (t->pid == target);
+            } else if (which == 1 /* PRIO_PGRP */) {
+                pid_t target = (who == 0) ? p->pgid : (pid_t)who;
+                match = (t->pgid == target);
+            } else { /* PRIO_USER */
+                uid_t target = (who == 0) ? p->uid : (uid_t)who;
+                match = (t->uid == target);
+            }
+            if (!match) continue;
+            found = true;
+            if (t->nice < best_nice) best_nice = t->nice;
+        }
+        if (!found) return -ESRCH;
+        return 20 - best_nice;
+    }
 
     case SYS_nanosleep: {
         struct timespec req;

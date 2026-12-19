@@ -8,15 +8,17 @@
 /*
  * Sparse In-Memory Read/Write Temporary Filesystem (tmpfs)
  * - Fast 128-byte inline buffer for tiny files / symlinks
- * - 2-level sparse 4 KiB page directory (512 x 512 = 1 GiB max per file)
+ * - 3-level sparse 4 KiB page tree (256 x 256 x 256 = 64 GiB max per file)
  *   backed directly by pmm_alloc_page() on demand, eliding all-zero page
- *   allocations so 300 MiB+ loop device images consume near-zero RAM.
+ *   allocations so huge sparse files and 300 MiB+ loop images consume near-zero RAM.
  */
 
 #define TMPFS_INLINE_MAX   128U
-#define TMPFS_L1_ENTRIES   512U
-#define TMPFS_L2_ENTRIES   512U
-#define TMPFS_MAX_PAGES    (TMPFS_L1_ENTRIES * TMPFS_L2_ENTRIES)
+#define TMPFS_L1_ENTRIES   256U
+#define TMPFS_L2_ENTRIES   256U
+#define TMPFS_L3_ENTRIES   256U
+#define TMPFS_L2_SPAN      ((uint64_t)TMPFS_L2_ENTRIES * TMPFS_L3_ENTRIES)
+#define TMPFS_MAX_PAGES    ((uint64_t)TMPFS_L1_ENTRIES * TMPFS_L2_ENTRIES * TMPFS_L3_ENTRIES)
 #define TMPFS_MAX_SIZE     ((uint64_t)TMPFS_MAX_PAGES * PAGE_SIZE)
 
 typedef struct tmpfs_dirent {
@@ -28,7 +30,7 @@ typedef struct tmpfs_dirent {
 typedef struct tmpfs_node {
     uint8_t         inline_buf[TMPFS_INLINE_MAX];
     bool            uses_pages;
-    paddr_t       **l1;            /* [TMPFS_L1_ENTRIES] of paddr_t[TMPFS_L2_ENTRIES] */
+    paddr_t      ***l1;            /* [L1][L2][L3] sparse 3-level page tree */
     uint64_t        alloc_pages;
     tmpfs_dirent_t *children;
     vnode_t        *parent;
@@ -53,50 +55,65 @@ static bool buf_is_all_zero(const uint8_t *p, size_t n) {
 
 static paddr_t tmpfs_get_page(tmpfs_node_t *tn, uint64_t pgoff, bool alloc) {
     if (pgoff >= TMPFS_MAX_PAGES) return 0;
-    uint32_t i1 = (uint32_t)(pgoff / TMPFS_L2_ENTRIES);
-    uint32_t i2 = (uint32_t)(pgoff % TMPFS_L2_ENTRIES);
+    uint32_t i1 = (uint32_t)(pgoff / TMPFS_L2_SPAN);
+    uint32_t rem = (uint32_t)(pgoff % TMPFS_L2_SPAN);
+    uint32_t i2 = rem / TMPFS_L3_ENTRIES;
+    uint32_t i3 = rem % TMPFS_L3_ENTRIES;
 
     if (!tn->l1) {
         if (!alloc) return 0;
-        tn->l1 = (paddr_t **)kzalloc(TMPFS_L1_ENTRIES * sizeof(paddr_t *));
+        tn->l1 = (paddr_t ***)kzalloc(TMPFS_L1_ENTRIES * sizeof(paddr_t **));
         if (!tn->l1) return 0;
     }
     if (!tn->l1[i1]) {
         if (!alloc) return 0;
-        tn->l1[i1] = (paddr_t *)kzalloc(TMPFS_L2_ENTRIES * sizeof(paddr_t));
+        tn->l1[i1] = (paddr_t **)kzalloc(TMPFS_L2_ENTRIES * sizeof(paddr_t *));
         if (!tn->l1[i1]) return 0;
     }
     if (!tn->l1[i1][i2]) {
         if (!alloc) return 0;
+        tn->l1[i1][i2] = (paddr_t *)kzalloc(TMPFS_L3_ENTRIES * sizeof(paddr_t));
+        if (!tn->l1[i1][i2]) return 0;
+    }
+    if (!tn->l1[i1][i2][i3]) {
+        if (!alloc) return 0;
         paddr_t pa = pmm_alloc_page();
         if (!pa) return 0;
         memset(pa_to_va(pa), 0, PAGE_SIZE);
-        tn->l1[i1][i2] = pa;
+        tn->l1[i1][i2][i3] = pa;
         tn->alloc_pages++;
     }
-    return tn->l1[i1][i2];
+    return tn->l1[i1][i2][i3];
 }
 
 static void tmpfs_free_page(tmpfs_node_t *tn, uint64_t pgoff) {
     if (!tn->l1 || pgoff >= TMPFS_MAX_PAGES) return;
-    uint32_t i1 = (uint32_t)(pgoff / TMPFS_L2_ENTRIES);
-    uint32_t i2 = (uint32_t)(pgoff % TMPFS_L2_ENTRIES);
-    if (!tn->l1[i1] || !tn->l1[i1][i2]) return;
-    pmm_free_page(tn->l1[i1][i2]);
-    tn->l1[i1][i2] = 0;
+    uint32_t i1 = (uint32_t)(pgoff / TMPFS_L2_SPAN);
+    uint32_t rem = (uint32_t)(pgoff % TMPFS_L2_SPAN);
+    uint32_t i2 = rem / TMPFS_L3_ENTRIES;
+    uint32_t i3 = rem % TMPFS_L3_ENTRIES;
+    if (!tn->l1[i1] || !tn->l1[i1][i2] || !tn->l1[i1][i2][i3]) return;
+    pmm_free_page(tn->l1[i1][i2][i3]);
+    tn->l1[i1][i2][i3] = 0;
     if (tn->alloc_pages > 0) tn->alloc_pages--;
 }
 
 static void tmpfs_free_all_pages(tmpfs_node_t *tn) {
     if (!tn->l1) return;
     for (uint32_t i1 = 0; i1 < TMPFS_L1_ENTRIES; i1++) {
-        paddr_t *l2 = tn->l1[i1];
+        paddr_t **l2 = tn->l1[i1];
         if (!l2) continue;
         for (uint32_t i2 = 0; i2 < TMPFS_L2_ENTRIES; i2++) {
-            if (l2[i2]) {
-                pmm_free_page(l2[i2]);
-                l2[i2] = 0;
+            paddr_t *l3 = l2[i2];
+            if (!l3) continue;
+            for (uint32_t i3 = 0; i3 < TMPFS_L3_ENTRIES; i3++) {
+                if (l3[i3]) {
+                    pmm_free_page(l3[i3]);
+                    l3[i3] = 0;
+                }
             }
+            kfree(l3);
+            l2[i2] = NULL;
         }
         kfree(l2);
         tn->l1[i1] = NULL;
@@ -287,7 +304,11 @@ static int tmpfs_unlink(vnode_t *dir, const char *name, bool is_dir) {
                 if (dir->nlink > 2) dir->nlink--;
             }
             *pp = de->next;
-            if (de->vn->nlink > 0) de->vn->nlink--;
+            if (is_dir) {
+                de->vn->nlink = 0;
+            } else if (de->vn->nlink > 0) {
+                de->vn->nlink--;
+            }
             vnode_unref(de->vn);
             kfree(de);
             return 0;
@@ -372,6 +393,59 @@ static int tmpfs_rename(vnode_t *old_dir, const char *old_name,
     return 0;
 }
 
+static bool tmpfs_is_ancestor(vnode_t *cand, vnode_t *dir) {
+    vnode_t *cur = dir;
+    for (int depth = 0; cur && depth < 512; depth++) {
+        if (cur == cand) return true;
+        tmpfs_node_t *tn = (tmpfs_node_t *)cur->fs_data;
+        if (!tn || !tn->parent || tn->parent == cur) break;
+        cur = tn->parent;
+    }
+    return false;
+}
+
+static int tmpfs_rename_exchange(vnode_t *old_dir, const char *old_name,
+                                 vnode_t *new_dir, const char *new_name) {
+    tmpfs_node_t *old_tn = (tmpfs_node_t *)old_dir->fs_data;
+    tmpfs_node_t *new_tn = (tmpfs_node_t *)new_dir->fs_data;
+    tmpfs_dirent_t *de1 = NULL, *de2 = NULL;
+    for (tmpfs_dirent_t *d = old_tn->children; d; d = d->next) {
+        if (strcmp(d->name, old_name) == 0) { de1 = d; break; }
+    }
+    if (!de1) return -ENOENT;
+    for (tmpfs_dirent_t *d = new_tn->children; d; d = d->next) {
+        if (strcmp(d->name, new_name) == 0) { de2 = d; break; }
+    }
+    if (!de2) return -ENOENT;
+    if (de1 == de2 || de1->vn == de2->vn) return 0;
+
+    vnode_t *v1 = de1->vn;
+    vnode_t *v2 = de2->vn;
+    if (old_dir != new_dir) {
+        if (S_ISDIR(v1->mode) && tmpfs_is_ancestor(v1, new_dir)) return -EINVAL;
+        if (S_ISDIR(v2->mode) && tmpfs_is_ancestor(v2, old_dir)) return -EINVAL;
+    }
+
+    de1->vn = v2;
+    de2->vn = v1;
+
+    if (old_dir != new_dir) {
+        if (S_ISDIR(v1->mode)) {
+            tmpfs_node_t *tn1 = (tmpfs_node_t *)v1->fs_data;
+            if (tn1) tn1->parent = new_dir;
+            if (old_dir->nlink > 2) old_dir->nlink--;
+            new_dir->nlink++;
+        }
+        if (S_ISDIR(v2->mode)) {
+            tmpfs_node_t *tn2 = (tmpfs_node_t *)v2->fs_data;
+            if (tn2) tn2->parent = old_dir;
+            if (new_dir->nlink > 2) new_dir->nlink--;
+            old_dir->nlink++;
+        }
+    }
+    return 0;
+}
+
 static int tmpfs_readdir(vnode_t *dir, off_t *off, char *name_out, size_t name_max,
                          ino_t *ino_out, uint8_t *type_out) {
     tmpfs_node_t *tn = (tmpfs_node_t *)dir->fs_data;
@@ -434,10 +508,15 @@ static int tmpfs_truncate(vnode_t *vn, off_t new_size) {
             first_pg++;
         }
         for (uint64_t p = first_pg; p <= old_last_pg && p < TMPFS_MAX_PAGES; p++) {
-            /* Skip entire unallocated L2 tables quickly */
-            uint32_t i1 = (uint32_t)(p / TMPFS_L2_ENTRIES);
+            uint32_t i1 = (uint32_t)(p / TMPFS_L2_SPAN);
             if (!tn->l1[i1]) {
-                p = (uint64_t)(i1 + 1) * TMPFS_L2_ENTRIES - 1;
+                p = (uint64_t)(i1 + 1) * TMPFS_L2_SPAN - 1;
+                continue;
+            }
+            uint32_t rem = (uint32_t)(p % TMPFS_L2_SPAN);
+            uint32_t i2 = rem / TMPFS_L3_ENTRIES;
+            if (!tn->l1[i1][i2]) {
+                p = (uint64_t)i1 * TMPFS_L2_SPAN + (uint64_t)(i2 + 1) * TMPFS_L3_ENTRIES - 1;
                 continue;
             }
             tmpfs_free_page(tn, p);
@@ -499,7 +578,8 @@ static const vnode_ops_t tmpfs_ops = {
     .unlink   = tmpfs_unlink,
     .link     = tmpfs_link,
     .symlink  = tmpfs_symlink,
-    .rename   = tmpfs_rename,
+    .rename          = tmpfs_rename,
+    .rename_exchange = tmpfs_rename_exchange,
     .readdir  = tmpfs_readdir,
     .readlink = tmpfs_readlink,
     .truncate = tmpfs_truncate,
