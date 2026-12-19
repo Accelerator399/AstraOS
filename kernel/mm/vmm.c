@@ -508,15 +508,8 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
         }
     }
 
-    /* Unmap and unref physical pages in range (skipping unmapped subtrees) */
-    for (vaddr_t va = arch_mmu_next_mapped(mm->pgtbl_pa, start, end);
-         va < end;
-         va = arch_mmu_next_mapped(mm->pgtbl_pa, va + PAGE_SIZE, end)) {
-        paddr_t old_pa = 0;
-        if (arch_mmu_unmap(mm->pgtbl_pa, va, &old_pa) == 0) {
-            pmm_ref_dec(old_pa);
-        }
-    }
+    /* Unmap and unref physical pages in range with batched TLB invalidation */
+    arch_mmu_unmap_range(mm->pgtbl_pa, start, end);
 
     /* Update/split/remove overlapping VMAs */
     vma_t **pp = &mm->vmas;
@@ -591,6 +584,10 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
         if (v->flags & VMA_LOCKED) lck += (size_t)(v->end - v->start) >> PAGE_SHIFT;
     }
     mm->locked_pages = lck;
+    /* Rewind mmap cursor so repeated mmap/munmap reuses VAs and L0 page tables */
+    if (start >= USER_MMAP_BASE && start < mm->mmap_cursor) {
+        mm->mmap_cursor = start;
+    }
     return 0;
 }
 
@@ -688,6 +685,8 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
 
         v->prot = prot;
         uint32_t new_flags = prot_to_pte_flags(prot);
+        vaddr_t flush_vas[32];
+        size_t flushed = 0;
         for (vaddr_t va = arch_mmu_next_mapped(mm->pgtbl_pa, v->start, v->end);
              va < v->end;
              va = arch_mmu_next_mapped(mm->pgtbl_pa, va + PAGE_SIZE, v->end)) {
@@ -710,7 +709,15 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
             }
             if (f & PTE_FLAG_X) pmm_mark_exec(pa);
             *pte = arch_make_pte(pa, f);
-            arch_tlb_flush_mm_va(mm->pgtbl_pa, va);
+            if (flushed < 32) flush_vas[flushed] = va;
+            flushed++;
+        }
+        if (flushed > 32) {
+            arch_tlb_flush_mm(mm->pgtbl_pa);
+        } else {
+            for (size_t i = 0; i < flushed; i++) {
+                arch_tlb_flush_mm_va(mm->pgtbl_pa, flush_vas[i]);
+            }
         }
     }
     return 0;
@@ -977,7 +984,36 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
     if (used_ro_cache) flags |= PTE_FLAG_COW;
     if (vma->flags & VMA_MAP_SHARED) flags |= PTE_FLAG_SHARED;
     *pte = arch_make_pte(pa, flags);
-    arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
+    if (arch_tlb_caches_invalid_pte()) {
+        arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
+    }
+    /* Sequential demand-zero fault-ahead for private writable non-exec anon VMAs */
+    if (!vma->vn && !(vma->flags & VMA_MAP_SHARED) &&
+        (vma->prot & VMA_PROT_WRITE) && !(vma->prot & VMA_PROT_EXEC)) {
+        size_t i0 = (size_t)((page_va >> PAGE_SHIFT) & 0x1FFULL);
+        if (i0 >= 2 && page_va >= vma->start + 2 * PAGE_SIZE &&
+            arch_pte_is_valid(pte[-1]) && arch_pte_is_valid(pte[-2]) &&
+            pmm_free_pages_count() > 8192) {
+            size_t max_extra = 15;
+            if (i0 >= 16 && page_va >= vma->start + 16 * PAGE_SIZE &&
+                arch_pte_is_valid(pte[-8]) && arch_pte_is_valid(pte[-16])) {
+                max_extra = 31;
+            }
+            size_t l0_rem = 511 - i0;
+            size_t vma_rem = (size_t)((vma->end - page_va) >> PAGE_SHIFT);
+            if (vma_rem > 0) vma_rem--;
+            size_t extra = max_extra;
+            if (extra > l0_rem) extra = l0_rem;
+            if (extra > vma_rem) extra = vma_rem;
+            for (size_t k = 1; k <= extra; k++) {
+                if (arch_pte_is_valid(pte[k])) break;
+                paddr_t pa_k = pmm_alloc_page();
+                if (!pa_k) break;
+                memset(pa_to_va(pa_k), 0, PAGE_SIZE);
+                pte[k] = arch_make_pte(pa_k, flags);
+            }
+        }
+    }
     if (need_icache) {
         arch_icache_flush();
     }

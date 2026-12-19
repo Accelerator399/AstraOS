@@ -24,6 +24,13 @@ typedef struct mem_region {
 static mem_region_t regions[2];
 static int num_regions = 0;
 
+/* O(1) LIFO hot free-frame cache for clean non-exec frames (up to 64 MiB).
+ * Cached frames keep their bitmap bit set and refcnt == 0 so multi-page
+ * scans never collide and double-free is safely ignored. */
+#define PMM_HOT_CAP 16384
+static uint32_t pmm_hot_stack[PMM_HOT_CAP];
+static size_t   pmm_hot_top = 0;
+
 static inline bool bmp_get(const uint8_t *bmp, size_t idx) {
     return (bmp[idx >> 3] & (1U << (idx & 7))) != 0;
 }
@@ -73,12 +80,43 @@ static void init_one_region(mem_region_t *r, paddr_t start, paddr_t end) {
 
 void pmm_init(paddr_t start0, paddr_t end0, paddr_t start1, paddr_t end1) {
     num_regions = 0;
+    pmm_hot_top = 0;
     if (end0 > start0) init_one_region(&regions[num_regions], start0, end0);
     if (end1 > start1) init_one_region(&regions[num_regions], start1, end1);
     kprintf("[pmm] Initialized %d region(s): %lu MiB (%lu free pages)\n",
             num_regions,
             (pmm_total_pages() * PAGE_SIZE) / (1024ULL * 1024ULL),
             pmm_free_pages_count());
+}
+
+static void pmm_hot_drain(size_t max_drain) {
+    while (pmm_hot_top > 0 && max_drain > 0) {
+        uint32_t ent = pmm_hot_stack[--pmm_hot_top];
+        int ri = (int)(ent >> 31);
+        size_t idx = (size_t)(ent & 0x7FFFFFFFU);
+        mem_region_t *r = &regions[ri];
+        bmp_clr(r->bitmap, idx);
+        r->free_cnt++;
+        if (idx < r->hint) r->hint = idx;
+        max_drain--;
+    }
+}
+
+static inline void pmm_release_idx(mem_region_t *r, size_t idx) {
+    if (!bmp_get(r->exec_bmp, idx)) {
+        if (pmm_hot_top < PMM_HOT_CAP) {
+            int ri = (int)(r - regions);
+            pmm_hot_stack[pmm_hot_top++] = ((uint32_t)ri << 31) | (uint32_t)idx;
+            return;
+        }
+        bmp_clr(r->bitmap, idx);
+        r->free_cnt++;
+        if (idx < r->hint) r->hint = idx;
+        return;
+    }
+    bmp_clr(r->bitmap, idx);
+    r->free_cnt++;
+    if (idx > r->exec_hint) r->exec_hint = idx;
 }
 
 static mem_region_t *find_region(paddr_t pa, size_t *idx_out) {
@@ -103,28 +141,35 @@ void pmm_mark_exec(paddr_t pa) {
 paddr_t pmm_alloc_exec_page(void) {
     /* Allocate executable frames from the top of RAM downward, keeping code
      * frames compact and segregated from writable data/stack/slab frames. */
-    for (int i = num_regions - 1; i >= 0; i--) {
-        mem_region_t *r = &regions[i];
-        if (r->free_cnt == 0) continue;
-        size_t lo = r->meta_pages;
-        size_t hi = r->num_pages - 1;
-        size_t pos = r->exec_hint;
-        if (pos < lo || pos > hi) pos = hi;
-        size_t span = hi - lo + 1;
-        for (size_t step = 0; step < span; step++) {
-            size_t idx = (pos >= lo + step) ? (pos - step) : (hi - (step - (pos - lo) - 1));
-            if ((idx & 7) == 7 && idx >= lo + 7 && r->bitmap[idx >> 3] == 0xFFU && step + 7 < span) {
-                step += 7;
-                continue;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        for (int i = num_regions - 1; i >= 0; i--) {
+            mem_region_t *r = &regions[i];
+            if (r->free_cnt == 0) continue;
+            size_t lo = r->meta_pages;
+            size_t hi = r->num_pages - 1;
+            size_t pos = r->exec_hint;
+            if (pos < lo || pos > hi) pos = hi;
+            size_t span = hi - lo + 1;
+            for (size_t step = 0; step < span; step++) {
+                size_t idx = (pos >= lo + step) ? (pos - step) : (hi - (step - (pos - lo) - 1));
+                if ((idx & 7) == 7 && idx >= lo + 7 && r->bitmap[idx >> 3] == 0xFFU && step + 7 < span) {
+                    step += 7;
+                    continue;
+                }
+                if (!bmp_get(r->bitmap, idx)) {
+                    bmp_set(r->bitmap, idx);
+                    bmp_set(r->exec_bmp, idx);
+                    r->refcnt[idx] = 1;
+                    r->free_cnt--;
+                    r->exec_hint = (idx > lo) ? (idx - 1) : hi;
+                    return r->base + ((uint64_t)idx << PAGE_SHIFT);
+                }
             }
-            if (!bmp_get(r->bitmap, idx)) {
-                bmp_set(r->bitmap, idx);
-                bmp_set(r->exec_bmp, idx);
-                r->refcnt[idx] = 1;
-                r->free_cnt--;
-                r->exec_hint = (idx > lo) ? (idx - 1) : hi;
-                return r->base + ((uint64_t)idx << PAGE_SHIFT);
-            }
+        }
+        if (attempt == 0 && pmm_hot_top > 0) {
+            pmm_hot_drain(256);
+        } else {
+            break;
         }
     }
     kprintf("[pmm] WARNING: Out of physical memory (exec)!\n");
@@ -132,6 +177,15 @@ paddr_t pmm_alloc_exec_page(void) {
 }
 
 paddr_t pmm_alloc_page(void) {
+    /* O(1) LIFO hot-frame reuse for clean non-exec frames */
+    if (pmm_hot_top > 0) {
+        uint32_t ent = pmm_hot_stack[--pmm_hot_top];
+        int ri = (int)(ent >> 31);
+        size_t idx = (size_t)(ent & 0x7FFFFFFFU);
+        mem_region_t *r = &regions[ri];
+        r->refcnt[idx] = 1;
+        return r->base + ((uint64_t)idx << PAGE_SHIFT);
+    }
     /* Pass 1: circular next-fit preferring clean non-exec frames */
     for (int i = 0; i < num_regions; i++) {
         mem_region_t *r = &regions[i];
@@ -183,36 +237,43 @@ paddr_t pmm_alloc_pages(size_t count) {
     if (count == 1) return pmm_alloc_page();
 
     /* Pass 1: circular next-fit scan skipping exec-marked frames */
-    for (int i = 0; i < num_regions; i++) {
-        mem_region_t *r = &regions[i];
-        if (r->free_cnt < count) continue;
-        size_t lo = r->meta_pages;
-        size_t n = r->num_pages;
-        size_t pos = r->hint;
-        if (pos < lo || pos >= n) pos = lo;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        for (int i = 0; i < num_regions; i++) {
+            mem_region_t *r = &regions[i];
+            if (r->free_cnt < count) continue;
+            size_t lo = r->meta_pages;
+            size_t n = r->num_pages;
+            size_t pos = r->hint;
+            if (pos < lo || pos >= n) pos = lo;
 
-        for (int half = 0; half < 2; half++) {
-            size_t seg_start = (half == 0) ? pos : lo;
-            size_t seg_end   = (half == 0) ? n : MIN(pos + count - 1, n);
-            size_t run = 0;
-            size_t start_idx = 0;
-            for (size_t idx = seg_start; idx < seg_end; idx++) {
-                if (!bmp_get(r->bitmap, idx) && !bmp_get(r->exec_bmp, idx)) {
-                    if (run == 0) start_idx = idx;
-                    run++;
-                    if (run == count) {
-                        for (size_t j = 0; j < count; j++) {
-                            bmp_set(r->bitmap, start_idx + j);
-                            r->refcnt[start_idx + j] = 1;
+            for (int half = 0; half < 2; half++) {
+                size_t seg_start = (half == 0) ? pos : lo;
+                size_t seg_end   = (half == 0) ? n : MIN(pos + count - 1, n);
+                size_t run = 0;
+                size_t start_idx = 0;
+                for (size_t idx = seg_start; idx < seg_end; idx++) {
+                    if (!bmp_get(r->bitmap, idx) && !bmp_get(r->exec_bmp, idx)) {
+                        if (run == 0) start_idx = idx;
+                        run++;
+                        if (run == count) {
+                            for (size_t j = 0; j < count; j++) {
+                                bmp_set(r->bitmap, start_idx + j);
+                                r->refcnt[start_idx + j] = 1;
+                            }
+                            r->free_cnt -= count;
+                            r->hint = (start_idx + count < n) ? (start_idx + count) : lo;
+                            return r->base + ((uint64_t)start_idx << PAGE_SHIFT);
                         }
-                        r->free_cnt -= count;
-                        r->hint = (start_idx + count < n) ? (start_idx + count) : lo;
-                        return r->base + ((uint64_t)start_idx << PAGE_SHIFT);
+                    } else {
+                        run = 0;
                     }
-                } else {
-                    run = 0;
                 }
             }
+        }
+        if (attempt == 0 && pmm_hot_top > 0) {
+            pmm_hot_drain(pmm_hot_top);
+        } else {
+            break;
         }
     }
 
@@ -252,13 +313,9 @@ void pmm_free_page(paddr_t pa) {
     size_t idx = 0;
     mem_region_t *r = find_region(pa, &idx);
     if (!r) return;
-    if (!bmp_get(r->bitmap, idx)) return;
+    if (!bmp_get(r->bitmap, idx) || r->refcnt[idx] == 0) return;
     r->refcnt[idx] = 0;
-    bmp_clr(r->bitmap, idx);
-    r->free_cnt++;
-    if (bmp_get(r->exec_bmp, idx)) {
-        if (idx > r->exec_hint) r->exec_hint = idx;
-    }
+    pmm_release_idx(r, idx);
 }
 
 void pmm_free_pages(paddr_t pa, size_t count) {
@@ -282,11 +339,7 @@ uint32_t pmm_ref_dec(paddr_t pa) {
     r->refcnt[idx]--;
     uint32_t rem = r->refcnt[idx];
     if (rem == 0) {
-        bmp_clr(r->bitmap, idx);
-        r->free_cnt++;
-        if (bmp_get(r->exec_bmp, idx)) {
-            if (idx > r->exec_hint) r->exec_hint = idx;
-        }
+        pmm_release_idx(r, idx);
     }
     return rem;
 }
@@ -305,7 +358,7 @@ size_t pmm_total_pages(void) {
 }
 
 size_t pmm_free_pages_count(void) {
-    size_t f = 0;
+    size_t f = pmm_hot_top;
     for (int i = 0; i < num_regions; i++) f += regions[i].free_cnt;
     return f;
 }

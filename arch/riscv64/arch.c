@@ -511,6 +511,62 @@ int arch_mmu_unmap(paddr_t root_pa, vaddr_t va, paddr_t *old_pa) {
     return 0;
 }
 
+void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
+    if (!root_pa) return;
+    vaddr_t va = PAGE_ALIGN_DOWN(start);
+    end = PAGE_ALIGN_UP(end);
+    if (end <= va) return;
+
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    vaddr_t flush_vas[32];
+    size_t unmapped = 0;
+
+    while (va < end) {
+        uint64_t i2 = (va >> 30) & 0x1FF;
+        uint64_t e2 = pt2[i2];
+        if (!(e2 & RV_PTE_V) || (e2 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) {
+            vaddr_t next = ((va >> 30) + 1ULL) << 30;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t *pt1 = (uint64_t *)pa_to_va(((e2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i1 = (va >> 21) & 0x1FF;
+        uint64_t e1 = pt1[i1];
+        if (!(e1 & RV_PTE_V) || (e1 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) {
+            vaddr_t next = ((va >> 21) + 1ULL) << 21;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t *pt0 = (uint64_t *)pa_to_va(((e1 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i0 = (va >> 12) & 0x1FF;
+        while (i0 < 512 && va < end) {
+            uint64_t e0 = pt0[i0];
+            if (e0 & (RV_PTE_V | RV_PTE_PROTNONE)) {
+                paddr_t pa = ((e0 >> 10) & 0xFFFFFFFFFFFULL) << 12;
+                pt0[i0] = 0;
+                pmm_ref_dec(pa);
+                if (unmapped < 32) {
+                    flush_vas[unmapped] = va;
+                }
+                unmapped++;
+            }
+            i0++;
+            va += PAGE_SIZE;
+        }
+    }
+
+    if (unmapped == 0) return;
+    if (unmapped > 32) {
+        arch_tlb_flush_mm(root_pa);
+    } else {
+        for (size_t i = 0; i < unmapped; i++) {
+            arch_tlb_flush_mm_va(root_pa, flush_vas[i]);
+        }
+    }
+}
+
 void arch_fpu_activate(struct proc *p) {
     if (!p || !p->tf) return;
     if (g_fpu_owner == p) {

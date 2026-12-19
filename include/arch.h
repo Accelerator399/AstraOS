@@ -153,6 +153,7 @@ void     arch_icache_flush(void);
 
 int      arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags);
 int      arch_mmu_unmap(paddr_t root_pa, vaddr_t va, paddr_t *old_pa);
+void     arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end);
 pte_t   *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc);
 vaddr_t  arch_mmu_next_mapped(paddr_t root_pa, vaddr_t va, vaddr_t end);
 vaddr_t  arch_mmu_check_user_range(paddr_t root_pa, vaddr_t start, vaddr_t end, bool need_write);
@@ -160,6 +161,12 @@ bool     arch_pte_is_valid(pte_t pte);
 paddr_t  arch_pte_to_pa(pte_t pte);
 uint32_t arch_pte_to_flags(pte_t pte);
 pte_t    arch_make_pte(paddr_t pa, uint32_t flags);
+
+#if defined(ARCH_LOONGARCH64)
+static inline bool arch_tlb_caches_invalid_pte(void) { return true; }
+#else
+static inline bool arch_tlb_caches_invalid_pte(void) { return false; }
+#endif
 
 /* Context switch, lazy FPU management & user-mode return */
 struct proc;

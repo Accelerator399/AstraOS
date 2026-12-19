@@ -386,22 +386,26 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         }
 
         size_t copy_len = MIN(old_len, new_len);
-        for (size_t off = 0; off < copy_len; off += PAGE_SIZE) {
-            pte_t *spte = arch_mmu_walk(mm->pgtbl_pa, old_addr + off, false);
-            if (spte && arch_pte_is_valid(*spte)) {
-                paddr_t pa = arch_pte_to_pa(*spte);
-                uint32_t f = arch_pte_to_flags(*spte);
-                pmm_ref_inc(pa);
-                if (saved_vn && (saved_flags & VMA_MAP_SHARED) && S_ISREG(saved_vn->mode)) {
-                    mm_shared_file_page_inc(saved_vn, saved_off + (off_t)off, pa);
-                }
-                arch_mmu_map(mm->pgtbl_pa, new_addr + off, pa, f);
+        for (vaddr_t va = arch_mmu_next_mapped(mm->pgtbl_pa, old_addr, old_addr + copy_len);
+             va < old_addr + copy_len;
+             va = arch_mmu_next_mapped(mm->pgtbl_pa, va + PAGE_SIZE, old_addr + copy_len)) {
+            pte_t *spte = arch_mmu_walk(mm->pgtbl_pa, va, false);
+            if (!spte || !arch_pte_is_valid(*spte)) continue;
+            size_t off = (size_t)(va - old_addr);
+            paddr_t pa = arch_pte_to_pa(*spte);
+            uint32_t f = arch_pte_to_flags(*spte);
+            pte_t *dpte = arch_mmu_walk(mm->pgtbl_pa, new_addr + off, true);
+            if (!dpte) continue;
+            pmm_ref_inc(pa);
+            if (saved_vn && (saved_flags & VMA_MAP_SHARED) && S_ISREG(saved_vn->mode)) {
+                mm_shared_file_page_inc(saved_vn, saved_off + (off_t)off, pa);
             }
+            *dpte = arch_make_pte(pa, f);
         }
         if (saved_vn) vnode_unref(saved_vn);
         mm_remove_range(mm, old_addr, old_addr + old_len);
         mm_recount_locked(mm);
-        arch_tlb_flush_all();
+        arch_tlb_flush_mm(mm->pgtbl_pa);
         return (int64_t)new_addr;
     }
 
@@ -488,12 +492,7 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             } else if (advice == 4 /* MADV_DONTNEED */) {
                 if (v->flags & VMA_LOCKED) return -EINVAL;
                 if (!(v->flags & VMA_MAP_SHARED)) {
-                    for (vaddr_t va = cur; va < seg_end; va += PAGE_SIZE) {
-                        paddr_t old_pa = 0;
-                        if (arch_mmu_unmap(mm->pgtbl_pa, va, &old_pa) == 0 && old_pa) {
-                            pmm_ref_dec(old_pa);
-                        }
-                    }
+                    arch_mmu_unmap_range(mm->pgtbl_pa, cur, seg_end);
                 }
             } else if (advice == 3 /* MADV_WILLNEED */) {
                 mm_populate_range(mm, cur, seg_end);
