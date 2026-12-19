@@ -270,11 +270,14 @@ uint64_t arch_rtc_epoch_sec(void) {
 }
 
 void arch_timer_set_next(uint64_t delta_ns) {
-    uint64_t ticks = (delta_ns / 1000ULL) * (la_freq_hz / 1000000ULL);
-    if (ticks < 1000) ticks = 1000;
+    uint64_t ticks = (__builtin_expect(la_freq_hz == 100000000ULL, 1))
+                   ? (delta_ns / 10ULL)
+                   : ((delta_ns / 1000ULL) * (la_freq_hz / 1000000ULL));
+    if (ticks < 500) ticks = 500; /* 5 us floor at 100 MHz */
     /* One-shot timer: En=1 (bit 0), Periodic=0 (bit 1), InitVal aligned to 4 */
     uint64_t tcfg = (ticks & ~3ULL) | 1ULL;
     CSR_WRITE(0x41, tcfg); /* CSR_TCFG */
+    CSR_WRITE(0x44, 1ULL); /* Clear any stale latched TI via CSR_TICLR */
 }
 
 void arch_init_trap(void) {
@@ -661,6 +664,7 @@ void la_trap_handler(trapframe_t *tf) {
         tf->era += 4;
         syscall_dispatch(tf);
         if (g_current) {
+            sched_check_rt_preempt();
             proc_check_signals(tf);
             if (g_current->need_resched) {
                 g_current->need_resched = false;
@@ -693,6 +697,13 @@ void la_trap_handler(trapframe_t *tf) {
         if (g_current && g_current->mm && tf->badv < USER_VA_MAX) {
             if (mm_handle_fault(g_current->mm, tf->badv, is_write, is_exec) == 0) {
                 g_uaccess_fixup_pc = saved_fixup;
+                if (from_user && g_current) {
+                    sched_check_rt_preempt();
+                    if (g_current->need_resched) {
+                        g_current->need_resched = false;
+                        sched_yield();
+                    }
+                }
                 return;
             }
         }

@@ -251,7 +251,30 @@ paddr_t pmm_alloc_pages(size_t count) {
                 size_t seg_end   = (half == 0) ? n : MIN(pos + count - 1, n);
                 size_t run = 0;
                 size_t start_idx = 0;
-                for (size_t idx = seg_start; idx < seg_end; idx++) {
+                for (size_t idx = seg_start; idx < seg_end; ) {
+                    if ((idx & 7U) == 0 && idx + 8 <= seg_end) {
+                        uint8_t busy = r->bitmap[idx >> 3] | r->exec_bmp[idx >> 3];
+                        if (busy == 0xFFU) {
+                            run = 0;
+                            idx += 8;
+                            continue;
+                        }
+                        if (busy == 0) {
+                            if (run == 0) start_idx = idx;
+                            if (run + 8 >= count) {
+                                for (size_t j = 0; j < count; j++) {
+                                    bmp_set(r->bitmap, start_idx + j);
+                                    r->refcnt[start_idx + j] = 1;
+                                }
+                                r->free_cnt -= count;
+                                r->hint = (start_idx + count < n) ? (start_idx + count) : lo;
+                                return r->base + ((uint64_t)start_idx << PAGE_SHIFT);
+                            }
+                            run += 8;
+                            idx += 8;
+                            continue;
+                        }
+                    }
                     if (!bmp_get(r->bitmap, idx) && !bmp_get(r->exec_bmp, idx)) {
                         if (run == 0) start_idx = idx;
                         run++;
@@ -267,6 +290,7 @@ paddr_t pmm_alloc_pages(size_t count) {
                     } else {
                         run = 0;
                     }
+                    idx++;
                 }
             }
         }
@@ -283,7 +307,35 @@ paddr_t pmm_alloc_pages(size_t count) {
         if (r->free_cnt < count) continue;
         size_t run = 0;
         size_t start_idx = 0;
-        for (size_t idx = r->meta_pages; idx < r->num_pages; idx++) {
+        size_t n = r->num_pages;
+        for (size_t idx = r->meta_pages; idx < n; ) {
+            if ((idx & 7U) == 0 && idx + 8 <= n) {
+                uint8_t busy = r->bitmap[idx >> 3];
+                if (busy == 0xFFU) {
+                    run = 0;
+                    idx += 8;
+                    continue;
+                }
+                if (busy == 0) {
+                    if (run == 0) start_idx = idx;
+                    if (run + 8 >= count) {
+                        for (size_t j = 0; j < count; j++) {
+                            bmp_set(r->bitmap, start_idx + j);
+                            r->refcnt[start_idx + j] = 1;
+                            if (bmp_get(r->exec_bmp, start_idx + j)) {
+                                bmp_clr(r->exec_bmp, start_idx + j);
+                                memset(pa_to_va(r->base + ((uint64_t)(start_idx + j) << PAGE_SHIFT)),
+                                       0, PAGE_SIZE);
+                            }
+                        }
+                        r->free_cnt -= count;
+                        return r->base + ((uint64_t)start_idx << PAGE_SHIFT);
+                    }
+                    run += 8;
+                    idx += 8;
+                    continue;
+                }
+            }
             if (!bmp_get(r->bitmap, idx)) {
                 if (run == 0) start_idx = idx;
                 run++;
@@ -303,6 +355,7 @@ paddr_t pmm_alloc_pages(size_t count) {
             } else {
                 run = 0;
             }
+            idx++;
         }
     }
     return 0;

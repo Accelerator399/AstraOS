@@ -936,6 +936,10 @@ void file_ref(file_t *f) {
 void file_unref(file_t *f) {
     if (!f) return;
     if (--f->refcount == 0) {
+        if (f->pm_qos_dma_zero) {
+            f->pm_qos_dma_zero = false;
+            sched_pm_qos_dma_zero(-1);
+        }
         flock_release_ofd(f);
         if (f->type == FILE_TYPE_PIPE) {
             pipe_close(f);
@@ -1057,6 +1061,16 @@ ssize_t file_write(file_t *f, const void *buf, size_t len) {
     off_t woff = f->offset;
     ssize_t n = f->vn->ops->write(f->vn, buf, len, woff);
     if (n > 0) {
+        if (__builtin_expect(S_ISCHR(f->vn->mode) &&
+                             f->vn->rdev == ((10ULL << 8) | 59ULL) && len >= 4, 0)) {
+            int32_t lat_us = 0;
+            memcpy(&lat_us, buf, 4);
+            bool want_zero = (lat_us >= 0 && lat_us <= 100);
+            if (want_zero != f->pm_qos_dma_zero) {
+                f->pm_qos_dma_zero = want_zero;
+                sched_pm_qos_dma_zero(want_zero ? 1 : -1);
+            }
+        }
         mm_notify_vnode_write(f->vn, buf, (size_t)n, woff);
         f->offset += n;
         if (g_inotify_active > 0) inotify_emit_path(f->path, f->vn, IN_MODIFY);

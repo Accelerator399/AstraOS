@@ -269,6 +269,7 @@ typedef struct file {
     uint64_t    signalfd_mask;
     uint32_t    memfd_seals;
     bool        is_memfd;
+    bool        pm_qos_dma_zero;
     uint32_t    mount_gen;
     uint64_t    mount_flags;
     char        path[MAX_PATH];

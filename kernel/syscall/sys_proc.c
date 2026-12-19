@@ -531,6 +531,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (reset_on_fork) t->sched_flags |= 1ULL;
         else t->sched_flags &= ~1ULL;
         sched_sync_proc(t);
+        if (t != p && t->state == PROC_RUNNABLE && t->sched_priority > p->sched_priority) {
+            p->need_resched = true;
+        }
         return 0;
     }
 
@@ -556,6 +559,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         }
         t->sched_priority = prio;
         sched_sync_proc(t);
+        if (t != p && t->state == PROC_RUNNABLE && t->sched_priority > p->sched_priority) {
+            p->need_resched = true;
+        }
         return 0;
     }
 
@@ -654,6 +660,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         t->sched_deadline = attr.sched_deadline;
         t->sched_period   = attr.sched_period ? attr.sched_period : attr.sched_deadline;
         sched_sync_proc(t);
+        if (t != p && t->state == PROC_RUNNABLE && t->sched_priority > p->sched_priority) {
+            p->need_resched = true;
+        }
         return 0;
     }
 
@@ -764,18 +773,24 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000LL) return -EINVAL;
         uint64_t dt = (uint64_t)req.tv_sec * 1000000000ULL + (uint64_t)req.tv_nsec;
         if (dt > 0) {
-            uint64_t start = arch_time_ns();
-            uint64_t target = start + dt;
-            while (arch_time_ns() < target) {
+            uint64_t now = arch_time_ns();
+            uint64_t target = now + dt;
+            while ((now = arch_time_ns()) < target) {
                 if (proc_has_deliverable_signal(p)) {
                     if (a1) {
-                        uint64_t rem = target - arch_time_ns();
+                        uint64_t rem = target - now;
                         struct timespec rts = { (int64_t)(rem / 1000000000ULL), (int64_t)(rem % 1000000000ULL) };
                         if (copy_to_user(a1, &rts, sizeof(rts)) < 0) return -EFAULT;
                     }
                     return -EINTR;
                 }
-                sched_sleep(NULL, target - arch_time_ns());
+                if (p->sched_priority > 0 && target - now <= 15000ULL) {
+                    while (arch_time_ns() < target) {
+                        asm volatile("" ::: "memory");
+                    }
+                    break;
+                }
+                sched_sleep_until(NULL, target);
             }
         }
         return 0;
@@ -802,16 +817,22 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         } else {
             target = now + (uint64_t)req.tv_sec * 1000000000ULL + (uint64_t)req.tv_nsec;
         }
-        while (arch_time_ns() < target) {
+        while ((now = arch_time_ns()) < target) {
             if (proc_has_deliverable_signal(p)) {
                 if (!(flags & 1) && a3) {
-                    uint64_t rem = target - arch_time_ns();
+                    uint64_t rem = target - now;
                     struct timespec rts = { (int64_t)(rem / 1000000000ULL), (int64_t)(rem % 1000000000ULL) };
                     if (copy_to_user(a3, &rts, sizeof(rts)) < 0) return -EFAULT;
                 }
                 return -EINTR;
             }
-            sched_sleep(NULL, target - arch_time_ns());
+            if (p->sched_priority > 0 && target - now <= 15000ULL) {
+                while (arch_time_ns() < target) {
+                    asm volatile("" ::: "memory");
+                }
+                break;
+            }
+            sched_sleep_until(NULL, target);
         }
         return 0;
     }

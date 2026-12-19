@@ -1371,8 +1371,9 @@ static ssize_t devfs_read(vnode_t *vn, void *buf, size_t len, off_t off) {
         memset(buf, 0, len);
         return (ssize_t)len;
     case DEV_CPU_DMA_LATENCY: {
-        size_t n = MIN(len, 4ULL);
-        memset(buf, 0, n);
+        int32_t val = sched_pm_qos_is_zero() ? 0 : 2000000000;
+        size_t n = MIN(len, sizeof(val));
+        memcpy(buf, &val, n);
         return (ssize_t)n;
     }
     case DEV_URANDOM: {

@@ -224,7 +224,7 @@ uint64_t arch_rtc_epoch_sec(void) {
 
 void arch_timer_set_next(uint64_t delta_ns) {
     uint64_t delta_ticks = delta_ns / 100ULL;
-    if (delta_ticks < 100) delta_ticks = 100;
+    if (delta_ticks < 50) delta_ticks = 50; /* 5 us floor at 10 MHz */
     uint64_t target = read_csr_time() + delta_ticks;
     sbi_call(0x54494D45ULL, 0, target, 0, 0); /* SBI TIME extension */
 }
@@ -638,6 +638,7 @@ void rv_trap_handler(trapframe_t *tf) {
         tf->sepc += 4;
         syscall_dispatch(tf);
         if (g_current) {
+            sched_check_rt_preempt();
             proc_check_signals(tf);
             if (g_current->need_resched) {
                 g_current->need_resched = false;
@@ -656,6 +657,13 @@ void rv_trap_handler(trapframe_t *tf) {
         if (g_current && g_current->mm && tf->stval < USER_VA_MAX) {
             if (mm_handle_fault(g_current->mm, tf->stval, is_write, is_exec) == 0) {
                 g_uaccess_fixup_pc = saved_fixup;
+                if (from_user && g_current) {
+                    sched_check_rt_preempt();
+                    if (g_current->need_resched) {
+                        g_current->need_resched = false;
+                        sched_yield();
+                    }
+                }
                 return;
             }
         }

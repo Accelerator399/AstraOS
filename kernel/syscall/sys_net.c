@@ -32,9 +32,11 @@
 #define IPPROTO_IPV6   41
 #define IPPROTO_RAW    255
 
-#define SOCK_STREAM_SMALL_CAP 1024U
-#define SOCK_STREAM_BUF_CAP   2097152U
-#define SOCK_DGRAM_BUF_CAP    2097152U
+#define SOCK_STREAM_SMALL_CAP    1024U
+#define SOCK_UNIX_STREAM_BUF_CAP 65536U
+#define SOCK_UNIX_DGRAM_BUF_CAP  262144U
+#define SOCK_STREAM_BUF_CAP      2097152U
+#define SOCK_DGRAM_BUF_CAP       2097152U
 #define DGRAM_Q_CAP           1024
 #define MAX_UDP_PAYLOAD       65507U
 #define MAX_SOCKETS           1024
@@ -228,6 +230,7 @@ struct ksocket {
     size_t         rx_head;
     size_t         rx_tail;
     size_t         rx_cnt;
+    bool           rx_grow_capped;
 
     /* Datagram metadata queue (lazily allocated for DGRAM/SEQPACKET/NETLINK) */
     kdgram_meta_t *dg_q;
@@ -251,6 +254,14 @@ static uint16_t   g_ephemeral_port = 32768;
 static inline bool sock_is_dgram_mode(const ksocket_t *s) {
     return s->type == SOCK_DGRAM || s->type == SOCK_RAW ||
            s->type == SOCK_SEQPACKET || s->domain == AF_NETLINK;
+}
+
+static inline size_t sock_stream_max_cap(const ksocket_t *s) {
+    return (s && s->domain == AF_UNIX) ? SOCK_UNIX_STREAM_BUF_CAP : SOCK_STREAM_BUF_CAP;
+}
+
+static inline size_t sock_dgram_max_cap(const ksocket_t *s) {
+    return (s && s->domain == AF_UNIX) ? SOCK_UNIX_DGRAM_BUF_CAP : SOCK_DGRAM_BUF_CAP;
 }
 
 static inline uint32_t ip4_loopback_be(void) {
@@ -297,14 +308,27 @@ static bool ip6_is_v4mapped(const uint8_t a[16], uint32_t *out_ip4) {
 }
 
 static int sock_grow_stream_rx(ksocket_t *s) {
-    if (!s || sock_is_dgram_mode(s) || s->rx_cap >= SOCK_STREAM_BUF_CAP) return 0;
-    size_t target = SOCK_STREAM_BUF_CAP;
+    if (!s || sock_is_dgram_mode(s) || s->rx_grow_capped) return 0;
+    size_t max_cap = sock_stream_max_cap(s);
+    if (s->rx_cap >= max_cap) return 0;
+    size_t target = max_cap;
     uint8_t *nbuf = (uint8_t *)kmalloc(target);
-    if (!nbuf && s->rx_cap < 1048576U) {
+    if (!nbuf && target > 1048576U && s->rx_cap < 1048576U) {
         target = 1048576U;
         nbuf = (uint8_t *)kmalloc(target);
     }
-    if (!nbuf) return -ENOMEM;
+    if (!nbuf && target > 262144U && s->rx_cap < 262144U) {
+        target = 262144U;
+        nbuf = (uint8_t *)kmalloc(target);
+    }
+    if (!nbuf && target > 65536U && s->rx_cap < 65536U) {
+        target = 65536U;
+        nbuf = (uint8_t *)kmalloc(target);
+    }
+    if (!nbuf) {
+        s->rx_grow_capped = true;
+        return -ENOMEM;
+    }
     if (s->rx_buf && s->rx_cnt > 0) {
         size_t first = MIN(s->rx_cnt, s->rx_cap - s->rx_head);
         memcpy(nbuf, s->rx_buf + s->rx_head, first);
@@ -317,6 +341,7 @@ static int sock_grow_stream_rx(ksocket_t *s) {
     s->rx_cap = target;
     s->rx_head = 0;
     s->rx_tail = s->rx_cnt;
+    if (target < max_cap) s->rx_grow_capped = true;
     return 0;
 }
 
@@ -324,14 +349,26 @@ static int sock_ensure_rx_for(ksocket_t *s, size_t hint_len) {
     if (!s) return -EBADF;
     if (!s->rx_buf) {
         size_t cap;
+        size_t max_cap;
         if (sock_is_dgram_mode(s)) {
-            cap = SOCK_DGRAM_BUF_CAP;
+            max_cap = sock_dgram_max_cap(s);
+            cap = max_cap;
         } else {
-            cap = (hint_len <= SOCK_STREAM_SMALL_CAP) ? SOCK_STREAM_SMALL_CAP : SOCK_STREAM_BUF_CAP;
+            max_cap = sock_stream_max_cap(s);
+            cap = (hint_len <= SOCK_STREAM_SMALL_CAP) ? SOCK_STREAM_SMALL_CAP : max_cap;
         }
+        size_t want_cap = cap;
         s->rx_buf = (uint8_t *)kmalloc(cap);
         if (!s->rx_buf && cap > 1048576U) {
             cap = 1048576U;
+            s->rx_buf = (uint8_t *)kmalloc(cap);
+        }
+        if (!s->rx_buf && cap > 262144U) {
+            cap = 262144U;
+            s->rx_buf = (uint8_t *)kmalloc(cap);
+        }
+        if (!s->rx_buf && cap > 65536U && !sock_is_dgram_mode(s)) {
+            cap = 65536U;
             s->rx_buf = (uint8_t *)kmalloc(cap);
         }
         if (!s->rx_buf && cap > SOCK_STREAM_SMALL_CAP && !sock_is_dgram_mode(s)) {
@@ -343,7 +380,11 @@ static int sock_ensure_rx_for(ksocket_t *s, size_t hint_len) {
         s->rx_head = 0;
         s->rx_tail = 0;
         s->rx_cnt = 0;
-    } else if (!sock_is_dgram_mode(s) && s->rx_cap < SOCK_STREAM_BUF_CAP &&
+        if (!sock_is_dgram_mode(s) && cap < want_cap) {
+            s->rx_grow_capped = true;
+        }
+    } else if (!sock_is_dgram_mode(s) && !s->rx_grow_capped &&
+               s->rx_cap < sock_stream_max_cap(s) &&
                hint_len > s->rx_cap - s->rx_cnt) {
         (void)sock_grow_stream_rx(s);
     }
@@ -358,7 +399,7 @@ static int sock_ensure_rx_for(ksocket_t *s, size_t hint_len) {
 }
 
 static int sock_ensure_rx(ksocket_t *s) {
-    return sock_ensure_rx_for(s, SOCK_STREAM_BUF_CAP);
+    return sock_ensure_rx_for(s, sock_stream_max_cap(s));
 }
 
 static uint16_t alloc_ephemeral_port(int type) {
@@ -775,7 +816,8 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
             return written > 0 ? (ssize_t)written : -EPIPE;
         }
         if (dst->rx_cnt >= dst->rx_cap) {
-            if (dst->rx_cap < SOCK_STREAM_BUF_CAP && sock_grow_stream_rx(dst) == 0) {
+            if (!dst->rx_grow_capped && dst->rx_cap < sock_stream_max_cap(dst) &&
+                sock_grow_stream_rx(dst) == 0) {
                 continue;
             }
             if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
@@ -925,9 +967,10 @@ bool ksocket_can_write(ksocket_t *s) {
     if (!s->peer || s->peer_closed || s->shut_wr) return true;
     if (s->peer->closed) return true;
     if (s->type == SOCK_SEQPACKET) {
-        return s->peer->dg_cnt < DGRAM_Q_CAP && s->peer->rx_cnt < SOCK_DGRAM_BUF_CAP;
+        return s->peer->dg_cnt < DGRAM_Q_CAP && s->peer->rx_cnt < sock_dgram_max_cap(s->peer);
     }
-    return s->peer->rx_cnt < SOCK_STREAM_BUF_CAP;
+    size_t max_cap = s->peer->rx_grow_capped ? s->peer->rx_cap : sock_stream_max_cap(s->peer);
+    return s->peer->rx_cnt < max_cap;
 }
 
 bool ksocket_is_dgram(ksocket_t *s) {

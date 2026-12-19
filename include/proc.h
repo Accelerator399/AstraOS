@@ -271,6 +271,7 @@ void    sched_enqueue(proc_t *p);
 void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
+void    sched_sleep_until(void *chan, uint64_t deadline_ns);
 void    sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns);
 void    sched_stop(void);
 void    sched_wake(void *chan);
@@ -279,6 +280,9 @@ int     sched_futex_wake(void *chan, int max_wake);
 int     sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req);
 void    sched_tick(uint64_t now_ns);
 void    sched_rearm_now(void);
+void    sched_pm_qos_dma_zero(int delta);
+bool    sched_pm_qos_is_zero(void);
+void    sched_check_rt_preempt(void);
 void    sched_run(void) __attribute__((noreturn));
 void    sched_set_mode_rr(bool rr_mode); /* For EEVDF vs Round-Robin ablation benchmark */
 
