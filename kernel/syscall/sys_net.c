@@ -872,6 +872,16 @@ ssize_t ksocket_write(ksocket_t *s, const void *buf, size_t len) {
     return sock_send_internal(proc_current(), s, false, (uint64_t)(uintptr_t)buf, len, 0, NULL, 0);
 }
 
+bool ksocket_is_netlink(ksocket_t *s) {
+    return s && !s->closed && s->domain == AF_NETLINK;
+}
+
+int ksocket_netlink_inject(ksocket_t *s, const void *data, size_t len) {
+    if (!s || s->closed || s->domain != AF_NETLINK || !data || len == 0) return -EINVAL;
+    ssize_t r = dgram_enqueue(s, NULL, false, (uint64_t)(uintptr_t)data, len, false, true);
+    return (r < 0) ? (int)r : 0;
+}
+
 void ksocket_close(ksocket_t *s) {
     if (!s) return;
     int slot = s->slot;

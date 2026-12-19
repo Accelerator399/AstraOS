@@ -42,7 +42,8 @@ CORE_SRCS := \
 	kernel/syscall/sys_mm.c \
 	kernel/syscall/sys_ipc.c \
 	kernel/syscall/sys_proc.c \
-	kernel/syscall/sys_net.c
+	kernel/syscall/sys_net.c \
+	kernel/syscall/sys_posix.c
 
 RV_ARCH_S := arch/riscv64/entry.S
 RV_ARCH_C := arch/riscv64/arch.c arch/riscv64/virtio_mmio.c

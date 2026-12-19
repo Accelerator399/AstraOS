@@ -515,7 +515,18 @@ void file_unref(file_t *f) {
             if (f->sock) ksocket_close(f->sock);
         } else if (f->type == FILE_TYPE_EPOLL) {
             if (f->epoll) { epoll_free(f->epoll); f->epoll = NULL; }
+        } else if (f->type == FILE_TYPE_MQUEUE) {
+            if (f->mqueue) { mqueue_close(f->mqueue); f->mqueue = NULL; }
+        } else if (f->type == FILE_TYPE_INOTIFY) {
+            if (f->inotify) { inotify_close(f->inotify); f->inotify = NULL; }
+        } else if (f->type == FILE_TYPE_PIDFD) {
+            /* nothing extra to free */
         } else if (f->vn) {
+            if (g_inotify_active > 0 && !(f->flags & O_PATH)) {
+                uint32_t acc = f->flags & O_ACCMODE;
+                uint32_t cmask = (acc == O_WRONLY || acc == O_RDWR) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE;
+                inotify_emit_path(f->path, f->vn, cmask);
+            }
             if (f->vn->lease_file == f) {
                 f->vn->lease_state = 0;
                 f->vn->lease_file = NULL;
@@ -544,13 +555,23 @@ ssize_t file_read(file_t *f, void *buf, size_t len) {
     if (f->type == FILE_TYPE_SIGNALFD) {
         return signalfd_read(f, buf, len);
     }
-    if (f->type == FILE_TYPE_EPOLL) {
+    if (f->type == FILE_TYPE_MQUEUE) {
+        return mqueue_read(f, buf, len);
+    }
+    if (f->type == FILE_TYPE_INOTIFY) {
+        return inotify_read(f, buf, len);
+    }
+    if (f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD) {
         return -EINVAL;
     }
     if (!f->vn || !f->vn->ops || !f->vn->ops->read) return -EINVAL;
     if (S_ISDIR(f->vn->mode)) return -EISDIR;
+    mm_sync_vnode(f->vn);
     ssize_t n = f->vn->ops->read(f->vn, buf, len, f->offset);
-    if (n > 0) f->offset += n;
+    if (n > 0) {
+        f->offset += n;
+        if (g_inotify_active > 0) inotify_emit_path(f->path, f->vn, IN_ACCESS);
+    }
     return n;
 }
 
@@ -566,7 +587,9 @@ ssize_t file_write(file_t *f, const void *buf, size_t len) {
     if (f->type == FILE_TYPE_EVENTFD) {
         return eventfd_write(f, buf, len);
     }
-    if (f->type == FILE_TYPE_TIMERFD || f->type == FILE_TYPE_SIGNALFD || f->type == FILE_TYPE_EPOLL) {
+    if (f->type == FILE_TYPE_TIMERFD || f->type == FILE_TYPE_SIGNALFD ||
+        f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD ||
+        f->type == FILE_TYPE_MQUEUE || f->type == FILE_TYPE_INOTIFY) {
         return -EINVAL;
     }
     if (!f->vn || !f->vn->ops || !f->vn->ops->write) return -EINVAL;
@@ -580,8 +603,13 @@ ssize_t file_write(file_t *f, const void *buf, size_t len) {
             return -EPERM;
         }
     }
-    ssize_t n = f->vn->ops->write(f->vn, buf, len, f->offset);
-    if (n > 0) f->offset += n;
+    off_t woff = f->offset;
+    ssize_t n = f->vn->ops->write(f->vn, buf, len, woff);
+    if (n > 0) {
+        mm_notify_vnode_write(f->vn, buf, (size_t)n, woff);
+        f->offset += n;
+        if (g_inotify_active > 0) inotify_emit_path(f->path, f->vn, IN_MODIFY);
+    }
     return n;
 }
 

@@ -33,6 +33,7 @@ static void reset_tmpfs_mounts(void) {
         vnode_unref(shm_root);
     }
     ipc_cleanup_all();
+    posix_cleanup_all();
 }
 
 static void print_banner(void) {

@@ -84,5 +84,8 @@ int          mm_ensure_user_readable(mm_struct_t *mm, vaddr_t va, size_t len);
 void         shm_cleanup_all(void);
 void         shm_on_mm_clone(mm_struct_t *src, mm_struct_t *dst);
 void         shm_on_mm_destroy(mm_struct_t *mm);
+void         mm_sync_shared_range(mm_struct_t *mm, vaddr_t start, vaddr_t end);
+void         mm_sync_vnode(struct vnode *vn);
+void         mm_notify_vnode_write(struct vnode *vn, const void *buf, size_t len, off_t off);
 
 #endif /* ASTRA_MM_H */

@@ -15,6 +15,7 @@ typedef enum proc_state {
     PROC_RUNNABLE,
     PROC_RUNNING,
     PROC_SLEEPING,
+    PROC_STOPPED,
     PROC_ZOMBIE
 } proc_state_t;
 
@@ -32,6 +33,11 @@ typedef struct linux_siginfo {
             int32_t  _chld_pad; /* +28 */
             int64_t  si_utime;  /* +32 */
             int64_t  si_stime;  /* +40 */
+        };
+        struct {
+            int32_t  _rt_pid;   /* +16 */
+            uint32_t _rt_uid;   /* +20 */
+            uint64_t si_value;  /* +24 (union sigval) */
         };
         uint64_t si_addr;        /* +16 (fault address for SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP) */
         uint8_t  _sifields[112]; /* +16..127 */
@@ -67,6 +73,8 @@ typedef struct ksigaction {
 #define SIGCONT   18
 #define SIGSTOP   19
 #define SIGTSTP   20
+#define SIGTTIN   21
+#define SIGTTOU   22
 #define SIGVTALRM 26
 #define SIGPROF   27
 
@@ -94,10 +102,15 @@ typedef struct ksigaction {
 #define CLONE_VFORK          0x00004000
 #define CLONE_PARENT         0x00008000
 #define CLONE_THREAD         0x00010000
+#define CLONE_NEWNS          0x00020000
+#define CLONE_SYSVSEM        0x00040000
 #define CLONE_SETTLS         0x00080000
 #define CLONE_PARENT_SETTID  0x00100000
 #define CLONE_CHILD_CLEARTID 0x00200000
 #define CLONE_CHILD_SETTID   0x01000000
+#define CLONE_NEWUTS         0x04000000
+#define CLONE_NEWIPC         0x08000000
+#define CLONE_IO             0x80000000U
 
 typedef struct proc {
     pid_t        pid;         /* Thread ID (unique per task) */
@@ -108,6 +121,9 @@ typedef struct proc {
     proc_state_t state;
     int          exit_code;   /* Encoded wait status: (code << 8) | sig */
     int          exit_signal; /* Signal to send parent on exit (usually SIGCHLD) */
+    int          stop_sig;
+    bool         stop_reported;
+    bool         cont_pending;
 
     /* Memory & files */
     mm_struct_t *mm;
@@ -144,6 +160,10 @@ typedef struct proc {
     bool         no_new_privs;
     uint8_t      dumpable;
     pid_t        vfork_parent;
+    uint32_t     fs_id;
+    uint32_t     sighand_id;
+    uint32_t     sysvsem_id;
+    uint32_t     io_id;
 
     /* Signals */
     uint64_t     sig_pending;
@@ -188,6 +208,7 @@ typedef struct proc {
 
 extern proc_t *g_current;
 extern proc_t  g_procs[MAX_PROCS];
+extern uint32_t g_pid_max;
 
 /* Process management */
 void    proc_init(void);
@@ -206,6 +227,7 @@ void    proc_kill_all_except(pid_t keep_pid);
 /* Signals */
 int     proc_send_signal(proc_t *p, int sig);
 int     proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid);
+int     proc_send_signal_val(proc_t *p, int sig, int32_t si_code, pid_t sender_pid, uint64_t sival);
 int     proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr);
 bool    proc_has_deliverable_signal(proc_t *p);
 void    proc_check_signals(trapframe_t *tf);
@@ -218,9 +240,11 @@ uint64_t proc_itimer_now_ns(const proc_t *p, int which, uint64_t wall_now);
 void    sched_enqueue(proc_t *p);
 void    sched_yield(void);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
+void    sched_stop(void);
 void    sched_wake(void *chan);
 void    sched_wake_n(void *chan, int max_wake);
 void    sched_tick(uint64_t now_ns);
+void    sched_rearm_now(void);
 void    sched_run(void) __attribute__((noreturn));
 void    sched_set_mode_rr(bool rr_mode); /* For EEVDF vs Round-Robin ablation benchmark */
 

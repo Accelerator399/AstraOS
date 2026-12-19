@@ -40,11 +40,14 @@ void syscall_dispatch(trapframe_t *tf) {
         ret = sys_net_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
     }
     if (!handled) {
+        ret = sys_posix_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
         ret = -ENOSYS;
     }
 
-    /* execve and rt_sigreturn replace the entire trapframe directly */
-    if (nr == SYS_execve && ret == 0) {
+    /* execve, execveat and rt_sigreturn replace the entire trapframe directly */
+    if ((nr == SYS_execve || nr == SYS_execveat) && ret == 0) {
         return;
     }
     if (nr == SYS_rt_sigreturn) {

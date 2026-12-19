@@ -6,6 +6,18 @@
 #include "fs.h"
 
 /* Linux asm-generic/unistd.h syscall numbers (identical for RISC-V64 and LoongArch64!) */
+#define SYS_setxattr        5
+#define SYS_lsetxattr       6
+#define SYS_fsetxattr       7
+#define SYS_getxattr        8
+#define SYS_lgetxattr       9
+#define SYS_fgetxattr       10
+#define SYS_listxattr       11
+#define SYS_llistxattr      12
+#define SYS_flistxattr      13
+#define SYS_removexattr     14
+#define SYS_lremovexattr    15
+#define SYS_fremovexattr    16
 #define SYS_getcwd          17
 #define SYS_eventfd2        19
 #define SYS_epoll_create1   20
@@ -14,6 +26,9 @@
 #define SYS_dup             23
 #define SYS_dup3            24
 #define SYS_fcntl           25
+#define SYS_inotify_init1   26
+#define SYS_inotify_add_watch 27
+#define SYS_inotify_rm_watch  28
 #define SYS_ioctl           29
 #define SYS_flock           32
 #define SYS_mknodat         33
@@ -72,12 +87,18 @@
 #define SYS_exit_group      94
 #define SYS_waitid          95
 #define SYS_set_tid_address 96
+#define SYS_unshare         97
 #define SYS_futex           98
 #define SYS_set_robust_list 99
 #define SYS_get_robust_list 100
 #define SYS_nanosleep       101
 #define SYS_getitimer       102
 #define SYS_setitimer       103
+#define SYS_timer_create    107
+#define SYS_timer_gettime   108
+#define SYS_timer_getoverrun 109
+#define SYS_timer_settime   110
+#define SYS_timer_delete    111
 #define SYS_clock_settime   112
 #define SYS_clock_gettime   113
 #define SYS_clock_getres    114
@@ -123,12 +144,15 @@
 #define SYS_getgroups       158
 #define SYS_setgroups       159
 #define SYS_uname           160
+#define SYS_sethostname     161
+#define SYS_setdomainname   162
 #define SYS_getrlimit       163
 #define SYS_setrlimit       164
 #define SYS_getrusage       165
 #define SYS_umask           166
 #define SYS_prctl           167
 #define SYS_gettimeofday    169
+#define SYS_adjtimex        171
 #define SYS_getpid          172
 #define SYS_getppid         173
 #define SYS_getuid          174
@@ -137,6 +161,12 @@
 #define SYS_getegid         177
 #define SYS_gettid          178
 #define SYS_sysinfo         179
+#define SYS_mq_open         180
+#define SYS_mq_unlink       181
+#define SYS_mq_timedsend    182
+#define SYS_mq_timedreceive 183
+#define SYS_mq_notify       184
+#define SYS_mq_getsetattr   185
 #define SYS_msgget          186
 #define SYS_msgctl          187
 #define SYS_msgrcv          188
@@ -183,12 +213,15 @@
 #define SYS_recvmmsg        243
 #define SYS_wait4           260
 #define SYS_prlimit64       261
+#define SYS_clock_adjtime   266
 #define SYS_sendmmsg        269
+#define SYS_kcmp            272
 #define SYS_sched_setattr   274
 #define SYS_sched_getattr   275
 #define SYS_renameat2       276
 #define SYS_getrandom       278
 #define SYS_memfd_create    279
+#define SYS_execveat        281
 #define SYS_membarrier      283
 #define SYS_mlock2          284
 #define SYS_copy_file_range 285
@@ -196,12 +229,17 @@
 #define SYS_pwritev2        287
 #define SYS_statx           291
 #define SYS_rseq            293
+#define SYS_pidfd_send_signal 424
+#define SYS_pidfd_open      434
 #define SYS_clone3          435
+#define SYS_close_range     436
+#define SYS_pidfd_getfd     438
 #define SYS_faccessat2      439
 #define SYS_epoll_pwait2    441
 
 void syscall_dispatch(trapframe_t *tf);
 uint64_t clock_realtime_ns(void);
+void     clock_realtime_adjust_ns(int64_t delta_ns);
 
 /* Subsystem syscall handlers */
 int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
@@ -214,6 +252,57 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                           uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
 int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                          uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
+int64_t sys_posix_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                           uint64_t a3, uint64_t a4, uint64_t a5, bool *handled);
+
+/* POSIX MQ, Timers, Inotify, Xattrs, Pidfd, UTS helpers */
+#define IN_ACCESS        0x00000001U
+#define IN_MODIFY        0x00000002U
+#define IN_ATTRIB        0x00000004U
+#define IN_CLOSE_WRITE   0x00000008U
+#define IN_CLOSE_NOWRITE 0x00000010U
+#define IN_OPEN          0x00000020U
+#define IN_MOVED_FROM    0x00000040U
+#define IN_MOVED_TO      0x00000080U
+#define IN_CREATE        0x00000100U
+#define IN_DELETE        0x00000200U
+#define IN_DELETE_SELF   0x00000400U
+#define IN_MOVE_SELF     0x00000800U
+#define IN_UNMOUNT       0x00002000U
+#define IN_Q_OVERFLOW    0x00004000U
+#define IN_IGNORED       0x00008000U
+#define IN_ISDIR         0x40000000U
+
+extern char     g_hostname[65];
+extern char     g_domainname[65];
+extern uint32_t g_inotify_active;
+extern uint32_t g_mq_msg_max;
+extern uint32_t g_mq_msgsize_max;
+extern uint32_t g_mq_queues_max;
+extern uint32_t g_inotify_max_watches;
+extern uint32_t g_inotify_max_instances;
+extern uint32_t g_inotify_max_queued;
+
+void     posix_cleanup_all(void);
+void     posix_timers_check(uint64_t mono_now_ns);
+uint64_t posix_timers_next_expire_ns(uint64_t mono_now_ns);
+void     posix_timers_cleanup_tgid(pid_t tgid);
+void     mqueue_close(kmqueue_t *mq);
+ssize_t  mqueue_read(file_t *f, void *buf, size_t len);
+uint32_t mqueue_poll_mask(file_t *f);
+void    *mqueue_wait_chan(file_t *f);
+void     inotify_close(kinotify_t *in);
+ssize_t  inotify_read(file_t *f, void *buf, size_t len);
+uint32_t inotify_poll_mask(file_t *f);
+int32_t  inotify_fionread(kinotify_t *in);
+size_t   inotify_fdinfo(kinotify_t *in, char *buf, size_t cap);
+void     inotify_emit(dev_t dev, ino_t ino, uint32_t mask, uint32_t cookie, const char *name);
+void     inotify_emit_path(const char *path, vnode_t *vn, uint32_t mask);
+uint32_t inotify_next_cookie(void);
+void     xattr_purge_inode(dev_t dev, ino_t ino);
+uint32_t pidfd_poll_mask(file_t *f);
+void    *pidfd_wait_chan(void);
+void     pidfd_wake_all(void);
 
 /* SysV IPC helpers */
 void    ipc_cleanup_all(void);
@@ -230,6 +319,8 @@ bool    ksocket_can_read(ksocket_t *s);
 bool    ksocket_can_write(ksocket_t *s);
 void    ksocket_set_nonblock(ksocket_t *s, bool nonblock);
 int32_t ksocket_fionread(ksocket_t *s);
+bool    ksocket_is_netlink(ksocket_t *s);
+int     ksocket_netlink_inject(ksocket_t *s, const void *data, size_t len);
 int64_t ksocket_ioctl(ksocket_t *s, uint64_t req, uint64_t arg);
 
 #endif /* ASTRA_SYSCALL_H */

@@ -1,4 +1,5 @@
 #include "proc.h"
+#include "syscall.h"
 #include "arch.h"
 #include "console.h"
 #include "string.h"
@@ -255,6 +256,9 @@ static void sched_rearm_timer(uint64_t now_ns, bool force) {
         }
     }
 
+    uint64_t pt_exp = posix_timers_next_expire_ns(now_ns);
+    if (pt_exp && pt_exp < target) target = pt_exp;
+
     if (target < now_ns + 25000ULL) target = now_ns + 25000ULL; /* 25 us floor */
 
     if (force || g_next_timer_ns <= now_ns || target + 20000ULL < g_next_timer_ns) {
@@ -263,7 +267,15 @@ static void sched_rearm_timer(uint64_t now_ns, bool force) {
     }
 }
 
+void sched_rearm_now(void) {
+    bool was_irq = arch_irq_enabled();
+    arch_disable_irq();
+    sched_rearm_timer(arch_time_ns(), false);
+    if (was_irq) arch_enable_irq();
+}
+
 static void wakeup_timers(uint64_t now_ns) {
+    posix_timers_check(now_ns);
     for (int w = 0; w < BM_WORDS; w++) {
         uint64_t m = g_bm_timer[w];
         while (m) {
@@ -522,6 +534,35 @@ void sched_sleep(void *chan, uint64_t timeout_ns) {
     p->wait_chan = chan;
     p->sleep_until_ns = timeout_ns ? (now + timeout_ns) : 0;
     p->state = PROC_SLEEPING;
+    sched_sync_proc(p);
+    arch_fpu_save(p->fpu_state);
+    arch_context_switch(&p->ctx, &g_sched_ctx);
+    if (g_current && g_current->mm && g_current->mm->pgtbl_pa != arch_pgtbl_current()) {
+        arch_pgtbl_switch(g_current->mm->pgtbl_pa);
+    }
+    arch_fpu_restore(p->fpu_state);
+    if (was_irq) arch_enable_irq();
+}
+
+void sched_stop(void) {
+    proc_t *p = g_current;
+    if (!p) return;
+    bool was_irq = arch_irq_enabled();
+    arch_disable_irq();
+    uint64_t now = arch_time_ns();
+    if (p->state == PROC_RUNNING) {
+        uint64_t delta = (now > p->last_run_ns) ? (now - p->last_run_ns) : 0;
+        p->last_run_ns = now;
+        p->stime_ns += delta;
+        if (p->weight == 0) p->weight = (uint32_t)NICE0_WEIGHT;
+        uint32_t ew = effective_weight(p);
+        p->vruntime += (delta * NICE0_WEIGHT) / ew;
+        p->io_boost = false;
+        update_vdeadline(p);
+    }
+    p->wait_chan = NULL;
+    p->sleep_until_ns = 0;
+    p->state = PROC_STOPPED;
     sched_sync_proc(p);
     arch_fpu_save(p->fpu_state);
     arch_context_switch(&p->ctx, &g_sched_ctx);

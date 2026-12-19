@@ -15,7 +15,40 @@
 
 proc_t  g_procs[MAX_PROCS];
 proc_t *g_current = NULL;
+uint32_t g_pid_max = 32768;
 static pid_t g_next_pid = 1;
+
+static bool pid_in_use(pid_t cand) {
+    for (int i = 0; i < MAX_PROCS; i++) {
+        if (g_procs[i].state == PROC_UNUSED) continue;
+        if (g_procs[i].pid == cand || g_procs[i].tgid == cand ||
+            g_procs[i].pgid == cand || g_procs[i].sid == cand) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static pid_t alloc_pid(void) {
+    if (g_next_pid == 1 && !pid_in_use(1)) {
+        g_next_pid = 2;
+        return 1;
+    }
+    uint32_t limit = (g_pid_max > 300U && g_pid_max <= 4194304U) ? g_pid_max : 32768U;
+    uint32_t cand = (uint32_t)g_next_pid;
+    if (cand < 2U || cand >= limit) cand = 2U;
+    for (uint32_t tries = 0; tries < limit; tries++) {
+        if (!pid_in_use((pid_t)cand)) {
+            uint32_t next = cand + 1U;
+            if (next >= limit) next = 2U;
+            g_next_pid = (pid_t)next;
+            return (pid_t)cand;
+        }
+        cand++;
+        if (cand >= limit) cand = 2U;
+    }
+    return -1;
+}
 
 /* Trampoline entry for newly forked/spawned user tasks */
 static void proc_user_trampoline(void) {
@@ -91,10 +124,20 @@ proc_t *proc_alloc(void) {
             p->kstack = (uint8_t *)kmalloc(KSTACK_SIZE);
             if (!p->kstack) return NULL;
             memset(p->kstack, 0, KSTACK_SIZE);
-            p->pid = g_next_pid++;
+            pid_t new_pid = alloc_pid();
+            if (new_pid < 0) {
+                kfree(p->kstack);
+                p->kstack = NULL;
+                return NULL;
+            }
+            p->pid = new_pid;
             p->tgid = p->pid;
             p->pgid = p->pid;
             p->sid  = p->pid;
+            p->fs_id      = (uint32_t)p->pid;
+            p->sighand_id = (uint32_t)p->pid;
+            p->sysvsem_id = (uint32_t)p->pid;
+            p->io_id      = (uint32_t)p->pid;
             p->sched_group = p->pid;
             p->exit_signal = SIGCHLD;
             p->umask = 0022;
@@ -380,6 +423,10 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     }
     child->pgid = parent->pgid;
     child->sid  = parent->sid;
+    child->fs_id      = (flags & CLONE_FS)      ? parent->fs_id      : (uint32_t)child->pid;
+    child->sighand_id = (flags & CLONE_SIGHAND) ? parent->sighand_id : (uint32_t)child->pid;
+    child->sysvsem_id = (flags & CLONE_SYSVSEM) ? parent->sysvsem_id : (uint32_t)child->pid;
+    child->io_id      = (flags & CLONE_IO)      ? parent->io_id      : (uint32_t)child->pid;
     child->sched_group = parent->sched_group;
     child->umask = parent->umask;
     child->uid   = parent->uid;
@@ -554,6 +601,7 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     p->sas_ss_sp = 0;
     p->sas_ss_size = 0;
     p->sas_ss_flags = SS_DISABLE;
+    posix_timers_cleanup_tgid(p->tgid);
     memset(p->fpu_state, 0, sizeof(p->fpu_state));
 
     if (p->vfork_parent) {
@@ -634,10 +682,17 @@ void proc_exit(int exit_status, bool group_exit) {
             if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
                 t->exit_code = exit_status;
                 t->state = PROC_ZOMBIE;
-                t->ppid = 0;
+                /* Only auto-reap non-leader sibling threads; keep leader's ppid so parent can waitpid() it! */
+                if (t->pid != t->tgid) {
+                    t->ppid = 0;
+                }
                 sched_sync_proc(t);
                 if (t->mm) { mm_unref(t->mm); t->mm = NULL; }
                 if (t->fdt) { fd_table_unref(t->fdt); t->fdt = NULL; }
+                if (t->vfork_parent) {
+                    t->vfork_parent = 0;
+                    sched_wake(&t->vfork_parent);
+                }
             }
         }
     }
@@ -671,10 +726,11 @@ void proc_exit(int exit_status, bool group_exit) {
         if (reaper) sched_wake(reaper);
     }
 
-    /* Release POSIX advisory file locks and SysV SEM_UNDO when the process exits */
+    /* Release POSIX advisory file locks, timers, and SysV SEM_UNDO when the process exits */
     if (group_exit || p->pid == p->tgid) {
         flock_release_pid(p->tgid);
         ipc_proc_exit(p->tgid);
+        posix_timers_cleanup_tgid(p->tgid);
     }
 
     /* Release resources early to reclaim memory before parent wait4 */
@@ -693,15 +749,53 @@ void proc_exit(int exit_status, bool group_exit) {
         p->state = PROC_ZOMBIE;
         p->ppid = 0; /* Mark for immediate reaping by scheduler/proc_alloc */
         sched_sync_proc(p);
+        /* If group_exit or this was the last living thread in the group, notify leader's parent */
+        bool any_other_live = false;
+        if (!group_exit) {
+            for (int i = 0; i < MAX_PROCS; i++) {
+                proc_t *t = &g_procs[i];
+                if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
+                    any_other_live = true;
+                    break;
+                }
+            }
+        }
+        if (group_exit || !any_other_live) {
+            proc_t *leader = proc_find(p->tgid);
+            if (leader && leader->state == PROC_ZOMBIE && leader->ppid > 0) {
+                if (group_exit) leader->exit_code = exit_status;
+                pidfd_wake_all();
+                proc_t *parent = proc_find(leader->ppid);
+                if (parent) {
+                    if (leader->exit_signal > 0) {
+                        proc_send_signal(parent, leader->exit_signal);
+                    }
+                    sched_wake(parent);
+                }
+            }
+        }
     } else {
         p->state = PROC_ZOMBIE;
         sched_sync_proc(p);
-        proc_t *parent = proc_find(p->ppid);
-        if (parent) {
-            if (p->exit_signal > 0) {
-                proc_send_signal(parent, p->exit_signal);
+        bool any_other_live = false;
+        if (!group_exit) {
+            for (int i = 0; i < MAX_PROCS; i++) {
+                proc_t *t = &g_procs[i];
+                if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
+                    any_other_live = true;
+                    break;
+                }
             }
-            sched_wake(parent);
+        }
+        if (!any_other_live) {
+            pidfd_wake_all();
+            proc_t *parent = proc_find(p->ppid);
+            if (parent) {
+                if (p->exit_signal > 0) {
+                    proc_send_signal(parent, p->exit_signal);
+                }
+                sched_wake(parent);
+            }
         }
     }
     if (p->vfork_parent) {
@@ -723,6 +817,7 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
         for (int i = 0; i < MAX_PROCS; i++) {
             proc_t *c = &g_procs[i];
             if (c->state == PROC_UNUSED) continue;
+            if (c->pid != c->tgid) continue;
             if (c->ppid != cur->pid) continue;
             if (pid > 0 && c->pid != pid) continue;
             if (pid == 0 && c->pgid != cur->pgid) continue;
@@ -730,6 +825,15 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
 
             has_child = true;
             if (c->state == PROC_ZOMBIE) {
+                bool thread_alive = false;
+                for (int j = 0; j < MAX_PROCS; j++) {
+                    proc_t *t = &g_procs[j];
+                    if (t != c && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == c->tgid) {
+                        thread_alive = true;
+                        break;
+                    }
+                }
+                if (thread_alive) continue;
                 pid_t cpid = c->pid;
                 int status = c->exit_code;
                 if (status_uptr) {
@@ -749,6 +853,50 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
                     if (copy_to_user(rusage_uptr, &ru, sizeof(ru)) < 0) return -EFAULT;
                 }
                 proc_reap(c);
+                return cpid;
+            }
+            if ((options & 2 /* WUNTRACED */) && c->state == PROC_STOPPED && !c->stop_reported) {
+                pid_t cpid = c->pid;
+                int status = ((c->stop_sig & 0xFF) << 8) | 0x7F;
+                if (status_uptr) {
+                    if (cur->mm) {
+                        if (copy_to_user(status_uptr, &status, sizeof(status)) < 0) return -EFAULT;
+                    } else {
+                        *(int *)(uintptr_t)status_uptr = status;
+                    }
+                }
+                if (rusage_uptr && cur->mm) {
+                    struct rusage ru;
+                    memset(&ru, 0, sizeof(ru));
+                    ru.ru_utime.tv_sec  = (int64_t)(c->utime_ns / 1000000000ULL);
+                    ru.ru_utime.tv_usec = (int64_t)((c->utime_ns % 1000000000ULL) / 1000ULL);
+                    ru.ru_stime.tv_sec  = (int64_t)(c->stime_ns / 1000000000ULL);
+                    ru.ru_stime.tv_usec = (int64_t)((c->stime_ns % 1000000000ULL) / 1000ULL);
+                    if (copy_to_user(rusage_uptr, &ru, sizeof(ru)) < 0) return -EFAULT;
+                }
+                c->stop_reported = true;
+                return cpid;
+            }
+            if ((options & 8 /* WCONTINUED */) && c->cont_pending) {
+                pid_t cpid = c->pid;
+                int status = 0xFFFF;
+                if (status_uptr) {
+                    if (cur->mm) {
+                        if (copy_to_user(status_uptr, &status, sizeof(status)) < 0) return -EFAULT;
+                    } else {
+                        *(int *)(uintptr_t)status_uptr = status;
+                    }
+                }
+                if (rusage_uptr && cur->mm) {
+                    struct rusage ru;
+                    memset(&ru, 0, sizeof(ru));
+                    ru.ru_utime.tv_sec  = (int64_t)(c->utime_ns / 1000000000ULL);
+                    ru.ru_utime.tv_usec = (int64_t)((c->utime_ns % 1000000000ULL) / 1000ULL);
+                    ru.ru_stime.tv_sec  = (int64_t)(c->stime_ns / 1000000000ULL);
+                    ru.ru_stime.tv_usec = (int64_t)((c->stime_ns % 1000000000ULL) / 1000ULL);
+                    if (copy_to_user(rusage_uptr, &ru, sizeof(ru)) < 0) return -EFAULT;
+                }
+                c->cont_pending = false;
                 return cpid;
             }
         }
@@ -817,19 +965,44 @@ void proc_kill_all_except(pid_t keep_pid) {
 
 /* ==================== POSIX Signals ==================== */
 
-int proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid) {
+int proc_send_signal_val(proc_t *p, int sig, int32_t si_code, pid_t sender_pid, uint64_t sival) {
     if (!p || sig < 1 || sig > NSIG) return -EINVAL;
     if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE) return -ESRCH;
+    if (sig == SIGCONT) {
+        p->sig_pending &= ~((1ULL << (SIGSTOP - 1)) | (1ULL << (SIGTSTP - 1)) |
+                            (1ULL << (SIGTTIN - 1)) | (1ULL << (SIGTTOU - 1)));
+        if (p->state == PROC_STOPPED) {
+            p->stop_sig      = 0;
+            p->stop_reported = false;
+            p->cont_pending  = true;
+            sched_enqueue(p);
+            proc_t *par = proc_find(p->ppid);
+            if (par) {
+                sched_wake(par);
+                if (!(par->sig_actions[SIGCHLD].sa_flags & SA_NOCLDSTOP)) {
+                    proc_send_signal_ex(par, SIGCHLD, 6 /* CLD_CONTINUED */, p->tgid);
+                }
+            }
+        }
+    }
     p->sig_pending |= (1ULL << (sig - 1));
     p->sig_code[sig] = si_code;
     p->sig_pid[sig]  = sender_pid;
-    p->sig_addr[sig] = 0;
+    p->sig_addr[sig] = sival;
     if (p->state == PROC_SLEEPING) {
         p->wait_chan = NULL;
         p->sleep_until_ns = 0;
         sched_enqueue(p);
+    } else if (sig == SIGKILL && p->state == PROC_STOPPED) {
+        p->stop_sig      = 0;
+        p->stop_reported = false;
+        sched_enqueue(p);
     }
     return 0;
+}
+
+int proc_send_signal_ex(proc_t *p, int sig, int32_t si_code, pid_t sender_pid) {
+    return proc_send_signal_val(p, sig, si_code, sender_pid, 0);
 }
 
 int proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr) {
@@ -873,11 +1046,21 @@ bool proc_has_deliverable_signal(proc_t *p) {
 int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t rusage_uptr) {
     proc_t *cur = g_current;
     if (!cur) return -ECHILD;
-    /* P_ALL=0, P_PID=1, P_PGID=2; WNOHANG=1, WSTOPPED=2, WEXITED=4, WCONTINUED=8, WNOWAIT=0x01000000 */
+    /* P_ALL=0, P_PID=1, P_PGID=2, P_PIDFD=3; WNOHANG=1, WSTOPPED=2, WEXITED=4, WCONTINUED=8, WNOWAIT=0x01000000 */
     if (options & ~(1 | 2 | 4 | 8 | 0x01000000)) return -EINVAL;
     if (!(options & (2 | 4 | 8))) return -EINVAL;
-    if (idtype != 0 && idtype != 1 && idtype != 2) return -EINVAL;
+    if (idtype != 0 && idtype != 1 && idtype != 2 && idtype != 3) return -EINVAL;
     if ((idtype == 1 || idtype == 2) && id <= 0) return -EINVAL;
+
+    pid_t pidfd_target = 0;
+    bool pidfd_nonblock = false;
+    if (idtype == 3) {
+        file_t *pf = fd_get(cur->fdt, (int)id);
+        if (!pf) return -EBADF;
+        if (pf->type != FILE_TYPE_PIDFD) return -EINVAL;
+        pidfd_target = pf->pidfd_pid;
+        pidfd_nonblock = (pf->flags & O_NONBLOCK) != 0;
+    }
 
     for (;;) {
         bool has_child = false;
@@ -887,6 +1070,7 @@ int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t ru
             if (c->ppid != cur->pid) continue;
             if (idtype == 1 && c->pid != id) continue;
             if (idtype == 2 && c->pgid != id) continue;
+            if (idtype == 3 && c->pid != pidfd_target) continue;
 
             has_child = true;
             if (c->state == PROC_ZOMBIE && (options & 4 /* WEXITED */)) {
@@ -923,6 +1107,60 @@ int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t ru
                 }
                 return 0;
             }
+            if ((options & 2 /* WSTOPPED */) && c->state == PROC_STOPPED && !c->stop_reported) {
+                if (infop) {
+                    linux_siginfo_t si;
+                    memset(&si, 0, sizeof(si));
+                    si.si_signo  = SIGCHLD;
+                    si.si_code   = 5; /* CLD_STOPPED */
+                    si.si_pid    = c->pid;
+                    si.si_uid    = c->uid;
+                    si.si_status = c->stop_sig;
+                    si.si_utime  = (int64_t)(c->utime_ns / 10000000ULL);
+                    si.si_stime  = (int64_t)(c->stime_ns / 10000000ULL);
+                    if (copy_to_user(infop, &si, sizeof(si)) < 0) return -EFAULT;
+                }
+                if (rusage_uptr && cur->mm) {
+                    struct rusage ru;
+                    memset(&ru, 0, sizeof(ru));
+                    ru.ru_utime.tv_sec  = (int64_t)(c->utime_ns / 1000000000ULL);
+                    ru.ru_utime.tv_usec = (int64_t)((c->utime_ns % 1000000000ULL) / 1000ULL);
+                    ru.ru_stime.tv_sec  = (int64_t)(c->stime_ns / 1000000000ULL);
+                    ru.ru_stime.tv_usec = (int64_t)((c->stime_ns % 1000000000ULL) / 1000ULL);
+                    if (copy_to_user(rusage_uptr, &ru, sizeof(ru)) < 0) return -EFAULT;
+                }
+                if (!(options & 0x01000000 /* WNOWAIT */)) {
+                    c->stop_reported = true;
+                }
+                return 0;
+            }
+            if ((options & 8 /* WCONTINUED */) && c->cont_pending) {
+                if (infop) {
+                    linux_siginfo_t si;
+                    memset(&si, 0, sizeof(si));
+                    si.si_signo  = SIGCHLD;
+                    si.si_code   = 6; /* CLD_CONTINUED */
+                    si.si_pid    = c->pid;
+                    si.si_uid    = c->uid;
+                    si.si_status = SIGCONT;
+                    si.si_utime  = (int64_t)(c->utime_ns / 10000000ULL);
+                    si.si_stime  = (int64_t)(c->stime_ns / 10000000ULL);
+                    if (copy_to_user(infop, &si, sizeof(si)) < 0) return -EFAULT;
+                }
+                if (rusage_uptr && cur->mm) {
+                    struct rusage ru;
+                    memset(&ru, 0, sizeof(ru));
+                    ru.ru_utime.tv_sec  = (int64_t)(c->utime_ns / 1000000000ULL);
+                    ru.ru_utime.tv_usec = (int64_t)((c->utime_ns % 1000000000ULL) / 1000ULL);
+                    ru.ru_stime.tv_sec  = (int64_t)(c->stime_ns / 1000000000ULL);
+                    ru.ru_stime.tv_usec = (int64_t)((c->stime_ns % 1000000000ULL) / 1000ULL);
+                    if (copy_to_user(rusage_uptr, &ru, sizeof(ru)) < 0) return -EFAULT;
+                }
+                if (!(options & 0x01000000 /* WNOWAIT */)) {
+                    c->cont_pending = false;
+                }
+                return 0;
+            }
         }
         if (!has_child) return -ECHILD;
         if (options & 1 /* WNOHANG */) {
@@ -933,6 +1171,7 @@ int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t ru
             }
             return 0;
         }
+        if (pidfd_nonblock) return -EAGAIN;
         if (cur->mm && proc_has_deliverable_signal(cur)) {
             return -ERESTARTSYS;
         }
@@ -993,9 +1232,11 @@ void proc_check_signals(trapframe_t *tf) {
     proc_t *p = g_current;
     if (!p || !p->mm) return;
 
+recheck:
     /* Check if SIGSEGV/SIGILL/SIGBUS is ignored or masked: kill immediately to prevent infinite fault loop */
     uint64_t sync_fatal = p->sig_pending & ((1ULL << (SIGSEGV - 1)) | (1ULL << (SIGILL - 1)) | (1ULL << (SIGBUS - 1)));
-    uint64_t deliverable = (p->sig_pending & ~p->sig_mask) | (p->sig_pending & (1ULL << (SIGKILL - 1))) | sync_fatal;
+    uint64_t unmask = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
+    uint64_t deliverable = (p->sig_pending & ~p->sig_mask) | (p->sig_pending & unmask) | sync_fatal;
     if (!deliverable) {
         if (p->has_saved_sigmask) {
             p->sig_mask = p->saved_sigmask;
@@ -1026,6 +1267,23 @@ void proc_check_signals(trapframe_t *tf) {
         }
 
         ksigaction_t *act = &p->sig_actions[sig];
+        if (sig == SIGSTOP ||
+            (act->sa_handler == SIG_DFL && (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU))) {
+            p->stop_sig      = sig;
+            p->stop_reported = false;
+            p->cont_pending  = false;
+            p->state         = PROC_STOPPED;
+            sched_sync_proc(p);
+            proc_t *par = proc_find(p->ppid);
+            if (par) {
+                sched_wake(par);
+                if (!(par->sig_actions[SIGCHLD].sa_flags & SA_NOCLDSTOP)) {
+                    proc_send_signal_ex(par, SIGCHLD, 5 /* CLD_STOPPED */, p->tgid);
+                }
+            }
+            sched_stop();
+            goto recheck;
+        }
         if ((sig == SIGSEGV || sig == SIGILL || sig == SIGBUS) &&
             (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN || (p->sig_mask & bit))) {
             int code = sig | ((sig_is_coredump(sig) && p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
@@ -1076,6 +1334,7 @@ void proc_check_signals(trapframe_t *tf) {
             proc_t *sp = (spid > 0) ? proc_find(spid) : NULL;
             sf.info.si_pid   = spid;
             sf.info.si_uid   = sp ? sp->uid : p->uid;
+            sf.info.si_value = saddr;
         }
         sf.uc.uc_stack_sp    = p->sas_ss_sp;
         sf.uc.uc_stack_flags = (p->sas_ss_flags & SS_DISABLE) ? SS_DISABLE :

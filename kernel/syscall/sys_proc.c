@@ -112,6 +112,11 @@ uint64_t clock_realtime_ns(void) {
     return (rt > 0) ? (uint64_t)rt : 0;
 }
 
+void clock_realtime_adjust_ns(int64_t delta_ns) {
+    (void)clock_realtime_ns();
+    g_rt_offset_ns += delta_ns;
+}
+
 static bool clock_id_valid(int clk) {
     return clk >= 0 && clk <= 11 && clk != 10;
 }
@@ -158,6 +163,64 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         int erc = copy_user_str_array(a2, 63, &envp);
         if (erc < 0) { free_str_array(argv); return erc; }
         int64_t rc = proc_execve(path, argv, envp);
+        free_str_array(argv);
+        free_str_array(envp);
+        return rc;
+    }
+
+    case SYS_execveat: {
+        int dirfd = (int)(int32_t)a0;
+        int flags = (int)(int32_t)a4;
+        if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return -EINVAL;
+
+        char path[MAX_PATH];
+        int prc = copy_str_from_user(path, a1, sizeof(path));
+        if (prc < 0) return prc;
+
+        char full_path[MAX_PATH];
+        if (path[0] == '\0') {
+            if (!(flags & AT_EMPTY_PATH)) return -ENOENT;
+            file_t *f = fd_get(p->fdt, dirfd);
+            if (!f) return -EBADF;
+            if (f->type != FILE_TYPE_VNODE || !f->vn) return -EACCES;
+            if (S_ISLNK(f->vn->mode)) return -ELOOP;
+            if (!S_ISREG(f->vn->mode)) return -EACCES;
+            if (!f->path[0]) return -ENOENT;
+            strncpy(full_path, f->path, sizeof(full_path) - 1);
+            full_path[sizeof(full_path) - 1] = '\0';
+        } else {
+            char base[MAX_PATH];
+            if (path[0] == '/') {
+                strcpy(base, "/");
+            } else if (dirfd == AT_FDCWD) {
+                strncpy(base, p->cwd, sizeof(base) - 1);
+                base[sizeof(base) - 1] = '\0';
+            } else {
+                file_t *f = fd_get(p->fdt, dirfd);
+                if (!f) return -EBADF;
+                if (f->type != FILE_TYPE_VNODE || !f->vn || !S_ISDIR(f->vn->mode)) return -ENOTDIR;
+                strncpy(base, f->path, sizeof(base) - 1);
+                base[sizeof(base) - 1] = '\0';
+            }
+            if (vfs_normalize_path(base, path, full_path, sizeof(full_path)) < 0) {
+                return -ENAMETOOLONG;
+            }
+            if (flags & AT_SYMLINK_NOFOLLOW) {
+                vnode_t *vn = NULL;
+                int lrc = vfs_lookup_path("/", full_path, false, &vn, NULL);
+                if (lrc < 0) return lrc;
+                bool is_lnk = S_ISLNK(vn->mode);
+                vnode_unref(vn);
+                if (is_lnk) return -ELOOP;
+            }
+        }
+
+        char **argv = NULL, **envp = NULL;
+        int arc = copy_user_str_array(a2, 127, &argv);
+        if (arc < 0) return arc;
+        int erc = copy_user_str_array(a3, 63, &envp);
+        if (erc < 0) { free_str_array(argv); return erc; }
+        int64_t rc = proc_execve(full_path, argv, envp);
         free_str_array(argv);
         free_str_array(envp);
         return rc;
@@ -759,11 +822,11 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         struct utsname u;
         memset(&u, 0, sizeof(u));
         strcpy(u.sysname,  "Linux"); /* POSIX/glibc/busybox expect Linux ABI name */
-        strcpy(u.nodename, "astra-os");
+        strncpy(u.nodename, g_hostname, sizeof(u.nodename) - 1);
         strcpy(u.release,  "6.1.0-astra");
         strcpy(u.version,  "#1 AstraOS Dual-Arch Kernel 2026");
         strcpy(u.machine,  ARCH_NAME);
-        strcpy(u.domainname, "(none)");
+        strncpy(u.domainname, g_domainname, sizeof(u.domainname) - 1);
         if (copy_to_user(a0, &u, sizeof(u)) < 0) return -EFAULT;
         return 0;
     }
@@ -974,8 +1037,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                                 si.si_addr = saddr;
                             } else {
                                 proc_t *sp = (spid > 0) ? proc_find(spid) : NULL;
-                                si.si_pid = spid;
-                                si.si_uid = sp ? sp->uid : p->uid;
+                                si.si_pid   = spid;
+                                si.si_uid   = sp ? sp->uid : p->uid;
+                                si.si_value = saddr;
                             }
                             if (copy_to_user(a1, &si, sizeof(si)) < 0) return -EFAULT;
                         }

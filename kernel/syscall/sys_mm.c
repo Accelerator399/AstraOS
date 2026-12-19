@@ -509,6 +509,7 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         for (vaddr_t va = addr; va < addr + alen; va += PAGE_SIZE) {
             if (!mm_find_vma(mm, va)) return -ENOMEM;
         }
+        mm_sync_shared_range(mm, addr, addr + alen);
         return 0;
     }
 

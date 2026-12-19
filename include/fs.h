@@ -186,6 +186,7 @@ typedef struct vnode {
     void              *fs_data;
     uint8_t            lease_state; /* 0=none(F_UNLCK), 1=F_RDLCK, 2=F_WRLCK */
     struct file       *lease_file;
+    uint32_t           fs_flags;    /* FS_IOC_GETFLAGS / FS_IOC_SETFLAGS */
 } vnode_t;
 
 #define FILE_TYPE_VNODE    0
@@ -195,10 +196,15 @@ typedef struct vnode {
 #define FILE_TYPE_EVENTFD  4
 #define FILE_TYPE_TIMERFD  5
 #define FILE_TYPE_SIGNALFD 6
+#define FILE_TYPE_PIDFD    7
+#define FILE_TYPE_MQUEUE   8
+#define FILE_TYPE_INOTIFY  9
 
 typedef struct pipe_buf pipe_buf_t;
 typedef struct ksocket  ksocket_t;
 typedef struct kepoll   kepoll_t;
+typedef struct kmqueue  kmqueue_t;
+typedef struct kinotify kinotify_t;
 
 typedef struct file {
     uint32_t    type;
@@ -210,6 +216,9 @@ typedef struct file {
     bool        pipe_is_write;
     ksocket_t  *sock;
     kepoll_t   *epoll;
+    pid_t       pidfd_pid;
+    kmqueue_t  *mqueue;
+    kinotify_t *inotify;
     uint64_t    eventfd_val;
     bool        eventfd_sem;
     uint64_t    timerfd_expire_ns;
@@ -285,6 +294,7 @@ void        flock_release_pid(pid_t tgid);
 /* Built-in filesystems */
 vnode_t    *devfs_create_root(void);
 vnode_t    *procfs_create_root(void);
+pid_t       procfs_vnode_pid(vnode_t *vn);
 vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);
 vnode_t    *runtimefs_create_locale_root(void);
