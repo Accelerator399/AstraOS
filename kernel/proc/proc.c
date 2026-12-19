@@ -157,12 +157,13 @@ proc_t *proc_alloc(void) {
             g_alloc_hint = (i + 1) % MAX_PROCS;
             proc_t *p = &g_procs[i];
             memset(p, 0, sizeof(*p));
-            p->kstack = (uint8_t *)kmalloc(KSTACK_SIZE);
-            if (!p->kstack) return NULL;
+            paddr_t kspa = pmm_alloc_pages(KSTACK_SIZE >> PAGE_SHIFT);
+            if (!kspa) return NULL;
+            p->kstack = (uint8_t *)pa_to_va(kspa);
             memset(p->kstack + KSTACK_SIZE - 1024, 0, 1024);
             pid_t new_pid = alloc_pid();
             if (new_pid < 0) {
-                kfree(p->kstack);
+                pmm_free_pages(kspa, KSTACK_SIZE >> PAGE_SHIFT);
                 p->kstack = NULL;
                 return NULL;
             }
@@ -226,7 +227,10 @@ static void proc_reap(proc_t *p) {
     }
     if (p->mm)  { mm_unref(p->mm); p->mm = NULL; }
     if (p->fdt) { fd_table_unref(p->fdt); p->fdt = NULL; }
-    if (p->kstack) { kfree(p->kstack); p->kstack = NULL; }
+    if (p->kstack) {
+        pmm_free_pages(va_to_pa(p->kstack), KSTACK_SIZE >> PAGE_SHIFT);
+        p->kstack = NULL;
+    }
 }
 
 static void attach_stdio(fd_table_t *fdt) {

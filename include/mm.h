@@ -7,7 +7,9 @@
 /* Physical Memory Manager (Buddy + Per-Frame Refcounting) */
 void     pmm_init(paddr_t start0, paddr_t end0, paddr_t start1, paddr_t end1);
 paddr_t  pmm_alloc_page(void);
+paddr_t  pmm_alloc_exec_page(void);
 paddr_t  pmm_alloc_pages(size_t count);
+void     pmm_mark_exec(paddr_t pa);
 void     pmm_free_page(paddr_t pa);
 void     pmm_free_pages(paddr_t pa, size_t count);
 void     pmm_ref_inc(paddr_t pa);

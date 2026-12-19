@@ -142,9 +142,10 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
                 if (arch_pte_is_valid(*pte)) {
                     pa = arch_pte_to_pa(*pte);
                     uint32_t oldf = arch_pte_to_flags(*pte);
+                    if (ph->p_flags & PF_X) pmm_mark_exec(pa);
                     *pte = arch_make_pte(pa, oldf | pflags);
                 } else {
-                    pa = pmm_alloc_page();
+                    pa = (ph->p_flags & PF_X) ? pmm_alloc_exec_page() : pmm_alloc_page();
                     if (!pa) { kfree(ph_buf); return -ENOMEM; }
                     memset(pa_to_va(pa), 0, PAGE_SIZE);
                     *pte = arch_make_pte(pa, pflags);

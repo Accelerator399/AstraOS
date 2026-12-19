@@ -161,7 +161,7 @@ void mm_notify_vnode_write(struct vnode *vn, const void *buf, size_t len, off_t 
 
 static paddr_t mm_get_sigtramp_pa(void) {
     if (!g_sigtramp_pa) {
-        paddr_t pa = pmm_alloc_page();
+        paddr_t pa = pmm_alloc_exec_page();
         if (!pa) return 0;
         uint32_t *code = (uint32_t *)pa_to_va(pa);
         memset(code, 0, PAGE_SIZE);
@@ -450,6 +450,7 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
                     if (ent && ent->pa == pa) ent->writable = true;
                 }
             }
+            if (f & PTE_FLAG_X) pmm_mark_exec(pa);
             *pte = arch_make_pte(pa, f);
             arch_tlb_flush_va(va);
         }
@@ -610,7 +611,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                 return 0;
             }
 
-            paddr_t new_pa = pmm_alloc_page();
+            paddr_t new_pa = (new_flags & PTE_FLAG_X) ? pmm_alloc_exec_page() : pmm_alloc_page();
             if (!new_pa) return -ENOMEM;
             memcpy(pa_to_va(new_pa), pa_to_va(old_pa), PAGE_SIZE);
             *pte = arch_make_pte(new_pa, new_flags);
@@ -642,7 +643,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
     }
 
     if (!pa) {
-        pa = pmm_alloc_page();
+        pa = (vma->prot & VMA_PROT_EXEC) ? pmm_alloc_exec_page() : pmm_alloc_page();
         if (!pa) return -ENOMEM;
         void *kva = pa_to_va(pa);
         memset(kva, 0, PAGE_SIZE);
