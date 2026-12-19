@@ -93,7 +93,7 @@ static void tmpfs_free_page(tmpfs_node_t *tn, uint64_t pgoff) {
     uint32_t i2 = rem / TMPFS_L3_ENTRIES;
     uint32_t i3 = rem % TMPFS_L3_ENTRIES;
     if (!tn->l1[i1] || !tn->l1[i1][i2] || !tn->l1[i1][i2][i3]) return;
-    pmm_free_page(tn->l1[i1][i2][i3]);
+    pmm_ref_dec(tn->l1[i1][i2][i3]);
     tn->l1[i1][i2][i3] = 0;
     if (tn->alloc_pages > 0) tn->alloc_pages--;
 }
@@ -108,7 +108,7 @@ static void tmpfs_free_all_pages(tmpfs_node_t *tn) {
             if (!l3) continue;
             for (uint32_t i3 = 0; i3 < TMPFS_L3_ENTRIES; i3++) {
                 if (l3[i3]) {
-                    pmm_free_page(l3[i3]);
+                    pmm_ref_dec(l3[i3]);
                     l3[i3] = 0;
                 }
             }
@@ -206,6 +206,7 @@ static ssize_t tmpfs_write(vnode_t *vn, const void *buf, size_t len, off_t off) 
         memcpy(tn->inline_buf + off, buf, len);
         if ((int64_t)end > vn->size) vn->size = (int64_t)end;
         vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+        mm_invalidate_vnode_range(vn, off, len);
         return (ssize_t)len;
     }
 
@@ -238,6 +239,7 @@ static ssize_t tmpfs_write(vnode_t *vn, const void *buf, size_t len, off_t off) 
 
     if ((int64_t)end > vn->size) vn->size = (int64_t)end;
     vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+    mm_invalidate_vnode_range(vn, off, len);
     return (ssize_t)len;
 }
 
@@ -492,6 +494,7 @@ static int tmpfs_truncate(vnode_t *vn, off_t new_size) {
             }
             vn->size = new_size;
             vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+            mm_invalidate_vnode_cache(vn);
             return 0;
         }
         int rc = tmpfs_promote_to_pages(vn);
@@ -527,6 +530,7 @@ static int tmpfs_truncate(vnode_t *vn, off_t new_size) {
     }
     vn->size = new_size;
     vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+    mm_invalidate_vnode_cache(vn);
     return 0;
 }
 
@@ -554,6 +558,7 @@ static int tmpfs_stat(vnode_t *vn, struct kstat *st) {
 }
 
 static void tmpfs_release(vnode_t *vn) {
+    mm_invalidate_vnode_cache(vn);
     tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
     if (tn) {
         tmpfs_free_all_pages(tn);
@@ -599,4 +604,18 @@ vnode_t *tmpfs_create_unlinked(mode_t mode) {
     vnode_t *vn = tmpfs_new_node_dev(S_IFREG | (mode & 07777), NULL, 4);
     if (vn) vn->nlink = 0;
     return vn;
+}
+
+bool vnode_is_tmpfs(vnode_t *vn) {
+    return vn && vn->ops == &tmpfs_ops;
+}
+
+paddr_t tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc) {
+    if (!vn || vn->ops != &tmpfs_ops || !vn->fs_data) return 0;
+    tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
+    if (!tn->uses_pages) {
+        if (!alloc) return 0;
+        if (tmpfs_promote_to_pages(vn) < 0) return 0;
+    }
+    return tmpfs_get_page(tn, pgoff, alloc);
 }

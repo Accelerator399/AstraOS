@@ -129,27 +129,39 @@ uint64_t arch_time_ns(void) {
     return sec * 1000000000ULL + (rem * 1000000000ULL) / la_freq_hz;
 }
 
+static bool     g_rtc_cached = false;
+static uint64_t g_rtc_base_sec = 0;
+static uint64_t g_rtc_base_mono_ns = 0;
+
 uint64_t arch_rtc_epoch_sec(void) {
-    /* LS7A TOY RTC registers (offset 0x2c = TOY_READ0, 0x30 = TOY_READ1) */
-    volatile uint32_t *rtc = (volatile uint32_t *)mmio_va(LA_LS7A_RTC_PA);
-    uint32_t r0 = rtc[0x2c / 4];
-    uint32_t r1 = rtc[0x30 / 4];
-    int sec  = (r0 >> 4)  & 0x3F;
-    int min  = (r0 >> 10) & 0x3F;
-    int hour = (r0 >> 16) & 0x1F;
-    int day  = (r0 >> 21) & 0x1F;
-    int mon  = (r0 >> 26) & 0x3F;
-    int year = 1900 + (int)(r1 & 0xFF);
-    if (year < 2020 || mon < 1 || mon > 12 || day < 1 || day > 31) {
-        return 1765900000ULL + arch_time_ns() / 1000000000ULL;
+    if (!g_rtc_cached) {
+        /* LS7A TOY RTC registers (offset 0x2c = TOY_READ0, 0x30 = TOY_READ1) */
+        volatile uint32_t *rtc = (volatile uint32_t *)mmio_va(LA_LS7A_RTC_PA);
+        uint32_t r0 = rtc[0x2c / 4];
+        uint32_t r1 = rtc[0x30 / 4];
+        int sec  = (r0 >> 4)  & 0x3F;
+        int min  = (r0 >> 10) & 0x3F;
+        int hour = (r0 >> 16) & 0x1F;
+        int day  = (r0 >> 21) & 0x1F;
+        int mon  = (r0 >> 26) & 0x3F;
+        int year = 1900 + (int)(r1 & 0xFF);
+        g_rtc_base_mono_ns = arch_time_ns();
+        if (year < 2020 || mon < 1 || mon > 12 || day < 1 || day > 31) {
+            g_rtc_base_sec = 1765900000ULL + g_rtc_base_mono_ns / 1000000000ULL;
+        } else {
+            /* Simple Gregorian days since 1970-01-01 */
+            static const int mdays[12] = {0,31,59,90,120,151,181,212,243,273,304,334};
+            int y = year - 1970;
+            int leaps = (year - 1969) / 4 - (year - 1901) / 100 + (year - 1601) / 400;
+            if (mon > 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) leaps++;
+            uint64_t days = (uint64_t)(y * 365 + leaps + mdays[mon - 1] + (day - 1));
+            g_rtc_base_sec = days * 86400ULL + (uint64_t)hour * 3600ULL + (uint64_t)min * 60ULL + (uint64_t)sec;
+        }
+        g_rtc_cached = true;
     }
-    /* Simple Gregorian days since 1970-01-01 */
-    static const int mdays[12] = {0,31,59,90,120,151,181,212,243,273,304,334};
-    int y = year - 1970;
-    int leaps = (year - 1969) / 4 - (year - 1901) / 100 + (year - 1601) / 400;
-    if (mon > 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) leaps++;
-    uint64_t days = (uint64_t)(y * 365 + leaps + mdays[mon - 1] + (day - 1));
-    return days * 86400ULL + (uint64_t)hour * 3600ULL + (uint64_t)min * 60ULL + (uint64_t)sec;
+    uint64_t now_ns = arch_time_ns();
+    uint64_t elapsed_sec = (now_ns >= g_rtc_base_mono_ns) ? ((now_ns - g_rtc_base_mono_ns) / 1000000000ULL) : 0;
+    return g_rtc_base_sec + elapsed_sec;
 }
 
 void arch_timer_set_next(uint64_t delta_ns) {

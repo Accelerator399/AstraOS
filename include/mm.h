@@ -90,5 +90,7 @@ void         mm_sync_shared_range(mm_struct_t *mm, vaddr_t start, vaddr_t end);
 void         mm_sync_vnode(struct vnode *vn);
 void         mm_notify_vnode_write(struct vnode *vn, const void *buf, size_t len, off_t off);
 void         mm_shared_file_page_inc(struct vnode *vn, off_t foff, paddr_t pa);
+void         mm_invalidate_vnode_cache(struct vnode *vn);
+void         mm_invalidate_vnode_range(struct vnode *vn, off_t off, size_t len);
 
 #endif /* ASTRA_MM_H */

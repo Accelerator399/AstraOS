@@ -30,6 +30,11 @@ typedef struct vfs_mount {
 
 static vfs_mount_t mounts[MAX_MOUNTS];
 static int g_next_mount_id = 1;
+static uint32_t g_mount_gen = 1;
+
+static inline void vfs_bump_mount_gen(void) {
+    if (++g_mount_gen == 0) g_mount_gen = 1;
+}
 
 void vfs_init(void) {
     memset(mounts, 0, sizeof(mounts));
@@ -134,6 +139,7 @@ int vfs_mount_ex(const char *source, const char *target, const char *fstype,
             strncpy(mounts[i].fstype, fstype ? fstype : "unknown", sizeof(mounts[i].fstype) - 1);
             mounts[i].fstype[sizeof(mounts[i].fstype) - 1] = '\0';
             if (loop_idx >= 0) loop_set_mounted(loop_idx, true);
+            vfs_bump_mount_gen();
             return 0;
         }
     }
@@ -151,6 +157,7 @@ int vfs_mount_ex(const char *source, const char *target, const char *fstype,
             mounts[i].root = root_vn;
             vnode_ref(root_vn);
             if (loop_idx >= 0) loop_set_mounted(loop_idx, true);
+            vfs_bump_mount_gen();
             return 0;
         }
     }
@@ -195,6 +202,7 @@ int vfs_remount(const char *target, uint64_t new_flags) {
             mounts[i].flags = new_flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC |
                                            MS_SYNCHRONOUS | MS_NOSYMFOLLOW |
                                            MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME);
+            vfs_bump_mount_gen();
             return 0;
         }
     }
@@ -233,6 +241,7 @@ int vfs_move_mount(const char *src_target, const char *dst_target) {
     strncpy(mounts[src_idx].target, dnorm, sizeof(mounts[src_idx].target) - 1);
     mounts[src_idx].target[sizeof(mounts[src_idx].target) - 1] = '\0';
     mounts[src_idx].expire_mark = false;
+    vfs_bump_mount_gen();
     return 0;
 }
 
@@ -296,6 +305,7 @@ int vfs_umount_ex(const char *target, int flags) {
             mounts[i].expire_mark = false;
             mounts[i].loop_idx = -1;
             if (lidx >= 0) loop_on_umount(lidx);
+            vfs_bump_mount_gen();
             return 0;
         }
     }
@@ -323,6 +333,7 @@ void vfs_umount_dynamic_all(void) {
             if (lidx >= 0) loop_on_umount(lidx);
         }
     }
+    vfs_bump_mount_gen();
 }
 
 size_t vfs_dump_mounts(char *buf, size_t cap) {
@@ -735,8 +746,49 @@ static ssize_t pipe_read(file_t *f, void *buf, size_t len) {
     if (n > first) {
         memcpy(dst + first, p->data, n - first);
     }
-    p->head = (p->head + n) % p->cap;
     p->count -= n;
+    if (p->count == 0) {
+        p->head = 0;
+        p->tail = 0;
+    } else {
+        p->head = (p->head + n) % p->cap;
+    }
+    sched_wake(p);
+    return (ssize_t)n;
+}
+
+ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
+    if (!f || f->type != FILE_TYPE_PIPE || f->pipe_is_write || !f->pipe) return -EBADF;
+    pipe_buf_t *p = f->pipe;
+    if (len == 0) return 0;
+
+    while (p->count == 0) {
+        if (p->writers == 0) return 0; /* EOF */
+        if (f->flags & O_NONBLOCK) return -EAGAIN;
+        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+        sched_sleep(p, 0);
+    }
+
+    size_t n = MIN(len, p->count);
+    proc_t *cur = proc_current();
+    if (!cur || !cur->mm) return -EFAULT;
+    if (mm_ensure_user_writable(cur->mm, ubuf, n) < 0) return -EFAULT;
+
+    size_t first = MIN(n, p->cap - p->head);
+    arch_user_access_begin();
+    memcpy((void *)ubuf, p->data + p->head, first);
+    if (n > first) {
+        memcpy((void *)(ubuf + first), p->data, n - first);
+    }
+    arch_user_access_end();
+
+    p->count -= n;
+    if (p->count == 0) {
+        p->head = 0;
+        p->tail = 0;
+    } else {
+        p->head = (p->head + n) % p->cap;
+    }
     sched_wake(p);
     return (ssize_t)n;
 }
@@ -785,6 +837,10 @@ static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
             sched_sleep(p, 0);
             continue;
         }
+        if (p->count == 0) {
+            p->head = 0;
+            p->tail = 0;
+        }
         size_t space = p->cap - p->count;
         size_t chunk = MIN(len - written, space);
         size_t first = MIN(chunk, p->cap - p->tail);
@@ -792,6 +848,54 @@ static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
         if (chunk > first) {
             memcpy(p->data, src + written + first, chunk - first);
         }
+        p->tail = (p->tail + chunk) % p->cap;
+        p->count += chunk;
+        written += chunk;
+        sched_wake(p);
+    }
+    return (ssize_t)written;
+}
+
+ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
+    if (!f || f->type != FILE_TYPE_PIPE || !f->pipe_is_write || !f->pipe) return -EBADF;
+    pipe_buf_t *p = f->pipe;
+    if (len == 0) return 0;
+
+    proc_t *cur = proc_current();
+    if (!cur || !cur->mm) return -EFAULT;
+
+    size_t written = 0;
+    while (written < len) {
+        if (p->readers == 0) {
+            if (written > 0) return (ssize_t)written;
+            if (g_current) proc_send_signal(g_current, SIGPIPE);
+            return -EPIPE;
+        }
+        if (p->count >= p->cap) {
+            if (f->flags & O_NONBLOCK) {
+                return written > 0 ? (ssize_t)written : -EAGAIN;
+            }
+            if (written > 0) return (ssize_t)written;
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            sched_sleep(p, 0);
+            continue;
+        }
+        if (p->count == 0) {
+            p->head = 0;
+            p->tail = 0;
+        }
+        size_t space = p->cap - p->count;
+        size_t chunk = MIN(len - written, space);
+        if (mm_ensure_user_readable(cur->mm, ubuf + written, chunk) < 0) {
+            return written > 0 ? (ssize_t)written : -EFAULT;
+        }
+        size_t first = MIN(chunk, p->cap - p->tail);
+        arch_user_access_begin();
+        memcpy(p->data + p->tail, (const void *)(ubuf + written), first);
+        if (chunk > first) {
+            memcpy(p->data, (const void *)(ubuf + written + first), chunk - first);
+        }
+        arch_user_access_end();
         p->tail = (p->tail + chunk) % p->cap;
         p->count += chunk;
         written += chunk;
@@ -897,7 +1001,14 @@ ssize_t file_read(file_t *f, void *buf, size_t len) {
     mm_sync_vnode(f->vn);
     ssize_t n = f->vn->ops->read(f->vn, buf, len, f->offset);
     if (n >= 0 && len > 0) {
-        uint64_t mf = f->path[0] ? vfs_path_mount_flags(f->path) : 0;
+        uint64_t mf = 0;
+        if (f->path[0]) {
+            if (f->mount_gen != g_mount_gen) {
+                f->mount_flags = vfs_path_mount_flags(f->path);
+                f->mount_gen = g_mount_gen;
+            }
+            mf = f->mount_flags;
+        }
         if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
             if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
                 f->vn->atime = (int64_t)arch_rtc_epoch_sec();

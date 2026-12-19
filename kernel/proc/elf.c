@@ -91,15 +91,17 @@ static uint32_t pf_to_pte_flags(uint32_t pf) {
 
 static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
                              struct elf64_ehdr *eh, vaddr_t *max_end_out,
-                             vaddr_t *phdr_va_out, char *interp_path, size_t interp_cap) {
+                             vaddr_t *phdr_va_out, char *interp_path, size_t interp_cap,
+                             bool *eager_exec_out) {
     if (eh->e_phnum > 64 || eh->e_phentsize < sizeof(struct elf64_phdr)) return -ENOEXEC;
     size_t ph_bytes = (size_t)eh->e_phnum * eh->e_phentsize;
-    uint8_t *ph_buf = (uint8_t *)kmalloc(ph_bytes);
+    uint8_t ph_stack[64 * sizeof(struct elf64_phdr)];
+    uint8_t *ph_buf = (ph_bytes <= sizeof(ph_stack)) ? ph_stack : (uint8_t *)kmalloc(ph_bytes);
     if (!ph_buf) return -ENOMEM;
 
     ssize_t rd = vn->ops->read(vn, ph_buf, ph_bytes, (off_t)eh->e_phoff);
     if (rd != (ssize_t)ph_bytes) {
-        kfree(ph_buf);
+        if (ph_buf != ph_stack) kfree(ph_buf);
         return -ENOEXEC;
     }
 
@@ -134,10 +136,50 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
             uint32_t vprot = pf_to_vma_prot(ph->p_flags);
             uint32_t pflags = pf_to_pte_flags(ph->p_flags);
 
-            /* Record VMA (note: adjacent PT_LOAD segments can share a boundary page!) */
+            /*
+             * Demand-page clean non-overlapping read-only PT_LOAD segments directly
+             * through the VMM read-only file page cache instead of eagerly reading
+             * megabytes of unused code/rodata on every execve().
+             */
+            bool can_demand = (!(ph->p_flags & PF_W) &&
+                               ph->p_filesz == ph->p_memsz &&
+                               ((seg_start & (PAGE_SIZE - 1)) == (ph->p_offset & (PAGE_SIZE - 1))) &&
+                               S_ISREG(vn->mode) && vn->ops && vn->ops->read);
+            if (can_demand) {
+                for (uint16_t j = 0; j < eh->e_phnum; j++) {
+                    if (j == i) continue;
+                    struct elf64_phdr *ph2 = (struct elf64_phdr *)(ph_buf + j * eh->e_phentsize);
+                    if (ph2->p_type != PT_LOAD || ph2->p_memsz == 0) continue;
+                    vaddr_t s2 = PAGE_ALIGN_DOWN(load_bias + ph2->p_vaddr);
+                    vaddr_t e2 = PAGE_ALIGN_UP(load_bias + ph2->p_vaddr + ph2->p_memsz);
+                    if (map_start < e2 && s2 < map_end) {
+                        can_demand = false;
+                        break;
+                    }
+                }
+            }
+            if (can_demand) {
+                off_t foff = (off_t)PAGE_ALIGN_DOWN(ph->p_offset);
+                size_t fsz = (size_t)(seg_start - map_start) + (size_t)ph->p_filesz;
+                if (mm_add_vma(mm, map_start, map_end, vprot, VMA_MAP_PRIVATE, vn, foff, fsz) < 0) {
+                    if (ph_buf != ph_stack) kfree(ph_buf);
+                    return -ENOMEM;
+                }
+                continue;
+            }
+
+            if ((ph->p_flags & PF_X) && eager_exec_out) *eager_exec_out = true;
+
+            /* Eager load writable or boundary-overlapping PT_LOAD segments */
             for (vaddr_t va = map_start; va < map_end; va += PAGE_SIZE) {
                 pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, va, true);
-                if (!pte) { kfree(ph_buf); return -ENOMEM; }
+                if (!pte) { if (ph_buf != ph_stack) kfree(ph_buf); return -ENOMEM; }
+                vaddr_t file_start = seg_start;
+                vaddr_t file_end   = seg_start + ph->p_filesz;
+                vaddr_t cp_lo = MAX(va, file_start);
+                vaddr_t cp_hi = MIN(va + PAGE_SIZE, file_end);
+                bool full_overwrite = (cp_lo == va && cp_hi == va + PAGE_SIZE);
+
                 paddr_t pa = 0;
                 if (arch_pte_is_valid(*pte)) {
                     pa = arch_pte_to_pa(*pte);
@@ -146,22 +188,21 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
                     *pte = arch_make_pte(pa, oldf | pflags);
                 } else {
                     pa = (ph->p_flags & PF_X) ? pmm_alloc_exec_page() : pmm_alloc_page();
-                    if (!pa) { kfree(ph_buf); return -ENOMEM; }
-                    memset(pa_to_va(pa), 0, PAGE_SIZE);
+                    if (!pa) { if (ph_buf != ph_stack) kfree(ph_buf); return -ENOMEM; }
+                    if (!full_overwrite) memset(pa_to_va(pa), 0, PAGE_SIZE);
                     *pte = arch_make_pte(pa, pflags);
                 }
 
                 /* Copy overlapping file bytes into this page */
-                vaddr_t file_start = seg_start;
-                vaddr_t file_end   = seg_start + ph->p_filesz;
-                vaddr_t cp_lo = MAX(va, file_start);
-                vaddr_t cp_hi = MIN(va + PAGE_SIZE, file_end);
                 if (cp_hi > cp_lo) {
                     size_t n = (size_t)(cp_hi - cp_lo);
                     off_t foff = (off_t)(ph->p_offset + (cp_lo - seg_start));
                     uint8_t *dst = (uint8_t *)pa_to_va(pa) + (cp_lo - va);
                     ssize_t r = vn->ops->read(vn, dst, n, foff);
-                    if (r < 0) { kfree(ph_buf); return -EIO; }
+                    if (r < 0) { if (ph_buf != ph_stack) kfree(ph_buf); return -EIO; }
+                    if (full_overwrite && (size_t)r < PAGE_SIZE) {
+                        memset(dst + (size_t)r, 0, PAGE_SIZE - (size_t)r);
+                    }
                 }
             }
 
@@ -172,7 +213,7 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
                     vaddr_t run_end = va + PAGE_SIZE;
                     while (run_end < map_end && !mm_find_vma(mm, run_end)) run_end += PAGE_SIZE;
                     vma_t *nv = (vma_t *)kzalloc(sizeof(vma_t));
-                    if (!nv) { kfree(ph_buf); return -ENOMEM; }
+                    if (!nv) { if (ph_buf != ph_stack) kfree(ph_buf); return -ENOMEM; }
                     nv->start = va;
                     nv->end   = run_end;
                     nv->prot  = vprot;
@@ -190,7 +231,7 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
         }
     }
 
-    kfree(ph_buf);
+    if (ph_buf != ph_stack) kfree(ph_buf);
     if (max_end_out) *max_end_out = max_end;
     if (phdr_va_out) *phdr_va_out = phdr_va;
     return 0;
@@ -271,7 +312,9 @@ int elf_load_binary(mm_struct_t *mm, const char *path, const char *cwd,
     char interp_path[MAX_PATH];
     interp_path[0] = '\0';
 
-    rc = load_elf_segments(mm, vn, load_bias, &eh, &max_end, &phdr_va, interp_path, sizeof(interp_path));
+    bool eager_exec = false;
+    rc = load_elf_segments(mm, vn, load_bias, &eh, &max_end, &phdr_va,
+                           interp_path, sizeof(interp_path), &eager_exec);
     vnode_unref(vn);
     if (rc < 0) return rc;
 
@@ -292,7 +335,7 @@ int elf_load_binary(mm_struct_t *mm, const char *path, const char *cwd,
             return -ENOEXEC;
         }
         interp_base = USER_INTERP_BASE;
-        rc = load_elf_segments(mm, ivn, interp_base, &ieh, NULL, NULL, NULL, 0);
+        rc = load_elf_segments(mm, ivn, interp_base, &ieh, NULL, NULL, NULL, 0, &eager_exec);
         vnode_unref(ivn);
         if (rc < 0) return rc;
         exec_entry = interp_base + ieh.e_entry;
@@ -383,7 +426,7 @@ int elf_load_binary(mm_struct_t *mm, const char *path, const char *cwd,
     mm->brk_cur   = mm->brk_start;
 
     /* Add heap VMA (initially zero-length, expanded by brk) */
-    arch_icache_flush();
+    if (eager_exec) arch_icache_flush();
 
     info->entry       = exec_entry;
     info->phdr_va     = phdr_va;

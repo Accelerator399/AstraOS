@@ -615,26 +615,336 @@ static bool file_can_write_mode(file_t *f) {
     return (f->flags & O_ACCMODE) != O_RDONLY;
 }
 
-static int copy_validate_iovs(vaddr_t uiov, int iovcnt, struct iovec **out_iovs) {
+static uint8_t g_io_bounce[65536];
+static bool    g_io_bounce_busy = false;
+
+static inline uint8_t *io_buf_acquire(size_t need, uint8_t *stack_buf, size_t stack_sz, size_t *cap_out) {
+    if (need <= stack_sz) {
+        *cap_out = need;
+        return stack_buf;
+    }
+    size_t cap = MIN(need, sizeof(g_io_bounce));
+    *cap_out = cap;
+    if (!g_io_bounce_busy) {
+        g_io_bounce_busy = true;
+        return g_io_bounce;
+    }
+    return (uint8_t *)kmalloc(cap);
+}
+
+static inline void io_buf_release(uint8_t *buf, uint8_t *stack_buf) {
+    if (buf == stack_buf) return;
+    if (buf == g_io_bounce) {
+        g_io_bounce_busy = false;
+        return;
+    }
+    kfree(buf);
+}
+
+static int copy_validate_iovs_ex(vaddr_t uiov, int iovcnt,
+                                 struct iovec *stack_iovs, int stack_cap,
+                                 struct iovec **out_iovs, size_t *out_max_len) {
     if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
-    if (iovcnt == 0) { *out_iovs = NULL; return 0; }
-    struct iovec *iovs = (struct iovec *)kmalloc((size_t)iovcnt * sizeof(struct iovec));
+    if (iovcnt == 0) {
+        *out_iovs = NULL;
+        if (out_max_len) *out_max_len = 0;
+        return 0;
+    }
+    struct iovec *iovs = (iovcnt <= stack_cap)
+                         ? stack_iovs
+                         : (struct iovec *)kmalloc((size_t)iovcnt * sizeof(struct iovec));
     if (!iovs) return -ENOMEM;
     if (copy_from_user(iovs, uiov, (size_t)iovcnt * sizeof(struct iovec)) < 0) {
-        kfree(iovs);
+        if (iovs != stack_iovs) kfree(iovs);
         return -EFAULT;
     }
     uint64_t sum = 0;
+    size_t max_len = 0;
     for (int i = 0; i < iovcnt; i++) {
-        if ((ssize_t)iovs[i].iov_len < 0) { kfree(iovs); return -EINVAL; }
+        if ((ssize_t)iovs[i].iov_len < 0) {
+            if (iovs != stack_iovs) kfree(iovs);
+            return -EINVAL;
+        }
         if (sum + iovs[i].iov_len < sum || sum + iovs[i].iov_len > 0x7FFFFFFFFFFFFFFFULL) {
-            kfree(iovs);
+            if (iovs != stack_iovs) kfree(iovs);
             return -EINVAL;
         }
         sum += iovs[i].iov_len;
+        if (iovs[i].iov_len > max_len) max_len = iovs[i].iov_len;
     }
     *out_iovs = iovs;
+    if (out_max_len) *out_max_len = max_len;
     return 0;
+}
+
+static __attribute__((noinline)) int64_t do_sys_read(file_t *f, vaddr_t ubuf, size_t len) {
+    if (f->type == FILE_TYPE_PIPE) {
+        return pipe_read_user(f, ubuf, len);
+    }
+    uint8_t stack_buf[4096];
+    size_t cap = 0;
+    uint8_t *kbuf = io_buf_acquire(len, stack_buf, sizeof(stack_buf), &cap);
+    if (!kbuf) return -ENOMEM;
+
+    ssize_t total = 0;
+    while ((size_t)total < len) {
+        size_t chunk = MIN(len - (size_t)total, cap);
+        ssize_t r = file_read(f, kbuf, chunk);
+        if (r < 0) {
+            io_buf_release(kbuf, stack_buf);
+            return total > 0 ? total : r;
+        }
+        if (r == 0) break;
+        if (copy_to_user(ubuf + (vaddr_t)total, kbuf, (size_t)r) < 0) {
+            io_buf_release(kbuf, stack_buf);
+            return total > 0 ? total : -EFAULT;
+        }
+        total += r;
+        if ((size_t)r < chunk || f->type != FILE_TYPE_VNODE) break;
+    }
+    io_buf_release(kbuf, stack_buf);
+    return total;
+}
+
+static __attribute__((noinline)) int64_t do_sys_write(file_t *f, vaddr_t ubuf, size_t len) {
+    if (f->type == FILE_TYPE_PIPE) {
+        return pipe_write_user(f, ubuf, len);
+    }
+    uint8_t stack_buf[4096];
+    size_t cap = 0;
+    uint8_t *kbuf = io_buf_acquire(len, stack_buf, sizeof(stack_buf), &cap);
+    if (!kbuf) return -ENOMEM;
+
+    ssize_t total = 0;
+    while ((size_t)total < len) {
+        size_t chunk = MIN(len - (size_t)total, cap);
+        if (copy_from_user(kbuf, ubuf + (vaddr_t)total, chunk) < 0) {
+            io_buf_release(kbuf, stack_buf);
+            return total > 0 ? total : -EFAULT;
+        }
+        ssize_t w = file_write(f, kbuf, chunk);
+        if (w < 0) {
+            io_buf_release(kbuf, stack_buf);
+            return total > 0 ? total : w;
+        }
+        total += w;
+        if ((size_t)w < chunk) break;
+    }
+    io_buf_release(kbuf, stack_buf);
+    return total;
+}
+
+static __attribute__((noinline)) int64_t do_sys_readv_writev(file_t *f, bool is_rd, vaddr_t uiov, int iovcnt) {
+    struct iovec stack_iovs[16];
+    struct iovec *iovs = NULL;
+    size_t max_len = 0;
+    int vrc = copy_validate_iovs_ex(uiov, iovcnt, stack_iovs, 16, &iovs, &max_len);
+    if (vrc < 0) return vrc;
+    if (iovcnt == 0 || max_len == 0) {
+        if (iovs && iovs != stack_iovs) kfree(iovs);
+        return 0;
+    }
+
+    uint8_t stack_buf[4096];
+    size_t cap = 0;
+    uint8_t *kbuf = io_buf_acquire(max_len, stack_buf, sizeof(stack_buf), &cap);
+    if (!kbuf) {
+        if (iovs != stack_iovs) kfree(iovs);
+        return -ENOMEM;
+    }
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        size_t rem = iovs[i].iov_len;
+        vaddr_t uptr = iovs[i].iov_base;
+        if (rem == 0) continue;
+        if (uptr == 0 || uptr >= USER_VA_MAX) {
+            io_buf_release(kbuf, stack_buf);
+            if (iovs != stack_iovs) kfree(iovs);
+            return total > 0 ? total : -EFAULT;
+        }
+        bool short_io = false;
+        while (rem > 0) {
+            size_t ch = MIN(rem, cap);
+            ssize_t r;
+            if (is_rd) {
+                r = file_read(f, kbuf, ch);
+                if (r > 0 && copy_to_user(uptr, kbuf, (size_t)r) < 0) {
+                    io_buf_release(kbuf, stack_buf);
+                    if (iovs != stack_iovs) kfree(iovs);
+                    return total > 0 ? total : -EFAULT;
+                }
+            } else {
+                if (copy_from_user(kbuf, uptr, ch) < 0) {
+                    io_buf_release(kbuf, stack_buf);
+                    if (iovs != stack_iovs) kfree(iovs);
+                    return total > 0 ? total : -EFAULT;
+                }
+                r = file_write(f, kbuf, ch);
+            }
+            if (r < 0) {
+                io_buf_release(kbuf, stack_buf);
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : r;
+            }
+            total += r;
+            uptr  += (vaddr_t)r;
+            rem   -= (size_t)r;
+            if ((size_t)r < ch || (is_rd && f->type != FILE_TYPE_VNODE)) {
+                short_io = true;
+                break;
+            }
+        }
+        if (short_io) break;
+    }
+    io_buf_release(kbuf, stack_buf);
+    if (iovs != stack_iovs) kfree(iovs);
+    return total;
+}
+
+static __attribute__((noinline)) int64_t do_sys_pread_pwrite(file_t *f, bool is_rd, vaddr_t ubuf, size_t len, off_t off) {
+    uint8_t stack_buf[4096];
+    size_t cap = 0;
+    uint8_t *kbuf = io_buf_acquire(len, stack_buf, sizeof(stack_buf), &cap);
+    if (!kbuf) return -ENOMEM;
+    ssize_t total = 0;
+    while ((size_t)total < len) {
+        size_t ch = MIN(len - (size_t)total, cap);
+        ssize_t r;
+        if (is_rd) {
+            r = f->vn->ops->read ? f->vn->ops->read(f->vn, kbuf, ch, off + total) : -EINVAL;
+            if (r > 0 && copy_to_user(ubuf + (vaddr_t)total, kbuf, (size_t)r) < 0) {
+                io_buf_release(kbuf, stack_buf);
+                return total > 0 ? total : -EFAULT;
+            }
+        } else {
+            if (f->is_memfd) {
+                if (f->memfd_seals & F_SEAL_WRITE) {
+                    io_buf_release(kbuf, stack_buf);
+                    return total > 0 ? total : -EPERM;
+                }
+                if ((f->memfd_seals & F_SEAL_GROW) && off + total + (off_t)ch > f->vn->size) {
+                    io_buf_release(kbuf, stack_buf);
+                    return total > 0 ? total : -EPERM;
+                }
+            }
+            if (copy_from_user(kbuf, ubuf + (vaddr_t)total, ch) < 0) {
+                io_buf_release(kbuf, stack_buf);
+                return total > 0 ? total : -EFAULT;
+            }
+            r = f->vn->ops->write ? f->vn->ops->write(f->vn, kbuf, ch, off + total) : -EINVAL;
+        }
+        if (r < 0) {
+            io_buf_release(kbuf, stack_buf);
+            return total > 0 ? total : r;
+        }
+        total += r;
+        if ((size_t)r < ch) break;
+    }
+    io_buf_release(kbuf, stack_buf);
+    return total;
+}
+
+static __attribute__((noinline)) int64_t do_sys_preadv_pwritev(file_t *f, bool is_rd, bool is_v2,
+                                                               vaddr_t uiov, int iovcnt, off_t off,
+                                                               uint32_t rwf, bool use_cur_off) {
+    struct iovec stack_iovs[16];
+    struct iovec *iovs = NULL;
+    size_t max_len = 0;
+    int vrc = copy_validate_iovs_ex(uiov, iovcnt, stack_iovs, 16, &iovs, &max_len);
+    if (vrc < 0) return vrc;
+    if (iovcnt == 0 || max_len == 0) {
+        if (iovs && iovs != stack_iovs) kfree(iovs);
+        return 0;
+    }
+
+    uint8_t stack_buf[4096];
+    size_t cap = 0;
+    uint8_t *kbuf = io_buf_acquire(max_len, stack_buf, sizeof(stack_buf), &cap);
+    if (!kbuf) {
+        if (iovs != stack_iovs) kfree(iovs);
+        return -ENOMEM;
+    }
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        size_t rem = iovs[i].iov_len;
+        vaddr_t uptr = iovs[i].iov_base;
+        if (rem == 0) continue;
+        if (uptr == 0 || uptr >= USER_VA_MAX) {
+            io_buf_release(kbuf, stack_buf);
+            if (iovs != stack_iovs) kfree(iovs);
+            return total > 0 ? total : -EFAULT;
+        }
+        bool short_io = false;
+        while (rem > 0) {
+            size_t ch = MIN(rem, cap);
+            ssize_t r;
+            if (use_cur_off) {
+                if (is_rd) {
+                    r = file_read(f, kbuf, ch);
+                    if (r > 0 && copy_to_user(uptr, kbuf, (size_t)r) < 0) {
+                        io_buf_release(kbuf, stack_buf);
+                        if (iovs != stack_iovs) kfree(iovs);
+                        return total > 0 ? total : -EFAULT;
+                    }
+                } else {
+                    if (copy_from_user(kbuf, uptr, ch) < 0) {
+                        io_buf_release(kbuf, stack_buf);
+                        if (iovs != stack_iovs) kfree(iovs);
+                        return total > 0 ? total : -EFAULT;
+                    }
+                    r = file_write(f, kbuf, ch);
+                }
+            } else {
+                if (f->type != FILE_TYPE_VNODE || !f->vn) {
+                    io_buf_release(kbuf, stack_buf);
+                    if (iovs != stack_iovs) kfree(iovs);
+                    return -ESPIPE;
+                }
+                if (is_rd) {
+                    r = f->vn->ops->read ? f->vn->ops->read(f->vn, kbuf, ch, off + total) : -EINVAL;
+                    if (r > 0 && copy_to_user(uptr, kbuf, (size_t)r) < 0) {
+                        io_buf_release(kbuf, stack_buf);
+                        if (iovs != stack_iovs) kfree(iovs);
+                        return total > 0 ? total : -EFAULT;
+                    }
+                } else {
+                    if (copy_from_user(kbuf, uptr, ch) < 0) {
+                        io_buf_release(kbuf, stack_buf);
+                        if (iovs != stack_iovs) kfree(iovs);
+                        return total > 0 ? total : -EFAULT;
+                    }
+                    off_t woff = (is_v2 && (rwf & 0x10U /* RWF_APPEND */))
+                                 ? f->vn->size : (off + total);
+                    if (f->is_memfd) {
+                        if (f->memfd_seals & F_SEAL_WRITE) {
+                            io_buf_release(kbuf, stack_buf);
+                            if (iovs != stack_iovs) kfree(iovs);
+                            return total > 0 ? total : -EPERM;
+                        }
+                        if ((f->memfd_seals & F_SEAL_GROW) && woff + (off_t)ch > f->vn->size) {
+                            io_buf_release(kbuf, stack_buf);
+                            if (iovs != stack_iovs) kfree(iovs);
+                            return total > 0 ? total : -EPERM;
+                        }
+                    }
+                    r = f->vn->ops->write ? f->vn->ops->write(f->vn, kbuf, ch, woff) : -EINVAL;
+                }
+            }
+            if (r < 0) {
+                io_buf_release(kbuf, stack_buf);
+                if (iovs != stack_iovs) kfree(iovs);
+                return total > 0 ? total : r;
+            }
+            total += r;
+            uptr  += (vaddr_t)r;
+            rem   -= (size_t)r;
+            if ((size_t)r < ch) { short_io = true; break; }
+        }
+        if (short_io) break;
+    }
+    io_buf_release(kbuf, stack_buf);
+    if (iovs != stack_iovs) kfree(iovs);
+    return total;
 }
 
 /* Resolve a path relative to dirfd (AT_FDCWD or an open directory fd) */
@@ -1020,29 +1330,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         }
         if (len == 0) return 0;
         if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
-        uint8_t stack_buf[256];
-        size_t cap = MIN(len, 65536ULL);
-        uint8_t *kbuf = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)kmalloc(cap);
-        if (!kbuf) return -ENOMEM;
-
-        ssize_t total = 0;
-        while ((size_t)total < len) {
-            size_t chunk = MIN(len - (size_t)total, cap);
-            ssize_t r = file_read(f, kbuf, chunk);
-            if (r < 0) {
-                if (kbuf != stack_buf) kfree(kbuf);
-                return total > 0 ? total : r;
-            }
-            if (r == 0) break;
-            if (copy_to_user(a1 + (vaddr_t)total, kbuf, (size_t)r) < 0) {
-                if (kbuf != stack_buf) kfree(kbuf);
-                return total > 0 ? total : -EFAULT;
-            }
-            total += r;
-            if ((size_t)r < chunk || f->type != FILE_TYPE_VNODE) break;
-        }
-        if (kbuf != stack_buf) kfree(kbuf);
-        return total;
+        return do_sys_read(f, a1, len);
     }
 
     case SYS_write: {
@@ -1059,28 +1347,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (f->type == FILE_TYPE_EVENTFD && len < sizeof(uint64_t)) return -EINVAL;
         if (len == 0) return 0;
         if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
-        uint8_t stack_buf[256];
-        size_t cap = MIN(len, 65536ULL);
-        uint8_t *kbuf = (len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)kmalloc(cap);
-        if (!kbuf) return -ENOMEM;
-
-        ssize_t total = 0;
-        while ((size_t)total < len) {
-            size_t chunk = MIN(len - (size_t)total, cap);
-            if (copy_from_user(kbuf, a1 + (vaddr_t)total, chunk) < 0) {
-                if (kbuf != stack_buf) kfree(kbuf);
-                return total > 0 ? total : -EFAULT;
-            }
-            ssize_t w = file_write(f, kbuf, chunk);
-            if (w < 0) {
-                if (kbuf != stack_buf) kfree(kbuf);
-                return total > 0 ? total : w;
-            }
-            total += w;
-            if ((size_t)w < chunk) break;
-        }
-        if (kbuf != stack_buf) kfree(kbuf);
-        return total;
+        return do_sys_write(f, a1, len);
     }
 
     case SYS_readv:
@@ -1089,54 +1356,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         bool is_rd = (nr == SYS_readv);
         if (!f || (is_rd ? !file_can_read_mode(f) : !file_can_write_mode(f))) return -EBADF;
         if (f->type == FILE_TYPE_VNODE && f->vn && S_ISDIR(f->vn->mode)) return is_rd ? -EISDIR : -EBADF;
-        int iovcnt = (int)(int32_t)a2;
-        struct iovec *iovs = NULL;
-        int vrc = copy_validate_iovs(a1, iovcnt, &iovs);
-        if (vrc < 0) return vrc;
-        if (iovcnt == 0) return 0;
-
-        uint8_t *kbuf = (uint8_t *)kmalloc(65536ULL);
-        if (!kbuf) { kfree(iovs); return -ENOMEM; }
-        ssize_t total = 0;
-        for (int i = 0; i < iovcnt; i++) {
-            size_t rem = iovs[i].iov_len;
-            vaddr_t uptr = iovs[i].iov_base;
-            if (rem == 0) continue;
-            if (uptr == 0 || uptr >= USER_VA_MAX) {
-                kfree(kbuf); kfree(iovs);
-                return total > 0 ? total : -EFAULT;
-            }
-            bool short_io = false;
-            while (rem > 0) {
-                size_t ch = MIN(rem, 65536ULL);
-                ssize_t r;
-                if (is_rd) {
-                    r = file_read(f, kbuf, ch);
-                    if (r > 0 && copy_to_user(uptr, kbuf, (size_t)r) < 0) {
-                        kfree(kbuf); kfree(iovs);
-                        return total > 0 ? total : -EFAULT;
-                    }
-                } else {
-                    if (copy_from_user(kbuf, uptr, ch) < 0) {
-                        kfree(kbuf); kfree(iovs);
-                        return total > 0 ? total : -EFAULT;
-                    }
-                    r = file_write(f, kbuf, ch);
-                }
-                if (r < 0) { kfree(kbuf); kfree(iovs); return total > 0 ? total : r; }
-                total += r;
-                uptr  += (vaddr_t)r;
-                rem   -= (size_t)r;
-                if ((size_t)r < ch || (is_rd && f->type != FILE_TYPE_VNODE)) {
-                    short_io = true;
-                    break;
-                }
-            }
-            if (short_io) break;
-        }
-        kfree(kbuf);
-        kfree(iovs);
-        return total;
+        return do_sys_readv_writev(f, is_rd, a1, (int)(int32_t)a2);
     }
 
     case SYS_pread64:
@@ -1153,36 +1373,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (off < 0 || (ssize_t)len < 0) return -EINVAL;
         if (len == 0) return 0;
         if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
-        size_t cap = MIN(len, 65536ULL);
-        uint8_t *kbuf = (uint8_t *)kmalloc(cap);
-        if (!kbuf) return -ENOMEM;
-        ssize_t total = 0;
-        while ((size_t)total < len) {
-            size_t ch = MIN(len - (size_t)total, cap);
-            ssize_t r;
-            if (is_rd) {
-                r = f->vn->ops->read ? f->vn->ops->read(f->vn, kbuf, ch, off + total) : -EINVAL;
-                if (r > 0 && copy_to_user(a1 + (vaddr_t)total, kbuf, (size_t)r) < 0) {
-                    kfree(kbuf); return total > 0 ? total : -EFAULT;
-                }
-            } else {
-                if (f->is_memfd) {
-                    if (f->memfd_seals & F_SEAL_WRITE) { kfree(kbuf); return total > 0 ? total : -EPERM; }
-                    if ((f->memfd_seals & F_SEAL_GROW) && off + total + (off_t)ch > f->vn->size) {
-                        kfree(kbuf); return total > 0 ? total : -EPERM;
-                    }
-                }
-                if (copy_from_user(kbuf, a1 + (vaddr_t)total, ch) < 0) {
-                    kfree(kbuf); return total > 0 ? total : -EFAULT;
-                }
-                r = f->vn->ops->write ? f->vn->ops->write(f->vn, kbuf, ch, off + total) : -EINVAL;
-            }
-            if (r < 0) { kfree(kbuf); return total > 0 ? total : r; }
-            total += r;
-            if ((size_t)r < ch) break;
-        }
-        kfree(kbuf);
-        return total;
+        return do_sys_pread_pwrite(f, is_rd, a1, len, off);
     }
 
     case SYS_preadv:
@@ -1193,8 +1384,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         bool is_rd = (nr == SYS_preadv || nr == SYS_preadv2);
         bool is_v2 = (nr == SYS_preadv2 || nr == SYS_pwritev2);
         if (!f || (f->flags & O_PATH)) return -EBADF;
+        uint32_t rwf = 0;
         if (is_v2) {
-            uint32_t rwf = (uint32_t)a5;
+            rwf = (uint32_t)a5;
             if (rwf & ~0x1FU) return -EOPNOTSUPP;
         }
         int iovcnt = (int)(int32_t)a2;
@@ -1207,79 +1399,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         }
         if (is_rd ? !file_can_read_mode(f) : !file_can_write_mode(f)) return -EBADF;
         if (f->type == FILE_TYPE_VNODE && f->vn && S_ISDIR(f->vn->mode)) return is_rd ? -EISDIR : -EBADF;
-        struct iovec *iovs = NULL;
-        int vrc = copy_validate_iovs(a1, iovcnt, &iovs);
-        if (vrc < 0) return vrc;
-        if (iovcnt == 0) return 0;
-
-        uint8_t *kbuf = (uint8_t *)kmalloc(65536ULL);
-        if (!kbuf) { kfree(iovs); return -ENOMEM; }
-        ssize_t total = 0;
-        for (int i = 0; i < iovcnt; i++) {
-            size_t rem = iovs[i].iov_len;
-            vaddr_t uptr = iovs[i].iov_base;
-            if (rem == 0) continue;
-            if (uptr == 0 || uptr >= USER_VA_MAX) {
-                kfree(kbuf); kfree(iovs);
-                return total > 0 ? total : -EFAULT;
-            }
-            bool short_io = false;
-            while (rem > 0) {
-                size_t ch = MIN(rem, 65536ULL);
-                ssize_t r;
-                if (use_cur_off) {
-                    if (is_rd) {
-                        r = file_read(f, kbuf, ch);
-                        if (r > 0 && copy_to_user(uptr, kbuf, (size_t)r) < 0) {
-                            kfree(kbuf); kfree(iovs);
-                            return total > 0 ? total : -EFAULT;
-                        }
-                    } else {
-                        if (copy_from_user(kbuf, uptr, ch) < 0) {
-                            kfree(kbuf); kfree(iovs);
-                            return total > 0 ? total : -EFAULT;
-                        }
-                        r = file_write(f, kbuf, ch);
-                    }
-                } else {
-                    if (f->type != FILE_TYPE_VNODE || !f->vn) {
-                        kfree(kbuf); kfree(iovs); return -ESPIPE;
-                    }
-                    if (is_rd) {
-                        r = f->vn->ops->read ? f->vn->ops->read(f->vn, kbuf, ch, off + total) : -EINVAL;
-                        if (r > 0 && copy_to_user(uptr, kbuf, (size_t)r) < 0) {
-                            kfree(kbuf); kfree(iovs);
-                            return total > 0 ? total : -EFAULT;
-                        }
-                    } else {
-                        if (copy_from_user(kbuf, uptr, ch) < 0) {
-                            kfree(kbuf); kfree(iovs);
-                            return total > 0 ? total : -EFAULT;
-                        }
-                        off_t woff = (is_v2 && ((uint32_t)a5 & 0x10U /* RWF_APPEND */))
-                                     ? f->vn->size : (off + total);
-                        if (f->is_memfd) {
-                            if (f->memfd_seals & F_SEAL_WRITE) {
-                                kfree(kbuf); kfree(iovs); return total > 0 ? total : -EPERM;
-                            }
-                            if ((f->memfd_seals & F_SEAL_GROW) && woff + (off_t)ch > f->vn->size) {
-                                kfree(kbuf); kfree(iovs); return total > 0 ? total : -EPERM;
-                            }
-                        }
-                        r = f->vn->ops->write ? f->vn->ops->write(f->vn, kbuf, ch, woff) : -EINVAL;
-                    }
-                }
-                if (r < 0) { kfree(kbuf); kfree(iovs); return total > 0 ? total : r; }
-                total += r;
-                uptr  += (vaddr_t)r;
-                rem   -= (size_t)r;
-                if ((size_t)r < ch) { short_io = true; break; }
-            }
-            if (short_io) break;
-        }
-        kfree(kbuf);
-        kfree(iovs);
-        return total;
+        return do_sys_preadv_pwritev(f, is_rd, is_v2, a1, iovcnt, off, rwf, use_cur_off);
     }
 
     case SYS_lseek: {
@@ -3190,7 +3310,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             S_ISFIFO(f->vn->mode) || S_ISSOCK(f->vn->mode)) {
             return -EINVAL;
         }
-        ext4_sync();
+        if (f->vn->dev == 1) ext4_sync();
         return 0;
     }
 

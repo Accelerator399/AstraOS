@@ -750,6 +750,7 @@ static ssize_t ext4_vn_write(vnode_t *vn, const void *buf, size_t len, off_t off
     }
     vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
     ed->dirty = true;
+    mm_invalidate_vnode_range(vn, off, done);
     /* Defer inode block writeback to fsync/ext4_sync instead of per-1KB write! */
     return (ssize_t)done;
 }
@@ -1103,6 +1104,7 @@ static int ext4_vn_unlink(vnode_t *dir, const char *name, bool is_dir) {
 
     rc = ext4_dir_remove_entry(dir, name, NULL);
     if (rc == 0) {
+        mm_invalidate_vnode_cache(child);
         if (child->nlink > 0) child->nlink--;
         ((ext4_vnode_data_t *)child->fs_data)->dirty = true;
         sync_vnode_to_disk(child);
@@ -1166,6 +1168,7 @@ static int ext4_vn_truncate(vnode_t *vn, off_t new_size) {
     }
     vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
     ed->dirty = true;
+    mm_invalidate_vnode_cache(vn);
     sync_vnode_to_disk(vn);
     return 0;
 }

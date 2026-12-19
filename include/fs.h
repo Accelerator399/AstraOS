@@ -189,6 +189,8 @@ typedef struct vnode {
     uint8_t            lease_state; /* 0=none(F_UNLCK), 1=F_RDLCK, 2=F_WRLCK */
     struct file       *lease_file;
     uint32_t           fs_flags;    /* FS_IOC_GETFLAGS / FS_IOC_SETFLAGS */
+    uint32_t           shared_map_pages; /* Active entries in VMM shared-page cache */
+    bool               tmpfs_shared_mapped; /* Disables RO page cache once MAP_SHARED */
     bool               no_link;     /* O_TMPFILE | O_EXCL: cannot be linked */
 } vnode_t;
 
@@ -266,6 +268,8 @@ typedef struct file {
     uint64_t    signalfd_mask;
     uint32_t    memfd_seals;
     bool        is_memfd;
+    uint32_t    mount_gen;
+    uint64_t    mount_flags;
     char        path[MAX_PATH];
 } file_t;
 
@@ -335,6 +339,8 @@ size_t      pipe_get_cap(pipe_buf_t *p);
 int         pipe_set_cap(pipe_buf_t *p, size_t new_cap);
 uint32_t    pipe_poll_mask(file_t *f);
 ssize_t     pipe_peek(file_t *f, void *buf, size_t len);
+ssize_t     pipe_read_user(file_t *f, vaddr_t ubuf, size_t len);
+ssize_t     pipe_write_user(file_t *f, vaddr_t ubuf, size_t len);
 
 /* Epoll / EventFD / TimerFD / SignalFD helpers */
 void        epoll_free(kepoll_t *ep);
@@ -382,6 +388,8 @@ vnode_t    *procfs_magic_fd_vnode(vnode_t *vn);
 vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_root_dev(dev_t dev);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);
+bool        vnode_is_tmpfs(vnode_t *vn);
+paddr_t     tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc);
 vnode_t    *runtimefs_create_locale_root(void);
 vnode_t    *runtimefs_create_etc_root(void);
 vnode_t    *runtimefs_create_bin_root(const char *busybox_path);

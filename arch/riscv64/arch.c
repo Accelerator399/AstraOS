@@ -99,12 +99,22 @@ uint64_t arch_time_ns(void) {
     return dt * 100ULL;
 }
 
+static bool     g_rtc_cached = false;
+static uint64_t g_rtc_base_wall_ns = 0;
+static uint64_t g_rtc_base_mono_ns = 0;
+
 uint64_t arch_rtc_epoch_sec(void) {
-    volatile uint32_t *rtc = (volatile uint32_t *)mmio_va(GOLDFISH_RTC_PA);
-    uint32_t lo = rtc[0];
-    uint32_t hi = rtc[1];
-    uint64_t ns = ((uint64_t)hi << 32) | lo;
-    return ns / 1000000000ULL;
+    if (!g_rtc_cached) {
+        volatile uint32_t *rtc = (volatile uint32_t *)mmio_va(GOLDFISH_RTC_PA);
+        uint32_t lo = rtc[0];
+        uint32_t hi = rtc[1];
+        g_rtc_base_wall_ns = ((uint64_t)hi << 32) | lo;
+        g_rtc_base_mono_ns = arch_time_ns();
+        g_rtc_cached = true;
+    }
+    uint64_t now_ns = arch_time_ns();
+    uint64_t elapsed = (now_ns >= g_rtc_base_mono_ns) ? (now_ns - g_rtc_base_mono_ns) : 0;
+    return (g_rtc_base_wall_ns + elapsed) / 1000000000ULL;
 }
 
 void arch_timer_set_next(uint64_t delta_ns) {
