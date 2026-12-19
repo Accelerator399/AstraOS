@@ -1444,14 +1444,23 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (s->connected) return -EISCONN;
 
             ksocket_t *srv = NULL;
-            for (int i = 0; i < MAX_SOCKETS; i++) {
-                ksocket_t *cand = g_socks[i];
-                if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
-                if (cand->local_port != port) continue;
-                if (cand->domain == AF_INET || (cand->domain == AF_INET6 && !cand->v6only)) {
-                    srv = cand;
-                    break;
+            uint64_t retry_dl = 0;
+            for (int tries = 0; tries < 16; tries++) {
+                for (int i = 0; i < MAX_SOCKETS; i++) {
+                    ksocket_t *cand = g_socks[i];
+                    if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
+                    if (cand->local_port != port) continue;
+                    if (cand->domain == AF_INET || (cand->domain == AF_INET6 && !cand->v6only)) {
+                        srv = cand;
+                        break;
+                    }
                 }
+                if (srv || s->nonblock || !sched_has_other_runnable(p)) break;
+                if (proc_has_deliverable_signal(p)) return -EINTR;
+                uint64_t now = arch_time_ns();
+                if (!retry_dl) retry_dl = now + 60000000ULL;
+                if (now >= retry_dl) break;
+                sched_yield();
             }
             if (!srv) return -ECONNREFUSED;
             if (srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
@@ -1509,14 +1518,23 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (s->connected) return -EISCONN;
 
             ksocket_t *srv = NULL;
-            for (int i = 0; i < MAX_SOCKETS; i++) {
-                ksocket_t *cand = g_socks[i];
-                if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
-                if (cand->local_port != port) continue;
-                if (cand->domain == AF_INET6 || (is_v4 && cand->domain == AF_INET)) {
-                    srv = cand;
-                    break;
+            uint64_t retry_dl = 0;
+            for (int tries = 0; tries < 16; tries++) {
+                for (int i = 0; i < MAX_SOCKETS; i++) {
+                    ksocket_t *cand = g_socks[i];
+                    if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
+                    if (cand->local_port != port) continue;
+                    if (cand->domain == AF_INET6 || (is_v4 && cand->domain == AF_INET)) {
+                        srv = cand;
+                        break;
+                    }
                 }
+                if (srv || s->nonblock || !sched_has_other_runnable(p)) break;
+                if (proc_has_deliverable_signal(p)) return -EINTR;
+                uint64_t now = arch_time_ns();
+                if (!retry_dl) retry_dl = now + 60000000ULL;
+                if (now >= retry_dl) break;
+                sched_yield();
             }
             if (!srv) return -ECONNREFUSED;
             if (srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;

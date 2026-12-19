@@ -216,6 +216,17 @@ static bool any_normal_runnable_other_than(int skip_idx) {
     return false;
 }
 
+bool sched_has_other_runnable(const proc_t *self) {
+    int skip_idx = (self && self >= g_procs && self < g_procs + MAX_PROCS)
+                 ? (int)(self - g_procs) : -1;
+    for (int w = 0; w < BM_WORDS; w++) {
+        uint64_t m = g_bm_runnable[w];
+        if (skip_idx >= 0 && w == (skip_idx >> 6)) m &= ~(1ULL << (skip_idx & 63));
+        if (m) return true;
+    }
+    return false;
+}
+
 void sched_enqueue(proc_t *p) {
     if (!p) return;
     bool was_irq = arch_irq_enabled();

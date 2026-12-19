@@ -247,6 +247,7 @@ void    proc_exit(int exit_status, bool group_exit);
 int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_uptr);
 int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t rusage_uptr);
 int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns);
+int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64_t max_ns);
 void    proc_kill_all_except(pid_t keep_pid);
 
 /* Signals */
@@ -265,6 +266,7 @@ void    sched_sync_proc(proc_t *p);
 uint64_t proc_itimer_now_ns(const proc_t *p, int which, uint64_t wall_now);
 void    sched_enqueue(proc_t *p);
 void    sched_yield(void);
+bool    sched_has_other_runnable(const proc_t *self);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
 void    sched_stop(void);
 void    sched_wake(void *chan);
