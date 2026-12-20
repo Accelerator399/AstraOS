@@ -130,7 +130,68 @@ rv_trap_vector:
     j       _save_tf
 
 _from_user:
-    /* sp is now kernel_sp, sscratch holds user_sp */
+    /* sp is now kernel_sp, sscratch holds user_sp.
+     * Leaf-syscall fast path for getppid(173), getpid(172), gettid(178):
+     * saves only t0 on miss; on hit avoids 31-reg trapframe, C dispatch, and sstatus write. */
+    addi    sp, sp, -32
+    sd      t0, 0(sp)
+    addi    t0, a7, -173
+    beqz    t0, _rv_fast_hit
+    addi    t0, a7, -172
+    beqz    t0, _rv_fast_hit
+    addi    t0, a7, -178
+    beqz    t0, _rv_fast_hit
+    ld      t0, 0(sp)
+    addi    sp, sp, 32
+    j       _save_tf
+
+_rv_fast_hit:
+    sd      t1, 8(sp)
+    sd      t2, 16(sp)
+    csrr    t0, scause
+    addi    t0, t0, -8              /* scause == 8 (U-mode ecall, !irq) */
+    bnez    t0, _rv_fast_bail
+    la      t0, g_rt_timer_earliest_ns
+    ld      t0, 0(t0)
+    bnez    t0, _rv_fast_bail
+    la      t0, g_current
+    ld      t1, 0(t0)
+    beqz    t1, _rv_fast_bail
+    lwu     t2, 12(t1)              /* tracer_pid */
+    bnez    t2, _rv_fast_bail
+    ld      t2, 16(t1)              /* sig_pending */
+    bnez    t2, _rv_fast_bail
+    lwu     t2, 24(t1)              /* has_saved_sigmask | syscall_restart | need_resched | _hot_pad */
+    bnez    t2, _rv_fast_bail
+
+    addi    t0, a7, -173
+    beqz    t0, 1f
+    addi    t0, a7, -172
+    beqz    t0, 2f
+    lw      a0, 0(t1)               /* SYS_gettid -> pid (+0) */
+    j       3f
+1:
+    lw      a0, 8(t1)               /* SYS_getppid -> ppid (+8) */
+    j       3f
+2:
+    lw      a0, 4(t1)               /* SYS_getpid -> tgid (+4) */
+3:
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+
+    ld      t0, 0(sp)
+    ld      t1, 8(sp)
+    ld      t2, 16(sp)
+    addi    sp, sp, 32
+    csrrw   sp, sscratch, sp        /* sp = user_sp, sscratch = kernel_sp */
+    sret
+
+_rv_fast_bail:
+    ld      t0, 0(sp)
+    ld      t1, 8(sp)
+    ld      t2, 16(sp)
+    addi    sp, sp, 32
 
 _save_tf:
     /* Allocate trapframe_t (37 * 8 = 296 bytes, align to 16 => 304 bytes) */
@@ -192,11 +253,14 @@ _save_tf:
     /* Fall through to restore trapframe */
 .global rv_trap_ret
 rv_trap_ret:
-    /* Restore CSRs */
+    /* Restore CSRs (skip sstatus write when unchanged to avoid QEMU write_mstatus TB exit) */
     ld      t0, (32*8)(sp)
     csrw    sepc, t0
     ld      t0, (33*8)(sp)
+    csrr    t1, sstatus
+    beq     t0, t1, 1f
     csrw    sstatus, t0
+1:
 
     /* If returning to U-mode (SPP == 0), set sscratch = tf->kernel_sp */
     andi    t1, t0, (1 << 8)

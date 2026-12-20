@@ -1264,30 +1264,33 @@ static uint64_t mount_attr_bits_to_ms(uint64_t attr) {
     return ms;
 }
 
+static const uint8_t g_sys_zero_page[PAGE_SIZE];
+
+/* Zero-copy dirfd base resolution (avoids 1 KiB stack buffer & strncpy zero-padding) */
+static inline const char *resolve_dirfd_base_ptr(proc_t *p, int dirfd, const char *path, int *err_out) {
+    *err_out = 0;
+    if (!p) { *err_out = -ESRCH; return NULL; }
+    if (path[0] == '/') return "/";
+    if (dirfd == AT_FDCWD) return p->cwd;
+    file_t *df = fd_get(p->fdt, dirfd);
+    if (!df) { *err_out = -EBADF; return NULL; }
+    if (df->type == FILE_TYPE_MOUNTFD && df->mountfd) {
+        if (!df->mountfd->attached_path[0]) { *err_out = -ENOENT; return NULL; }
+        return df->mountfd->attached_path;
+    }
+    if (df->type != FILE_TYPE_VNODE) { *err_out = -EBADF; return NULL; }
+    return df->path;
+}
+
 /* Resolve a path relative to dirfd (AT_FDCWD or an open directory fd) */
 static int resolve_dirfd_base(int dirfd, const char *path, char *base_out, size_t cap) {
-    proc_t *p = proc_current();
-    if (!p) return -ESRCH;
-    if (path[0] == '/') {
-        strcpy(base_out, "/");
-        return 0;
-    }
-    if (dirfd == AT_FDCWD) {
-        strncpy(base_out, p->cwd, cap - 1);
-        base_out[cap - 1] = '\0';
-        return 0;
-    }
-    file_t *df = fd_get(p->fdt, dirfd);
-    if (!df) return -EBADF;
-    if (df->type == FILE_TYPE_MOUNTFD && df->mountfd) {
-        if (!df->mountfd->attached_path[0]) return -ENOENT;
-        strncpy(base_out, df->mountfd->attached_path, cap - 1);
-        base_out[cap - 1] = '\0';
-        return 0;
-    }
-    if (df->type != FILE_TYPE_VNODE) return -EBADF;
-    strncpy(base_out, df->path, cap - 1);
-    base_out[cap - 1] = '\0';
+    int err = 0;
+    const char *src = resolve_dirfd_base_ptr(proc_current(), dirfd, path, &err);
+    if (err < 0) return err;
+    size_t slen = strlen(src);
+    if (slen >= cap) slen = cap - 1;
+    memcpy(base_out, src, slen);
+    base_out[slen] = '\0';
     return 0;
 }
 
@@ -1436,8 +1439,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         int rc = copy_str_from_user(path, a1, sizeof(path));
         if (rc < 0) return rc;
 
-        char base[MAX_PATH];
-        rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+        const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
         if (rc < 0) return rc;
 
         vnode_t *vn = NULL;
@@ -1516,24 +1518,26 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         vnode_unref(vn);
                         return -ENXIO;
                     }
-                    if (devfs_is_ptmx(vn)) {
-                        vnode_unref(vn);
-                        file_t *pf = NULL;
-                        rc = pty_open_master(flags, &pf);
-                        if (rc < 0) return rc;
-                        int pfd = fd_alloc(p->fdt, pf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
-                        if (pfd < 0) { file_unref(pf); return pfd; }
-                        return pfd;
-                    }
-                    int pts_idx = devfs_pts_index(vn);
-                    if (pts_idx >= 0) {
-                        vnode_unref(vn);
-                        file_t *pf = NULL;
-                        rc = pty_open_slave(pts_idx, flags, &pf);
-                        if (rc < 0) return rc;
-                        int pfd = fd_alloc(p->fdt, pf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
-                        if (pfd < 0) { file_unref(pf); return pfd; }
-                        return pfd;
+                    if (__builtin_expect(S_ISCHR(vn->mode), 0)) {
+                        if (devfs_is_ptmx(vn)) {
+                            vnode_unref(vn);
+                            file_t *pf = NULL;
+                            rc = pty_open_master(flags, &pf);
+                            if (rc < 0) return rc;
+                            int pfd = fd_alloc(p->fdt, pf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
+                            if (pfd < 0) { file_unref(pf); return pfd; }
+                            return pfd;
+                        }
+                        int pts_idx = devfs_pts_index(vn);
+                        if (pts_idx >= 0) {
+                            vnode_unref(vn);
+                            file_t *pf = NULL;
+                            rc = pty_open_slave(pts_idx, flags, &pf);
+                            if (rc < 0) return rc;
+                            int pfd = fd_alloc(p->fdt, pf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
+                            if (pfd < 0) { file_unref(pf); return pfd; }
+                            return pfd;
+                        }
                     }
                     int want = 0;
                     if (acc == O_RDONLY || acc == O_RDWR) want |= 4;
@@ -1599,7 +1603,12 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         f->flags = flags;
         f->vn = vn;
         f->offset = (flags & O_APPEND) ? vn->size : 0;
-        strncpy(f->path, resolved, sizeof(f->path) - 1);
+        {
+            size_t rlen = strlen(resolved);
+            if (rlen >= sizeof(f->path)) rlen = sizeof(f->path) - 1;
+            memcpy(f->path, resolved, rlen);
+            f->path[rlen] = '\0';
+        }
         if (have_mflags) {
             f->mount_flags = mflags;
             f->mount_gen = vfs_mount_gen();
@@ -1637,6 +1646,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         file_ref(f);
         p->fdt->entries[newfd].file = f;
         p->fdt->entries[newfd].fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+        if (newfd >= p->fdt->max_fd) p->fdt->max_fd = newfd + 1;
         return newfd;
     }
 
@@ -1662,9 +1672,42 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
     case SYS_read: {
         file_t *f = fd_get(p->fdt, (int)a0);
         if (!f || !file_can_read_mode(f)) return -EBADF;
-        if (f->type == FILE_TYPE_VNODE && f->vn && S_ISDIR(f->vn->mode)) return -EISDIR;
         size_t len = (size_t)a2;
         if ((ssize_t)len < 0) return -EINVAL;
+        if (f->type == FILE_TYPE_PIPE) {
+            if (len == 0) return 0;
+            if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
+            return pipe_read_user(f, a1, len);
+        }
+        if (f->type == FILE_TYPE_VNODE && f->vn) {
+            if (S_ISDIR(f->vn->mode)) return -EISDIR;
+            if (len == 0) return 0;
+            if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
+            if (__builtin_expect(S_ISCHR(f->vn->mode) && g_inotify_active == 0 &&
+                                 vnode_is_devfs(f->vn), 0)) {
+                dev_t rd = f->vn->rdev;
+                if (rd == ((1ULL << 8) | 5ULL)) { /* /dev/zero */
+                    if (len <= PAGE_SIZE) {
+                        if (copy_to_user(a1, g_sys_zero_page, len) < 0) return -EFAULT;
+                        return (int64_t)len;
+                    }
+                    size_t done = 0;
+                    while (done < len) {
+                        size_t chunk = MIN(len - done, PAGE_SIZE);
+                        if (copy_to_user(a1 + done, g_sys_zero_page, chunk) < 0) {
+                            return done > 0 ? (int64_t)done : -EFAULT;
+                        }
+                        done += chunk;
+                    }
+                    return (int64_t)done;
+                }
+                if (rd == ((1ULL << 8) | 3ULL)) { /* /dev/null */
+                    if (a1 < PAGE_SIZE || len > USER_VA_MAX - a1) return -EFAULT;
+                    return 0;
+                }
+            }
+            return do_sys_read(f, a1, len);
+        }
         if (f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD) return -EINVAL;
         if ((f->type == FILE_TYPE_EVENTFD || f->type == FILE_TYPE_TIMERFD) && len < sizeof(uint64_t)) {
             return -EINVAL;
@@ -1680,9 +1723,27 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
     case SYS_write: {
         file_t *f = fd_get(p->fdt, (int)a0);
         if (!f || !file_can_write_mode(f)) return -EBADF;
-        if (f->type == FILE_TYPE_VNODE && f->vn && S_ISDIR(f->vn->mode)) return -EBADF;
         size_t len = (size_t)a2;
         if ((ssize_t)len < 0) return -EINVAL;
+        if (f->type == FILE_TYPE_PIPE) {
+            if (len == 0) return 0;
+            if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
+            return pipe_write_user(f, a1, len);
+        }
+        if (f->type == FILE_TYPE_VNODE && f->vn) {
+            if (S_ISDIR(f->vn->mode)) return -EBADF;
+            if (len == 0) return 0;
+            if (a1 == 0 || a1 >= USER_VA_MAX) return -EFAULT;
+            if (__builtin_expect(S_ISCHR(f->vn->mode) && g_inotify_active == 0 &&
+                                 vnode_is_devfs(f->vn), 0)) {
+                dev_t rd = f->vn->rdev;
+                if (rd == ((1ULL << 8) | 3ULL) || rd == ((1ULL << 8) | 5ULL)) { /* /dev/null, /dev/zero */
+                    if (a1 < PAGE_SIZE || len > USER_VA_MAX - a1) return -EFAULT;
+                    return (int64_t)len;
+                }
+            }
+            return do_sys_write(f, a1, len);
+        }
         if (f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_TIMERFD ||
             f->type == FILE_TYPE_SIGNALFD || f->type == FILE_TYPE_PIDFD ||
             f->type == FILE_TYPE_MQUEUE || f->type == FILE_TYPE_INOTIFY) {
@@ -1861,12 +1922,15 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         file_t *f = fd_get(p->fdt, (int)a0);
         if (!f) return -EBADF;
         struct kstat st;
-        memset(&st, 0, sizeof(st));
-        if (f->type == FILE_TYPE_PIPE) {
+        if (__builtin_expect(f->type == FILE_TYPE_VNODE && f->vn && f->vn->ops && f->vn->ops->stat, 1)) {
+            f->vn->ops->stat(f->vn, &st);
+        } else if (f->type == FILE_TYPE_PIPE) {
+            memset(&st, 0, sizeof(st));
             st.st_mode = S_IFIFO | 0600;
             st.st_nlink = 1;
             st.st_blksize = 4096;
         } else if (f->type == FILE_TYPE_SOCKET) {
+            memset(&st, 0, sizeof(st));
             st.st_mode = S_IFSOCK | 0777;
             st.st_nlink = 1;
             st.st_blksize = 4096;
@@ -1878,6 +1942,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         } else if (f->vn && f->vn->ops && f->vn->ops->stat) {
             f->vn->ops->stat(f->vn, &st);
         } else {
+            memset(&st, 0, sizeof(st));
             st.st_mode = S_IFREG | 0600;
             st.st_nlink = 1;
             st.st_blksize = 4096;
@@ -1888,47 +1953,60 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 
     case SYS_fstatat: {
         int dirfd = (int)(int32_t)a0;
-        char path[MAX_PATH];
         int flags = (int)a3;
+        struct kstat st;
+
+        if (flags & AT_EMPTY_PATH) {
+            char c0 = 1;
+            if (copy_from_user(&c0, a1, 1) < 0) return -EFAULT;
+            if (c0 == '\0') {
+                file_t *f = fd_get(p->fdt, dirfd);
+                if (!f) return -EBADF;
+                if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
+                    pty_stat(f, &st);
+                } else if (f->vn && f->vn->ops && f->vn->ops->stat) {
+                    f->vn->ops->stat(f->vn, &st);
+                } else {
+                    memset(&st, 0, sizeof(st));
+                    st.st_mode = S_IFIFO | 0600;
+                    st.st_blksize = 4096;
+                }
+                if (copy_to_user(a2, &st, sizeof(st)) < 0) return -EFAULT;
+                return 0;
+            }
+        }
+        char path[MAX_PATH];
         int cr = copy_str_from_user(path, a1, sizeof(path));
         if (cr < 0) return cr;
-        struct kstat st;
-        memset(&st, 0, sizeof(st));
-
-        if ((flags & AT_EMPTY_PATH) && path[0] == '\0') {
-            file_t *f = fd_get(p->fdt, dirfd);
-            if (!f) return -EBADF;
-            if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) pty_stat(f, &st);
-            else if (f->vn && f->vn->ops && f->vn->ops->stat) f->vn->ops->stat(f->vn, &st);
-            else { st.st_mode = S_IFIFO | 0600; st.st_blksize = 4096; }
-        } else {
-            char base[MAX_PATH];
-            int rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
-            if (rc < 0) return rc;
-            vnode_t *vn = NULL;
-            rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, NULL);
-            if (rc < 0) return rc;
-            if (vn->ops && vn->ops->stat) vn->ops->stat(vn, &st);
-            vnode_unref(vn);
-        }
+        int rc = 0;
+        const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
+        if (rc < 0) return rc;
+        vnode_t *vn = NULL;
+        rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, NULL);
+        if (rc < 0) return rc;
+        if (vn->ops && vn->ops->stat) vn->ops->stat(vn, &st);
+        else memset(&st, 0, sizeof(st));
+        vnode_unref(vn);
         if (copy_to_user(a2, &st, sizeof(st)) < 0) return -EFAULT;
         return 0;
     }
 
     case SYS_statx: {
         int dirfd = (int)(int32_t)a0;
-        char path[MAX_PATH];
         int flags = (int)a2;
         uint32_t req_mask = (uint32_t)a3;
         if ((flags & ~0x7900) != 0 || (flags & 0x6000) == 0x6000) return -EINVAL;
         if ((req_mask & 0x80000000U) != 0) return -EINVAL;
-        int cr = copy_str_from_user(path, a1, sizeof(path));
-        if (cr < 0) return cr;
         struct kstat st;
-        memset(&st, 0, sizeof(st));
         uint32_t fs_flags = 0;
         bool has_fs_flags = false;
-        if ((flags & AT_EMPTY_PATH) && path[0] == '\0') {
+        bool empty_fast = false;
+        if (flags & AT_EMPTY_PATH) {
+            char c0 = 1;
+            if (copy_from_user(&c0, a1, 1) < 0) return -EFAULT;
+            empty_fast = (c0 == '\0');
+        }
+        if (empty_fast) {
             file_t *f = fd_get(p->fdt, dirfd);
             if (!f) return -EBADF;
             if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) pty_stat(f, &st);
@@ -1942,17 +2020,22 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                     has_fs_flags = true;
                 }
             } else {
+                memset(&st, 0, sizeof(st));
                 st.st_mode = S_IFIFO | 0600;
                 st.st_blksize = 4096;
             }
         } else {
-            char base[MAX_PATH];
-            int rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+            char path[MAX_PATH];
+            int cr = copy_str_from_user(path, a1, sizeof(path));
+            if (cr < 0) return cr;
+            int rc = 0;
+            const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
             if (rc < 0) return rc;
             vnode_t *vn = NULL;
             rc = smart_vfs_lookup(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, NULL);
             if (rc < 0) return rc;
             if (vn->ops && vn->ops->stat) vn->ops->stat(vn, &st);
+            else memset(&st, 0, sizeof(st));
             if (S_ISREG(vn->mode) || S_ISDIR(vn->mode)) {
                 fs_flags = vn->fs_flags;
                 has_fs_flags = true;
@@ -1979,8 +2062,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             return -EINVAL;
         }
         if ((ftype == S_IFCHR || ftype == S_IFBLK) && p->fsuid != 0) return -EPERM;
-        char base[MAX_PATH];
-        rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+        const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
         if (rc < 0) return rc;
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
@@ -2024,8 +2106,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         char path[MAX_PATH];
         int rc = copy_str_from_user(path, a1, sizeof(path));
         if (rc < 0) return rc;
-        char base[MAX_PATH];
-        rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+        const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
         if (rc < 0) return rc;
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
@@ -2081,8 +2162,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (clen == 1 && path[comp_start] == '.') return -EINVAL;
             if (clen == 2 && path[comp_start] == '.' && path[comp_start + 1] == '.') return -ENOTEMPTY;
         }
-        char base[MAX_PATH];
-        rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+        const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
         if (rc < 0) return rc;
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
@@ -3027,8 +3107,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         char path[MAX_PATH];
         int rc = copy_str_from_user(path, a1, sizeof(path));
         if (rc < 0) return rc;
-        char base[MAX_PATH];
-        rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+        const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
         if (rc < 0) return rc;
         vnode_t *vn = NULL;
         char resolved[MAX_PATH];
@@ -4469,8 +4548,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         char path[MAX_PATH];
         int rc = copy_str_from_user(path, a1, sizeof(path));
         if (rc < 0) return rc;
-        char base[MAX_PATH];
-        rc = resolve_dirfd_base(dirfd, path, base, sizeof(base));
+        const char *base = resolve_dirfd_base_ptr(p, dirfd, path, &rc);
         if (rc < 0) return rc;
         vnode_t *vn = NULL;
         char resolved[MAX_PATH];

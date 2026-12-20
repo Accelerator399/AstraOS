@@ -40,13 +40,31 @@ typedef struct tmpfs_node {
 static ino_t g_tmpfs_next_ino = 1;
 static const vnode_ops_t tmpfs_ops;
 
+_Static_assert(TMPFS_L1_ENTRIES == 256 && TMPFS_L2_ENTRIES == 256 && TMPFS_L3_ENTRIES == 256,
+               "tmpfs tree dimensions must be 256 for shift/mask indexing");
+
 static bool buf_is_all_zero(const uint8_t *p, size_t n) {
     size_t i = 0;
-    while (i + 8 <= n) {
-        uint64_t v;
-        memcpy(&v, p + i, 8);
-        if (v != 0) return false;
-        i += 8;
+    if ((((uintptr_t)p) & 7U) == 0) {
+        const uint64_t *q = (const uint64_t *)__builtin_assume_aligned(p, 8);
+        size_t nq = n >> 3;
+        size_t qi = 0;
+        while (qi + 4 <= nq) {
+            if ((q[qi] | q[qi + 1] | q[qi + 2] | q[qi + 3]) != 0) return false;
+            qi += 4;
+        }
+        while (qi < nq) {
+            if (q[qi] != 0) return false;
+            qi++;
+        }
+        i = nq << 3;
+    } else {
+        while (i + 8 <= n) {
+            uint64_t v;
+            memcpy(&v, p + i, 8);
+            if (v != 0) return false;
+            i += 8;
+        }
     }
     while (i < n) {
         if (p[i++] != 0) return false;
@@ -56,10 +74,9 @@ static bool buf_is_all_zero(const uint8_t *p, size_t n) {
 
 static paddr_t tmpfs_get_page(tmpfs_node_t *tn, uint64_t pgoff, bool alloc) {
     if (pgoff >= TMPFS_MAX_PAGES) return 0;
-    uint32_t i1 = (uint32_t)(pgoff / TMPFS_L2_SPAN);
-    uint32_t rem = (uint32_t)(pgoff % TMPFS_L2_SPAN);
-    uint32_t i2 = rem / TMPFS_L3_ENTRIES;
-    uint32_t i3 = rem % TMPFS_L3_ENTRIES;
+    uint32_t i1 = (uint32_t)(pgoff >> 16);
+    uint32_t i2 = (uint32_t)((pgoff >> 8) & 0xFFU);
+    uint32_t i3 = (uint32_t)(pgoff & 0xFFU);
 
     if (!tn->l1) {
         if (!alloc) return 0;
@@ -87,12 +104,34 @@ static paddr_t tmpfs_get_page(tmpfs_node_t *tn, uint64_t pgoff, bool alloc) {
     return tn->l1[i1][i2][i3];
 }
 
+static int tmpfs_attach_page(tmpfs_node_t *tn, uint64_t pgoff, paddr_t pa) {
+    if (pgoff >= TMPFS_MAX_PAGES) return -EFBIG;
+    uint32_t i1 = (uint32_t)(pgoff >> 16);
+    uint32_t i2 = (uint32_t)((pgoff >> 8) & 0xFFU);
+    uint32_t i3 = (uint32_t)(pgoff & 0xFFU);
+
+    if (!tn->l1) {
+        tn->l1 = (paddr_t ***)kzalloc(TMPFS_L1_ENTRIES * sizeof(paddr_t **));
+        if (!tn->l1) return -ENOSPC;
+    }
+    if (!tn->l1[i1]) {
+        tn->l1[i1] = (paddr_t **)kzalloc(TMPFS_L2_ENTRIES * sizeof(paddr_t *));
+        if (!tn->l1[i1]) return -ENOSPC;
+    }
+    if (!tn->l1[i1][i2]) {
+        tn->l1[i1][i2] = (paddr_t *)kzalloc(TMPFS_L3_ENTRIES * sizeof(paddr_t));
+        if (!tn->l1[i1][i2]) return -ENOSPC;
+    }
+    tn->l1[i1][i2][i3] = pa;
+    tn->alloc_pages++;
+    return 0;
+}
+
 static void tmpfs_free_page(tmpfs_node_t *tn, uint64_t pgoff) {
     if (!tn->l1 || pgoff >= TMPFS_MAX_PAGES) return;
-    uint32_t i1 = (uint32_t)(pgoff / TMPFS_L2_SPAN);
-    uint32_t rem = (uint32_t)(pgoff % TMPFS_L2_SPAN);
-    uint32_t i2 = rem / TMPFS_L3_ENTRIES;
-    uint32_t i3 = rem % TMPFS_L3_ENTRIES;
+    uint32_t i1 = (uint32_t)(pgoff >> 16);
+    uint32_t i2 = (uint32_t)((pgoff >> 8) & 0xFFU);
+    uint32_t i3 = (uint32_t)(pgoff & 0xFFU);
     if (!tn->l1[i1] || !tn->l1[i1][i2] || !tn->l1[i1][i2][i3]) return;
     pmm_ref_dec(tn->l1[i1][i2][i3]);
     tn->l1[i1][i2][i3] = 0;
@@ -177,10 +216,12 @@ static ssize_t tmpfs_read(vnode_t *vn, void *buf, size_t len, off_t off) {
 
     uint8_t *dst = (uint8_t *)buf;
     size_t done = 0;
+    uint32_t pg_iters = 0;
     while (done < n) {
+        if ((++pg_iters & 15U) == 0) sched_cond_resched_rt();
         uint64_t pos = (uint64_t)off + done;
-        uint64_t pgoff = pos / PAGE_SIZE;
-        size_t in_pg = (size_t)(pos % PAGE_SIZE);
+        uint64_t pgoff = pos >> 12;
+        size_t in_pg = (size_t)(pos & 4095ULL);
         size_t chunk = MIN(n - done, PAGE_SIZE - in_pg);
         paddr_t pa = tmpfs_get_page(tn, pgoff, false);
         if (pa) {
@@ -220,8 +261,8 @@ static ssize_t tmpfs_write(vnode_t *vn, const void *buf, size_t len, off_t off) 
     size_t done = 0;
     while (done < len) {
         uint64_t pos = (uint64_t)off + done;
-        uint64_t pgoff = pos / PAGE_SIZE;
-        size_t in_pg = (size_t)(pos % PAGE_SIZE);
+        uint64_t pgoff = pos >> 12;
+        size_t in_pg = (size_t)(pos & 4095ULL);
         size_t chunk = MIN(len - done, PAGE_SIZE - in_pg);
 
         paddr_t pa = tmpfs_get_page(tn, pgoff, false);
@@ -258,7 +299,9 @@ ssize_t tmpfs_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
     }
 
     size_t done = 0;
+    uint32_t pg_iters = 0;
     while (done < n) {
+        if ((++pg_iters & 15U) == 0) sched_cond_resched_rt();
         uint64_t pos = (uint64_t)off + done;
         uint64_t pgoff = pos >> 12;
         size_t in_pg = (size_t)(pos & 4095ULL);
@@ -299,15 +342,43 @@ ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
         if (rc < 0) return rc;
     }
 
+    paddr_t spare_pa = 0;
     size_t done = 0;
     int err = 0;
+    uint32_t pg_iters = 0;
     while (done < len) {
+        if ((++pg_iters & 15U) == 0) sched_cond_resched_rt();
         uint64_t pos = (uint64_t)off + done;
         uint64_t pgoff = pos >> 12;
         size_t in_pg = (size_t)(pos & 4095ULL);
         size_t chunk = MIN(len - done, PAGE_SIZE - in_pg);
 
         paddr_t pa = tmpfs_get_page(tn, pgoff, false);
+        if (!pa && in_pg == 0 && chunk == PAGE_SIZE) {
+            /* Full-page overwrite into a hole: skip pre-zeroing and reuse spare page on all-zero writes */
+            if (!spare_pa) {
+                spare_pa = pmm_alloc_page();
+                if (!spare_pa) {
+                    err = -ENOSPC;
+                    break;
+                }
+            }
+            uint8_t *dst = (uint8_t *)pa_to_va(spare_pa);
+            if (copy_from_user(dst, ubuf + done, PAGE_SIZE) < 0) {
+                err = -EFAULT;
+                break;
+            }
+            if (!buf_is_all_zero(dst, PAGE_SIZE)) {
+                int arc = tmpfs_attach_page(tn, pgoff, spare_pa);
+                if (arc < 0) {
+                    err = arc;
+                    break;
+                }
+                spare_pa = 0;
+            }
+            done += PAGE_SIZE;
+            continue;
+        }
         bool newly_alloc = false;
         if (!pa) {
             pa = tmpfs_get_page(tn, pgoff, true);
@@ -328,6 +399,7 @@ ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
         }
         done += chunk;
     }
+    if (spare_pa) pmm_ref_dec(spare_pa);
 
     if (done > 0) {
         if (off + (off_t)done > vn->size) vn->size = off + (off_t)done;

@@ -152,9 +152,16 @@ void     arch_tlb_flush_mm_va(paddr_t root_pa, vaddr_t va);
 void     arch_tlb_update_va(paddr_t root_pa, vaddr_t va, pte_t even_pte, pte_t odd_pte);
 void     arch_icache_flush(void);
 
+struct vnode;
 int      arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags);
 int      arch_mmu_unmap(paddr_t root_pa, vaddr_t va, paddr_t *old_pa);
 void     arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end);
+int      arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
+                                  vaddr_t start, vaddr_t end,
+                                  bool is_shared, bool vma_writable,
+                                  bool *src_modified, uint64_t *pages_shared,
+                                  struct vnode *shared_vn, off_t vma_file_off,
+                                  vaddr_t vma_start);
 pte_t   *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc);
 vaddr_t  arch_mmu_next_mapped(paddr_t root_pa, vaddr_t va, vaddr_t end);
 vaddr_t  arch_mmu_check_user_range(paddr_t root_pa, vaddr_t start, vaddr_t end, bool need_write);

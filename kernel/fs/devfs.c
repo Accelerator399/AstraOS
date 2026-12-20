@@ -1573,6 +1573,10 @@ static const vnode_ops_t devfs_ops = {
     .release = devfs_release,
 };
 
+bool vnode_is_devfs(vnode_t *vn) {
+    return vn && vn->ops == &devfs_ops;
+}
+
 vnode_t *devfs_create_root(void) {
     loop_ensure_init();
     return dev_make_vnode(DEV_ROOT, S_IFDIR | 0755, 0, 1);

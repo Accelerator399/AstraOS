@@ -10,6 +10,7 @@
 #define MAX_WAIT_CHANS 16
 #define KSTACK_SIZE    (40 * 1024) /* 40 KiB kernel stack per task */
 #define NSIG           64
+#define SCHED_DEFAULT_SLICE_NS 24000000ULL /* 24 ms default EEVDF slice */
 
 typedef enum proc_state {
     PROC_UNUSED = 0,
@@ -114,11 +115,17 @@ typedef struct ksigaction {
 #define CLONE_IO             0x80000000U
 
 typedef struct proc {
-    pid_t        pid;         /* Thread ID (unique per task) */
-    pid_t        tgid;        /* Process ID (thread group leader PID) */
-    pid_t        ppid;        /* Parent PID */
-    pid_t        pgid;        /* Process group ID */
-    pid_t        sid;         /* Session ID */
+    pid_t        pid;               /* +0  (4B): Thread ID (unique per task) */
+    pid_t        tgid;              /* +4  (4B): Process ID (thread group leader PID) */
+    pid_t        ppid;              /* +8  (4B): Parent PID */
+    pid_t        tracer_pid;        /* +12 (4B): ptrace tracer PID (0 = untraced) */
+    uint64_t     sig_pending;       /* +16 (8B): Pending signal bitmask */
+    bool         has_saved_sigmask; /* +24 (1B): Restore saved_sigmask on trap exit */
+    bool         syscall_restart;   /* +25 (1B): Pending ERESTARTSYS rewind */
+    bool         need_resched;      /* +26 (1B): Pending scheduler yield */
+    uint8_t      _hot_pad;          /* +27 (1B): Always 0 (4B load at +24 tests all 3 flags) */
+    pid_t        pgid;              /* Process group ID */
+    pid_t        sid;               /* Session ID */
     proc_state_t state;
     int          exit_code;   /* Encoded wait status: (code << 8) | sig */
     int          exit_signal; /* Signal to send parent on exit (usually SIGCHLD) */
@@ -183,11 +190,9 @@ typedef struct proc {
     uint32_t     io_id;
 
     /* Signals */
-    uint64_t     sig_pending;
     uint64_t     sig_mask;
     uint64_t     sig_wait_mask;
     uint64_t     saved_sigmask;
-    bool         has_saved_sigmask;
     vaddr_t      sas_ss_sp;
     size_t       sas_ss_size;
     int          sas_ss_flags;
@@ -197,7 +202,6 @@ typedef struct proc {
     uint64_t     sig_addr[NSIG + 1];
     uint64_t     itimer_expire_ns[3];
     uint64_t     itimer_interval_ns[3];
-    bool         syscall_restart;
     uint64_t     syscall_orig_a0;
 
     /* EEVDF Virtual-Deadline Scheduler Fields */
@@ -218,14 +222,12 @@ typedef struct proc {
     uint64_t     utime_ns;
     uint64_t     stime_ns;
     bool         io_boost;       /* True when woken from short I/O or pipe wait */
-    bool         need_resched;
 
     /* Limits */
     struct rlimit rlimits[16];
     uint64_t      rlim_cpu_next_sec;
 
     /* ptrace state */
-    pid_t        tracer_pid;
     uint32_t     ptrace_opts;
     int          ptrace_resume_sig;
     uint64_t     ptrace_eventmsg;
@@ -238,6 +240,7 @@ extern proc_t *g_current;
 extern proc_t  g_procs[MAX_PROCS];
 extern uint32_t g_pid_max;
 extern pid_t   g_next_pid;
+extern uint64_t g_rt_timer_earliest_ns;
 
 /* Process management */
 void    proc_init(void);
@@ -269,6 +272,7 @@ void    sched_init(void);
 void    sched_sync_proc(proc_t *p);
 uint64_t proc_itimer_now_ns(const proc_t *p, int which, uint64_t wall_now);
 void    sched_enqueue(proc_t *p);
+void    sched_preempt(void);
 void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
@@ -286,6 +290,16 @@ bool    sched_pm_qos_is_zero(void);
 void    sched_check_rt_preempt(void);
 void    sched_run(void) __attribute__((noreturn));
 void    sched_set_mode_rr(bool rr_mode); /* For EEVDF vs Round-Robin ablation benchmark */
+
+static inline void sched_cond_resched_rt(void) {
+    if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+        sched_check_rt_preempt();
+        if (__builtin_expect(g_current && g_current->need_resched, 0)) {
+            g_current->need_resched = false;
+            sched_preempt();
+        }
+    }
+}
 
 /* Futex */
 int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2, vaddr_t uaddr2, uint32_t val3);

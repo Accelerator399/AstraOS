@@ -1044,6 +1044,15 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (sig < 0 || sig > NSIG) return -EINVAL;
         if (pid == (-2147483647 - 1)) return -ESRCH;
         if (pid > 0) {
+            if (__builtin_expect(pid == p->pid && sig > 0 && sig < 32 &&
+                                 sig != SIGKILL && sig != SIGTERM && sig != SIGCONT, 1)) {
+                uint64_t bit = 1ULL << (sig - 1);
+                p->sig_pending |= bit;
+                p->sig_code[sig] = SI_USER;
+                p->sig_pid[sig]  = p->tgid;
+                p->sig_addr[sig] = 0;
+                return 0;
+            }
             proc_t *t = proc_find(pid);
             if (!t) return -ESRCH;
             if (!can_signal_proc(p, t, sig)) return -EPERM;

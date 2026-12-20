@@ -419,6 +419,7 @@ static void free_pgtbl_level(paddr_t pa, int level) {
             }
         } else {
             free_pgtbl_level((paddr_t)e, level - 1);
+            if (level == 1) sched_cond_resched_rt();
         }
         pt[i] = 0;
     }
@@ -628,6 +629,105 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
     }
 }
 
+int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
+                             vaddr_t start, vaddr_t end,
+                             bool is_shared, bool vma_writable,
+                             bool *src_modified, uint64_t *pages_shared,
+                             struct vnode *shared_vn, off_t vma_file_off,
+                             vaddr_t vma_start) {
+    if (!src_root || !dst_root) return -1;
+    vaddr_t va = PAGE_ALIGN_DOWN(start);
+    end = PAGE_ALIGN_UP(end);
+    if (end <= va) return 0;
+
+    uint64_t *src_pt2 = (uint64_t *)pa_to_va(src_root);
+    uint64_t *dst_pt2 = (uint64_t *)pa_to_va(dst_root);
+    uint64_t shared_cnt = 0;
+
+    while (va < end) {
+        uint64_t i2 = (va >> 30) & 0x1FF;
+        uint64_t se2 = src_pt2[i2];
+        if (!se2) {
+            vaddr_t next = ((va >> 30) + 1ULL) << 30;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t *src_pt1 = (uint64_t *)pa_to_va((paddr_t)se2);
+        uint64_t i1 = (va >> 21) & 0x1FF;
+        uint64_t se1 = src_pt1[i1];
+        if (!se1) {
+            vaddr_t next = ((va >> 21) + 1ULL) << 21;
+            if (next <= va || next >= end) break;
+            va = next;
+            continue;
+        }
+        uint64_t *src_pt0 = (uint64_t *)pa_to_va((paddr_t)se1);
+        uint64_t *dst_pt0 = NULL;
+        uint64_t i0 = (va >> 12) & 0x1FF;
+
+        while (i0 < 512 && va < end) {
+            uint64_t e0 = src_pt0[i0];
+            if (e0 & LA_PTE_P) {
+                if (!dst_pt0) {
+                    uint64_t de2 = dst_pt2[i2];
+                    uint64_t *dst_pt1;
+                    if (de2) {
+                        dst_pt1 = (uint64_t *)pa_to_va((paddr_t)de2);
+                    } else {
+                        paddr_t np1 = pmm_alloc_page();
+                        if (!np1) return -1;
+                        memset(pa_to_va(np1), 0, PAGE_SIZE);
+                        dst_pt2[i2] = (uint64_t)np1;
+                        dst_pt1 = (uint64_t *)pa_to_va(np1);
+                    }
+                    uint64_t de1 = dst_pt1[i1];
+                    if (de1) {
+                        dst_pt0 = (uint64_t *)pa_to_va((paddr_t)de1);
+                    } else {
+                        paddr_t np0 = pmm_alloc_page();
+                        if (!np0) return -1;
+                        memset(pa_to_va(np0), 0, PAGE_SIZE);
+                        dst_pt1[i1] = (uint64_t)np0;
+                        dst_pt0 = (uint64_t *)pa_to_va(np0);
+                    }
+                }
+                paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
+                pmm_ref_inc(pa);
+                if (!is_shared && ((e0 & LA_PTE_D) || vma_writable)) {
+                    uint64_t cow_e = (e0 & ~(LA_PTE_D | LA_PTE_W)) | LA_PTE_COW;
+                    if ((cow_e & (LA_PTE_NR | LA_PTE_NX)) == (LA_PTE_NR | LA_PTE_NX)) {
+                        cow_e &= ~LA_PTE_V;
+                    }
+                    if (cow_e != e0) {
+                        src_pt0[i0] = cow_e;
+                        if (src_modified) *src_modified = true;
+                    }
+                    dst_pt0[i0] = cow_e;
+                    shared_cnt++;
+                } else {
+                    dst_pt0[i0] = e0;
+                    if (shared_vn) {
+                        mm_shared_file_page_inc(shared_vn, vma_file_off + (off_t)(va - vma_start), pa);
+                    }
+                }
+            }
+            i0++;
+            va += PAGE_SIZE;
+        }
+        if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+            if (arch_time_ns() >= g_rt_timer_earliest_ns) {
+                if (src_modified && *src_modified) {
+                    arch_tlb_flush_mm(src_root);
+                }
+                sched_cond_resched_rt();
+            }
+        }
+    }
+    if (pages_shared) *pages_shared += shared_cnt;
+    return 0;
+}
+
 void arch_fpu_activate(struct proc *p) {
     bool want = (p != NULL && g_fpu_owner == p);
     if (want != la_fpu_enabled) {
@@ -670,6 +770,17 @@ void arch_init_user_tf(trapframe_t *tf, vaddr_t entry, vaddr_t user_sp, vaddr_t 
 
 /* ==================== Trap Dispatch ==================== */
 
+/* Verify proc_t hot-field offsets used by assembly leaf-syscall shortcut in entry.S */
+_Static_assert(offsetof(proc_t, pid) == 0, "proc_t.pid offset");
+_Static_assert(offsetof(proc_t, tgid) == 4, "proc_t.tgid offset");
+_Static_assert(offsetof(proc_t, ppid) == 8, "proc_t.ppid offset");
+_Static_assert(offsetof(proc_t, tracer_pid) == 12, "proc_t.tracer_pid offset");
+_Static_assert(offsetof(proc_t, sig_pending) == 16, "proc_t.sig_pending offset");
+_Static_assert(offsetof(proc_t, has_saved_sigmask) == 24, "proc_t.has_saved_sigmask offset");
+_Static_assert(offsetof(proc_t, syscall_restart) == 25, "proc_t.syscall_restart offset");
+_Static_assert(offsetof(proc_t, need_resched) == 26, "proc_t.need_resched offset");
+_Static_assert(offsetof(proc_t, _hot_pad) == 27, "proc_t._hot_pad offset");
+
 void la_trap_handler(trapframe_t *tf) {
     uint64_t estat = tf->estat;
     uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
@@ -687,10 +798,13 @@ void la_trap_handler(trapframe_t *tf) {
             sched_tick(arch_time_ns());
             if (from_user && g_current && g_current->need_resched) {
                 g_current->need_resched = false;
-                sched_yield();
+                sched_preempt();
             }
         }
-        if (from_user && g_current) {
+        if (from_user && g_current &&
+            __builtin_expect(g_current->sig_pending != 0 ||
+                             g_current->has_saved_sigmask ||
+                             g_current->syscall_restart, 0)) {
             proc_check_signals(tf);
         }
         return;
@@ -700,11 +814,17 @@ void la_trap_handler(trapframe_t *tf) {
         tf->era += 4;
         syscall_dispatch(tf);
         if (g_current) {
-            sched_check_rt_preempt();
-            proc_check_signals(tf);
-            if (g_current->need_resched) {
+            if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+                sched_check_rt_preempt();
+            }
+            if (__builtin_expect(g_current->sig_pending != 0 ||
+                                 g_current->has_saved_sigmask ||
+                                 g_current->syscall_restart, 0)) {
+                proc_check_signals(tf);
+            }
+            if (__builtin_expect(g_current->need_resched, 0)) {
                 g_current->need_resched = false;
-                sched_yield();
+                sched_preempt();
             }
         }
         return;
@@ -734,10 +854,12 @@ void la_trap_handler(trapframe_t *tf) {
             if (mm_handle_fault(g_current->mm, tf->badv, is_write, is_exec) == 0) {
                 g_uaccess_fixup_pc = saved_fixup;
                 if (from_user && g_current) {
-                    sched_check_rt_preempt();
-                    if (g_current->need_resched) {
+                    if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+                        sched_check_rt_preempt();
+                    }
+                    if (__builtin_expect(g_current->need_resched, 0)) {
                         g_current->need_resched = false;
-                        sched_yield();
+                        sched_preempt();
                     }
                 }
                 return;

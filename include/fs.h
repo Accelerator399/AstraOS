@@ -291,6 +291,7 @@ typedef struct fd_entry {
 typedef struct fd_table {
     fd_entry_t entries[MAX_FD];
     uint32_t   refcount;
+    int        max_fd; /* High-water mark: 1 + highest allocated fd index */
 } fd_table_t;
 
 /* VFS API */
@@ -377,6 +378,7 @@ void        flock_release_pid(pid_t tgid);
 
 /* Built-in filesystems */
 vnode_t    *devfs_create_root(void);
+bool        vnode_is_devfs(vnode_t *vn);
 bool        devfs_is_loop_ctl(vnode_t *vn);
 int         devfs_loop_index(vnode_t *vn);
 bool        devfs_is_ptmx(vnode_t *vn);

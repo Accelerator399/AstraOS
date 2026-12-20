@@ -50,6 +50,20 @@ typedef _Bool bool;
 #define LIKELY(x)   __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
+static inline int astra_ctz64(uint64_t x) {
+#if defined(ARCH_LOONGARCH64)
+    return __builtin_ctzll(x);
+#else
+    static const uint8_t debruijn64[64] = {
+         0,  1, 48,  2, 57, 49, 28,  3, 61, 58, 50, 42, 38, 29, 17,  4,
+        62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12,  5,
+        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+        46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19,  9, 13,  8,  7,  6
+    };
+    return (int)debruijn64[((x & (0ULL - x)) * 0x03F79D71B4CB0A89ULL) >> 58];
+#endif
+}
+
 struct timespec {
     int64_t tv_sec;
     int64_t tv_nsec;

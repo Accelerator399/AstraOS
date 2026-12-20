@@ -11,19 +11,23 @@
  * Innovation:
  *  - Computes virtual runtime (vruntime), virtual eligibility against avg_vruntime,
  *    and earliest virtual deadline (vdeadline = vruntime + slice_ns * NICE0_W / weight).
- *  - Uses O(active) 64-bit state bitmasks and wait-channel hash counters so scheduling,
- *    timer wakeups, and IPC wakeups avoid full MAX_PROCS table scans.
- *  - Strict RT priority band (SCHED_FIFO / SCHED_RR, priority 1..99) with dynamic
- *    high-resolution timer rearming for low-jitter real-time workloads.
+ *  - Uses 2-level summary bitmasks (32-bit summary + 64-bit leaf masks) and O(1)
+ *    1-task / 2-task exact EEVDF fast paths to eliminate full-bitmap scans.
+ *  - 512-bucket intrusive doubly-linked FIFO wait queues give O(1) wakeup & futex
+ *    operations even with hundreds of sleeping tasks (hackbench / lat_ctx 96).
+ *  - Strict RT priority band (SCHED_FIFO / SCHED_RR, priority 1..99) with hybrid
+ *    halt-poll idle (C0-poll <=5 ms RT tail; wfi/idle until 2 ms before longer deadlines).
  *  - Supports toggling `sched_set_mode_rr(true)` for quantitative EEVDF vs RR comparison.
  */
 
 #define NICE0_WEIGHT     1024ULL
-#define DEFAULT_SLICE_NS 4000000ULL  /* 4 ms */
-#define BOOST_SLICE_NS   3500000ULL  /* 3.5 ms gentle latency nudge without starving non-IPC tasks */
+#define DEFAULT_SLICE_NS SCHED_DEFAULT_SLICE_NS /* 24 ms */
+#define BOOST_SLICE_NS   4000000ULL             /* 4 ms IPC latency nudge */
 #define BM_WORDS         ((MAX_PROCS + 63) / 64)
-#define CHAN_HASH_SIZE   256
+#define CHAN_HASH_SIZE   512
 #define GRP_HASH_SIZE    256
+
+_Static_assert(BM_WORDS <= 32, "BM_WORDS exceeds 32-bit summary mask");
 
 static context_t g_sched_ctx;
 static bool      g_rr_mode = false;
@@ -31,41 +35,63 @@ static int       g_rr_cursor = 0;
 static int       g_rt_cursor = 0;
 static uint64_t  g_min_vruntime = 0;
 static uint64_t  g_next_timer_ns = 0;
-static uint64_t  g_rt_timer_earliest_ns = 0;
+uint64_t         g_rt_timer_earliest_ns = 0;
 static int32_t   g_pm_qos_zero_refs = 0;
 static uint64_t  g_sleep_seq = 0;
-static proc_t   *g_futex_tmp[MAX_PROCS];
 
 static uint64_t  g_bm_runnable[BM_WORDS];
 static uint64_t  g_bm_rt_runnable[BM_WORDS];
-static uint64_t  g_bm_sleeping[BM_WORDS];
 static uint64_t  g_bm_timer[BM_WORDS];
 static uint64_t  g_bm_rt_timer[BM_WORDS];
+static uint64_t  g_bm_multi_wait[BM_WORDS];
+static uint32_t  g_sm_runnable = 0;
+static uint32_t  g_sm_rt_runnable = 0;
+static uint32_t  g_sm_timer = 0;
+static uint32_t  g_sm_rt_timer = 0;
+static uint32_t  g_sm_multi_wait = 0;
+static uint32_t  g_runnable_cnt = 0;
+static uint32_t  g_rt_runnable_cnt = 0;
+
 static void     *g_tracked_chan[MAX_PROCS];
 static void     *g_tracked_extra[MAX_PROCS][MAX_WAIT_CHANS];
 static uint8_t   g_tracked_extra_cnt[MAX_PROCS];
 static uint16_t  g_chan_waiters[CHAN_HASH_SIZE];
+static int16_t   g_chan_head[CHAN_HASH_SIZE];
+static int16_t   g_chan_tail[CHAN_HASH_SIZE];
+static int16_t   g_chan_prev[MAX_PROCS];
+static int16_t   g_chan_next[MAX_PROCS];
+
 static pid_t     g_tracked_grp[MAX_PROCS];
 static uint16_t  g_grp_cnt[GRP_HASH_SIZE];
 static uint32_t  g_active_groups = 0;
 
-static inline int ctz64(uint64_t x) {
-    static const uint8_t debruijn[64] = {
-         0,  1, 48,  2, 57, 49, 28,  3,
-        61, 58, 50, 42, 38, 29, 17,  4,
-        62, 55, 59, 36, 53, 51, 43, 22,
-        45, 39, 33, 30, 24, 18, 12,  5,
-        63, 47, 56, 27, 60, 41, 37, 16,
-        54, 35, 52, 21, 44, 32, 23, 11,
-        46, 26, 40, 15, 34, 20, 31, 10,
-        25, 14, 19,  9, 13,  8,  7,  6
-    };
-    return (int)debruijn[((x & (uint64_t)(-(int64_t)x)) * 0x03F79D71B4CB0A89ULL) >> 58];
-}
-
 static inline uint32_t chan_hash(const void *c) {
     uintptr_t x = (uintptr_t)c;
-    return (uint32_t)(((x >> 4) ^ (x >> 12) ^ (x >> 20)) & (CHAN_HASH_SIZE - 1));
+    return (uint32_t)(((x >> 4) ^ (x >> 13) ^ (x >> 22)) & (CHAN_HASH_SIZE - 1));
+}
+
+static inline void chan_list_remove(int idx, void *chan) {
+    uint32_t h = chan_hash(chan);
+    int16_t prev = g_chan_prev[idx];
+    int16_t next = g_chan_next[idx];
+    if (prev >= 0) g_chan_next[prev] = next;
+    else           g_chan_head[h] = next;
+    if (next >= 0) g_chan_prev[next] = prev;
+    else           g_chan_tail[h] = prev;
+    g_chan_prev[idx] = -1;
+    g_chan_next[idx] = -1;
+    if (g_chan_waiters[h] > 0) g_chan_waiters[h]--;
+}
+
+static inline void chan_list_append(int idx, void *chan) {
+    uint32_t h = chan_hash(chan);
+    int16_t tail = g_chan_tail[h];
+    g_chan_prev[idx] = tail;
+    g_chan_next[idx] = -1;
+    if (tail >= 0) g_chan_next[tail] = (int16_t)idx;
+    else           g_chan_head[h] = (int16_t)idx;
+    g_chan_tail[h] = (int16_t)idx;
+    g_chan_waiters[h]++;
 }
 
 static void sched_rearm_timer(uint64_t now_ns, bool force);
@@ -85,27 +111,70 @@ void sched_sync_proc(proc_t *p) {
     if (idx < 0 || idx >= MAX_PROCS) return;
     int w = idx >> 6;
     uint64_t bit = 1ULL << (idx & 63);
+    uint32_t wbit = 1U << w;
 
-    bool is_runnable  = (p->state == PROC_RUNNABLE);
-    bool is_sleeping  = (p->state == PROC_SLEEPING);
-    bool is_alive     = (p->state != PROC_UNUSED && p->state != PROC_ZOMBIE);
-    bool has_sleep_to = (is_sleeping && p->sleep_until_ns != 0);
-    bool has_itimer   = (p->itimer_expire_ns[0] != 0 || p->itimer_expire_ns[1] != 0 || p->itimer_expire_ns[2] != 0);
-    bool has_timer    = has_sleep_to || (is_alive && has_itimer);
-    bool has_rt_timer = (has_sleep_to && p->sched_priority > 0);
+    bool is_runnable    = (p->state == PROC_RUNNABLE);
+    bool is_rt_runnable = (is_runnable && p->sched_priority > 0);
+    bool is_sleeping    = (p->state == PROC_SLEEPING);
+    bool is_alive       = (p->state != PROC_UNUSED && p->state != PROC_ZOMBIE);
+    bool has_sleep_to   = (is_sleeping && p->sleep_until_ns != 0);
+    bool has_itimer     = (p->itimer_expire_ns[0] != 0 || p->itimer_expire_ns[1] != 0 || p->itimer_expire_ns[2] != 0);
+    bool has_timer      = has_sleep_to || (is_alive && has_itimer);
+    bool has_rt_timer   = (has_sleep_to && p->sched_priority > 0);
 
-    bool had_rt_timer = (g_bm_rt_timer[w] & bit) != 0;
-    if (is_runnable) g_bm_runnable[w] |= bit; else g_bm_runnable[w] &= ~bit;
-    if (is_runnable && p->sched_priority > 0) g_bm_rt_runnable[w] |= bit; else g_bm_rt_runnable[w] &= ~bit;
-    if (is_sleeping) g_bm_sleeping[w] |= bit; else g_bm_sleeping[w] &= ~bit;
-    if (has_timer)   g_bm_timer[w] |= bit; else g_bm_timer[w] &= ~bit;
-    if (has_rt_timer) g_bm_rt_timer[w] |= bit; else g_bm_rt_timer[w] &= ~bit;
+    bool was_runnable    = (g_bm_runnable[w] & bit) != 0;
+    bool was_rt_runnable = (g_bm_rt_runnable[w] & bit) != 0;
+    bool had_rt_timer    = (g_bm_rt_timer[w] & bit) != 0;
+
+    if (is_runnable != was_runnable) {
+        if (is_runnable) {
+            g_bm_runnable[w] |= bit;
+            g_sm_runnable |= wbit;
+            g_runnable_cnt++;
+        } else {
+            g_bm_runnable[w] &= ~bit;
+            if (g_bm_runnable[w] == 0) g_sm_runnable &= ~wbit;
+            if (g_runnable_cnt > 0) g_runnable_cnt--;
+        }
+    }
+
+    if (is_rt_runnable != was_rt_runnable) {
+        if (is_rt_runnable) {
+            g_bm_rt_runnable[w] |= bit;
+            g_sm_rt_runnable |= wbit;
+            g_rt_runnable_cnt++;
+        } else {
+            g_bm_rt_runnable[w] &= ~bit;
+            if (g_bm_rt_runnable[w] == 0) g_sm_rt_runnable &= ~wbit;
+            if (g_rt_runnable_cnt > 0) g_rt_runnable_cnt--;
+        }
+    }
+
+    if (has_timer) {
+        g_bm_timer[w] |= bit;
+        g_sm_timer |= wbit;
+    } else if (g_bm_timer[w] & bit) {
+        g_bm_timer[w] &= ~bit;
+        if (g_bm_timer[w] == 0) g_sm_timer &= ~wbit;
+    }
+
+    if (has_rt_timer) {
+        g_bm_rt_timer[w] |= bit;
+        g_sm_rt_timer |= wbit;
+    } else if (had_rt_timer) {
+        g_bm_rt_timer[w] &= ~bit;
+        if (g_bm_rt_timer[w] == 0) g_sm_rt_timer &= ~wbit;
+    }
+
     if (__builtin_expect(has_rt_timer || had_rt_timer, 0)) {
         uint64_t earliest = 0;
-        for (int rw = 0; rw < BM_WORDS; rw++) {
+        uint32_t sm = g_sm_rt_timer;
+        while (sm) {
+            int rw = astra_ctz64((uint64_t)sm);
+            sm &= sm - 1U;
             uint64_t rm = g_bm_rt_timer[rw];
             while (rm) {
-                int rb = ctz64(rm);
+                int rb = astra_ctz64(rm);
                 rm &= rm - 1;
                 proc_t *rp = &g_procs[(rw << 6) + rb];
                 if (rp->state == PROC_SLEEPING && rp->sleep_until_ns) {
@@ -121,14 +190,8 @@ void sched_sync_proc(proc_t *p) {
     void *new_chan = is_sleeping ? p->wait_chan : NULL;
     void *old_chan = g_tracked_chan[idx];
     if (old_chan != new_chan) {
-        if (old_chan) {
-            uint32_t h = chan_hash(old_chan);
-            if (g_chan_waiters[h] > 0) g_chan_waiters[h]--;
-        }
-        if (new_chan) {
-            uint32_t h = chan_hash(new_chan);
-            g_chan_waiters[h]++;
-        }
+        if (old_chan) chan_list_remove(idx, old_chan);
+        if (new_chan) chan_list_append(idx, new_chan);
         g_tracked_chan[idx] = new_chan;
     }
 
@@ -153,6 +216,13 @@ void sched_sync_proc(proc_t *p) {
             }
         }
         g_tracked_extra_cnt[idx] = new_ec;
+        if (new_ec > 0) {
+            g_bm_multi_wait[w] |= bit;
+            g_sm_multi_wait |= wbit;
+        } else if (g_bm_multi_wait[w] & bit) {
+            g_bm_multi_wait[w] &= ~bit;
+            if (g_bm_multi_wait[w] == 0) g_sm_multi_wait &= ~wbit;
+        }
     }
 
     bool is_normal_active = ((p->state == PROC_RUNNABLE || p->state == PROC_RUNNING) &&
@@ -175,7 +245,7 @@ void sched_sync_proc(proc_t *p) {
         g_tracked_grp[idx] = new_grp;
     }
 
-    if (is_alive && has_itimer) {
+    if (__builtin_expect(is_alive && has_itimer, 0)) {
         uint64_t now = arch_time_ns();
         bool need_rearm = false;
         if (p->itimer_expire_ns[0] && g_next_timer_ns > p->itimer_expire_ns[0] + 20000ULL) {
@@ -230,13 +300,28 @@ void sched_init(void) {
     g_rr_mode = false;
     memset(g_bm_runnable, 0, sizeof(g_bm_runnable));
     memset(g_bm_rt_runnable, 0, sizeof(g_bm_rt_runnable));
-    memset(g_bm_sleeping, 0, sizeof(g_bm_sleeping));
     memset(g_bm_timer, 0, sizeof(g_bm_timer));
     memset(g_bm_rt_timer, 0, sizeof(g_bm_rt_timer));
+    memset(g_bm_multi_wait, 0, sizeof(g_bm_multi_wait));
+    g_sm_runnable = 0;
+    g_sm_rt_runnable = 0;
+    g_sm_timer = 0;
+    g_sm_rt_timer = 0;
+    g_sm_multi_wait = 0;
+    g_runnable_cnt = 0;
+    g_rt_runnable_cnt = 0;
     memset(g_tracked_chan, 0, sizeof(g_tracked_chan));
     memset(g_tracked_extra, 0, sizeof(g_tracked_extra));
     memset(g_tracked_extra_cnt, 0, sizeof(g_tracked_extra_cnt));
     memset(g_chan_waiters, 0, sizeof(g_chan_waiters));
+    for (int i = 0; i < CHAN_HASH_SIZE; i++) {
+        g_chan_head[i] = -1;
+        g_chan_tail[i] = -1;
+    }
+    for (int i = 0; i < MAX_PROCS; i++) {
+        g_chan_prev[i] = -1;
+        g_chan_next[i] = -1;
+    }
     memset(g_tracked_grp, 0, sizeof(g_tracked_grp));
     memset(g_grp_cnt, 0, sizeof(g_grp_cnt));
     g_active_groups = 0;
@@ -252,29 +337,34 @@ static inline uint64_t scale_vtime(uint64_t t, uint32_t ew) {
 }
 
 static void update_vdeadline(proc_t *p) {
-    uint64_t slice = p->io_boost ? BOOST_SLICE_NS : p->slice_ns;
+    uint64_t slice = p->io_boost ? BOOST_SLICE_NS
+                                 : (p->slice_ns ? p->slice_ns : DEFAULT_SLICE_NS);
     uint32_t ew = effective_weight(p);
     p->vdeadline = p->vruntime + scale_vtime(slice, ew);
 }
 
-static bool any_normal_runnable_other_than(int skip_idx) {
-    for (int w = 0; w < BM_WORDS; w++) {
-        uint64_t m = g_bm_runnable[w] & ~g_bm_rt_runnable[w];
-        if (skip_idx >= 0 && w == (skip_idx >> 6)) m &= ~(1ULL << (skip_idx & 63));
-        if (m) return true;
+static inline bool any_normal_runnable_other_than(int skip_idx) {
+    uint32_t normal_cnt = g_runnable_cnt - g_rt_runnable_cnt;
+    if (normal_cnt == 0) return false;
+    if (skip_idx >= 0) {
+        int w = skip_idx >> 6;
+        uint64_t bit = 1ULL << (skip_idx & 63);
+        if ((g_bm_runnable[w] & ~g_bm_rt_runnable[w]) & bit) {
+            return normal_cnt > 1U;
+        }
     }
-    return false;
+    return true;
 }
 
 bool sched_has_other_runnable(const proc_t *self) {
-    int skip_idx = (self && self >= g_procs && self < g_procs + MAX_PROCS)
-                 ? (int)(self - g_procs) : -1;
-    for (int w = 0; w < BM_WORDS; w++) {
-        uint64_t m = g_bm_runnable[w];
-        if (skip_idx >= 0 && w == (skip_idx >> 6)) m &= ~(1ULL << (skip_idx & 63));
-        if (m) return true;
+    if (g_runnable_cnt == 0) return false;
+    if (self && self >= g_procs && self < g_procs + MAX_PROCS) {
+        int idx = (int)(self - g_procs);
+        if (g_bm_runnable[idx >> 6] & (1ULL << (idx & 63))) {
+            return g_runnable_cnt > 1U;
+        }
     }
-    return false;
+    return true;
 }
 
 void sched_enqueue(proc_t *p) {
@@ -316,24 +406,21 @@ void sched_enqueue(proc_t *p) {
 }
 
 static void sched_rearm_timer(uint64_t now_ns, bool force) {
-    bool other_runnable = false;
-    int cur_idx = (g_current && g_current->state == PROC_RUNNING)
-                ? (int)(g_current - g_procs) : -1;
-    for (int w = 0; w < BM_WORDS; w++) {
-        uint64_t m = g_bm_runnable[w];
-        if (cur_idx >= 0 && w == (cur_idx >> 6)) m &= ~(1ULL << (cur_idx & 63));
-        if (m) { other_runnable = true; break; }
-    }
+    bool other_runnable = sched_has_other_runnable(
+        (g_current && g_current->state == PROC_RUNNING) ? g_current : NULL);
 
     /* Adaptive NO_HZ_FULL: 1 ms preemption tick only when competing tasks exist;
      * otherwise 100 ms housekeeping ceiling so single-task workloads suffer zero tick jitter. */
     uint64_t default_delta = other_runnable ? 1000000ULL : 100000000ULL;
     uint64_t target = now_ns + default_delta;
 
-    for (int w = 0; w < BM_WORDS; w++) {
+    uint32_t sm = g_sm_timer;
+    while (sm) {
+        int w = astra_ctz64((uint64_t)sm);
+        sm &= sm - 1U;
         uint64_t m = g_bm_timer[w];
         while (m) {
-            int b = ctz64(m);
+            int b = astra_ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
             if (p->state == PROC_SLEEPING && p->sleep_until_ns) {
@@ -345,7 +432,8 @@ static void sched_rearm_timer(uint64_t now_ns, bool force) {
         }
     }
 
-    if (g_current && g_current->state == PROC_RUNNING) {
+    if (g_current && g_current->state == PROC_RUNNING &&
+        __builtin_expect((g_current->itimer_expire_ns[1] | g_current->itimer_expire_ns[2]) != 0, 0)) {
         for (int k = 1; k <= 2; k++) {
             if (g_current->itimer_expire_ns[k]) {
                 uint64_t cur_t = proc_itimer_now_ns(g_current, k, now_ns);
@@ -382,10 +470,13 @@ bool sched_pm_qos_is_zero(void) {
 
 static uint64_t sched_earliest_timer_ns(uint64_t now_ns) {
     uint64_t target = 0;
-    for (int w = 0; w < BM_WORDS; w++) {
+    uint32_t sm = g_sm_timer;
+    while (sm) {
+        int w = astra_ctz64((uint64_t)sm);
+        sm &= sm - 1U;
         uint64_t m = g_bm_timer[w];
         while (m) {
-            int b = ctz64(m);
+            int b = astra_ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
             if (p->state == PROC_SLEEPING && p->sleep_until_ns) {
@@ -410,10 +501,13 @@ void sched_rearm_now(void) {
 
 static void wakeup_timers(uint64_t now_ns) {
     posix_timers_check(now_ns);
-    for (int w = 0; w < BM_WORDS; w++) {
+    uint32_t sm = g_sm_timer;
+    while (sm) {
+        int w = astra_ctz64((uint64_t)sm);
+        sm &= sm - 1U;
         uint64_t m = g_bm_timer[w];
         while (m) {
-            int b = ctz64(m);
+            int b = astra_ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
             if (p->state == PROC_UNUSED || p->state == PROC_ZOMBIE) {
@@ -453,13 +547,8 @@ void sched_check_rt_preempt(void) {
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
     wakeup_timers(now);
-    if (g_current && g_current->sched_priority == 0) {
-        for (int w = 0; w < BM_WORDS; w++) {
-            if (g_bm_rt_runnable[w]) {
-                g_current->need_resched = true;
-                break;
-            }
-        }
+    if (g_current && g_current->sched_priority == 0 && g_rt_runnable_cnt > 0) {
+        g_current->need_resched = true;
     }
     if (was_irq) arch_enable_irq();
 }
@@ -473,7 +562,7 @@ void sched_tick(uint64_t now_ns) {
         /* Enforce RLIMIT_CPU (resource 0): SIGXCPU at soft limit, SIGKILL at hard limit */
         uint64_t cpu_soft = g_current->rlimits[0].rlim_cur;
         uint64_t cpu_hard = g_current->rlimits[0].rlim_max;
-        if (cpu_soft < (1ULL << 39) || cpu_hard < (1ULL << 39)) {
+        if (__builtin_expect(cpu_soft < (1ULL << 39) || cpu_hard < (1ULL << 39), 0)) {
             uint64_t cpu_sec  = (g_current->utime_ns + g_current->stime_ns) / 1000000000ULL;
             uint64_t eff_hard = (cpu_hard == 0) ? 1ULL : cpu_hard;
             uint64_t eff_soft = (cpu_soft == 0) ? 1ULL : cpu_soft;
@@ -486,57 +575,63 @@ void sched_tick(uint64_t now_ns) {
             }
         }
         /* Check ITIMER_VIRTUAL (SIGVTALRM) and ITIMER_PROF (SIGPROF) */
-        for (int k = 1; k <= 2; k++) {
-            if (g_current->itimer_expire_ns[k]) {
-                uint64_t cur_t = g_current->utime_ns + g_current->stime_ns;
-                if (cur_t >= g_current->itimer_expire_ns[k]) {
-                    if (g_current->itimer_interval_ns[k]) {
-                        g_current->itimer_expire_ns[k] = cur_t + g_current->itimer_interval_ns[k];
-                    } else {
-                        g_current->itimer_expire_ns[k] = 0;
+        if (__builtin_expect((g_current->itimer_expire_ns[1] | g_current->itimer_expire_ns[2]) != 0, 0)) {
+            for (int k = 1; k <= 2; k++) {
+                if (g_current->itimer_expire_ns[k]) {
+                    uint64_t cur_t = g_current->utime_ns + g_current->stime_ns;
+                    if (cur_t >= g_current->itimer_expire_ns[k]) {
+                        if (g_current->itimer_interval_ns[k]) {
+                            g_current->itimer_expire_ns[k] = cur_t + g_current->itimer_interval_ns[k];
+                        } else {
+                            g_current->itimer_expire_ns[k] = 0;
+                        }
+                        sched_sync_proc(g_current);
+                        proc_send_signal(g_current, (k == 1) ? SIGVTALRM : SIGPROF);
                     }
-                    sched_sync_proc(g_current);
-                    proc_send_signal(g_current, (k == 1) ? SIGVTALRM : SIGPROF);
                 }
             }
         }
         if (g_current->weight == 0) g_current->weight = (uint32_t)NICE0_WEIGHT;
         uint32_t ew = effective_weight(g_current);
         g_current->vruntime += scale_vtime(delta, ew);
+        int cur_idx = (int)(g_current - g_procs);
         if (g_current->sched_priority == 0 &&
-            !any_normal_runnable_other_than((int)(g_current - g_procs)) &&
+            !any_normal_runnable_other_than(cur_idx) &&
             g_current->vruntime > g_min_vruntime) {
             g_min_vruntime = g_current->vruntime;
         }
-        g_current->io_boost = false;
+        /* Once an io_boosted task stays CPU-bound through a tick, upgrade its
+         * deadline from BOOST_SLICE_NS to its full slice_ns so sustained workers
+         * (e.g. iozone -t 4 under slower cloud CPUs) are not prematurely time-sliced. */
+        if (g_current->io_boost) {
+            g_current->io_boost = false;
+            uint64_t normal_slice = g_current->slice_ns ? g_current->slice_ns : DEFAULT_SLICE_NS;
+            if (normal_slice > BOOST_SLICE_NS) {
+                g_current->vdeadline += scale_vtime(normal_slice - BOOST_SLICE_NS, ew);
+            }
+        }
 
         /* O(1) / O(active RT) EEVDF slice-enforced preemption check */
         bool need_preempt = false;
-        int cur_idx = (int)(g_current - g_procs);
         if (g_current->sched_priority == 0) {
-            bool rt_runnable = false;
-            bool other_runnable = false;
-            for (int w = 0; w < BM_WORDS; w++) {
-                if (g_bm_rt_runnable[w]) { rt_runnable = true; break; }
-                uint64_t m = g_bm_runnable[w];
-                if (w == (cur_idx >> 6)) m &= ~(1ULL << (cur_idx & 63));
-                if (m) other_runnable = true;
-            }
-            if (rt_runnable) {
+            if (g_rt_runnable_cnt > 0) {
                 need_preempt = true;
-            } else if (other_runnable) {
+            } else if (sched_has_other_runnable(g_current)) {
                 if (g_rr_mode || g_current->vruntime >= g_current->vdeadline) {
                     need_preempt = true;
                 }
             } else if (g_current->vruntime >= g_current->vdeadline) {
                 update_vdeadline(g_current);
             }
-        } else {
-            for (int w = 0; w < BM_WORDS; w++) {
+        } else if (g_rt_runnable_cnt > 0) {
+            uint32_t sm = g_sm_rt_runnable;
+            while (sm && !need_preempt) {
+                int w = astra_ctz64((uint64_t)sm);
+                sm &= sm - 1U;
                 uint64_t m = g_bm_rt_runnable[w];
                 if (w == (cur_idx >> 6)) m &= ~(1ULL << (cur_idx & 63));
                 while (m) {
-                    int b = ctz64(m);
+                    int b = astra_ctz64(m);
                     m &= m - 1;
                     int prio = g_procs[(w << 6) + b].sched_priority;
                     if (prio > g_current->sched_priority ||
@@ -547,7 +642,6 @@ void sched_tick(uint64_t now_ns) {
                         break;
                     }
                 }
-                if (need_preempt) break;
             }
         }
         if (need_preempt) {
@@ -557,23 +651,27 @@ void sched_tick(uint64_t now_ns) {
     sched_rearm_timer(now_ns, true);
 }
 
-static proc_t *pick_next_eevdf(void) {
+static proc_t *pick_next_eevdf(proc_t *yield_skip) {
     /* Strict real-time priority band (SCHED_FIFO / SCHED_RR: priority 1..99) */
-    uint64_t rt_any = 0;
-    for (int w = 0; w < BM_WORDS; w++) rt_any |= g_bm_rt_runnable[w];
-    if (rt_any) {
+    if (__builtin_expect(g_rt_runnable_cnt > 0, 0)) {
         proc_t *best_rt = NULL;
         int best_rt_idx = -1;
         int best_rt_prio = 0;
         int best_rt_dist = MAX_PROCS + 1;
-        for (int w = 0; w < BM_WORDS; w++) {
+        bool skip_is_rt = (yield_skip && yield_skip->state == PROC_RUNNABLE &&
+                           yield_skip->sched_priority > 0);
+        uint32_t sm = g_sm_rt_runnable;
+        while (sm) {
+            int w = astra_ctz64((uint64_t)sm);
+            sm &= sm - 1U;
             uint64_t m = g_bm_rt_runnable[w];
             while (m) {
-                int b = ctz64(m);
+                int b = astra_ctz64(m);
                 m &= m - 1;
                 int idx = (w << 6) + b;
                 proc_t *p = &g_procs[idx];
                 if (p->state != PROC_RUNNABLE || p->sched_priority <= 0) continue;
+                if (skip_is_rt && p == yield_skip) continue;
                 int dist = (idx - g_rt_cursor + MAX_PROCS) % MAX_PROCS;
                 if (p->sched_priority > best_rt_prio ||
                     (p->sched_priority == best_rt_prio && dist < best_rt_dist)) {
@@ -584,44 +682,82 @@ static proc_t *pick_next_eevdf(void) {
                 }
             }
         }
-        if (best_rt) {
+        if (best_rt && (!skip_is_rt || best_rt_prio >= yield_skip->sched_priority)) {
             g_rt_cursor = (best_rt_idx + 1) % MAX_PROCS;
             return best_rt;
         }
-    }
-
-    uint64_t min_v = ~0ULL;
-    int runnable_cnt = 0;
-    proc_t *single = NULL;
-
-    for (int w = 0; w < BM_WORDS; w++) {
-        uint64_t m = g_bm_runnable[w];
-        while (m) {
-            int b = ctz64(m);
-            m &= m - 1;
-            int idx = (w << 6) + b;
-            single = &g_procs[idx];
-            uint64_t v = single->vruntime;
-            if (v < min_v) min_v = v;
-            runnable_cnt++;
+        if (skip_is_rt) {
+            int idx = (int)(yield_skip - g_procs);
+            g_rt_cursor = (idx + 1) % MAX_PROCS;
+            return yield_skip;
         }
     }
+
+    uint32_t runnable_cnt = g_runnable_cnt;
     if (runnable_cnt == 0) return NULL;
-    if (min_v > g_min_vruntime) g_min_vruntime = min_v;
-    if (runnable_cnt == 1) {
+
+    /* O(1) 1-task fast path (dominant for pipe/IPC ping-pong & single active task) */
+    if (__builtin_expect(runnable_cnt == 1U, 1)) {
+        int w0 = astra_ctz64((uint64_t)g_sm_runnable);
+        proc_t *single = &g_procs[(w0 << 6) + astra_ctz64(g_bm_runnable[w0])];
+        if (single->vruntime > g_min_vruntime) g_min_vruntime = single->vruntime;
         g_stats.sched_eevdf_picks++;
         return single;
     }
 
-    if (g_rr_mode) {
+    /* O(1) 2-task exact weighted EEVDF fast path (0 loops, 0 divisions):
+     * For two tasks with weights w0, w1 > 0: if v0 < v1 then v0 <= avg_v < v1
+     * strictly, so p0 is always the unique eligible task; only tie-break v0 == v1
+     * via vdeadline. Voluntary yield_skip selects the peer directly. */
+    if (runnable_cnt == 2U && !g_rr_mode) {
+        uint32_t sm = g_sm_runnable;
+        int w0 = astra_ctz64((uint64_t)sm);
+        uint64_t m0 = g_bm_runnable[w0];
+        int idx0 = (w0 << 6) + astra_ctz64(m0);
+        m0 &= m0 - 1;
+        int idx1;
+        if (m0) {
+            idx1 = (w0 << 6) + astra_ctz64(m0);
+        } else {
+            sm &= sm - 1U;
+            int w1 = astra_ctz64((uint64_t)sm);
+            idx1 = (w1 << 6) + astra_ctz64(g_bm_runnable[w1]);
+        }
+        proc_t *p0 = &g_procs[idx0];
+        proc_t *p1 = &g_procs[idx1];
+        uint64_t v0 = p0->vruntime;
+        uint64_t v1 = p1->vruntime;
+        uint64_t min_v = (v0 < v1) ? v0 : v1;
+        if (min_v > g_min_vruntime) g_min_vruntime = min_v;
+        g_stats.sched_eevdf_picks++;
+        if (yield_skip == p0) return p1;
+        if (yield_skip == p1) return p0;
+        if (v0 < v1) return p0;
+        if (v1 < v0) return p1;
+        uint64_t s0 = p0->io_boost ? BOOST_SLICE_NS : (p0->slice_ns ? p0->slice_ns : DEFAULT_SLICE_NS);
+        uint64_t s1 = p1->io_boost ? BOOST_SLICE_NS : (p1->slice_ns ? p1->slice_ns : DEFAULT_SLICE_NS);
+        p0->vdeadline = v0 + scale_vtime(s0, effective_weight(p0));
+        p1->vdeadline = v1 + scale_vtime(s1, effective_weight(p1));
+        if (p0->vdeadline < p1->vdeadline ||
+            (p0->vdeadline == p1->vdeadline && p0->pid <= p1->pid)) {
+            return p0;
+        }
+        return p1;
+    }
+
+    if (__builtin_expect(g_rr_mode, 0)) {
         int best_idx = -1;
         int best_dist = MAX_PROCS + 1;
-        for (int w = 0; w < BM_WORDS; w++) {
+        uint32_t sm = g_sm_runnable;
+        while (sm) {
+            int w = astra_ctz64((uint64_t)sm);
+            sm &= sm - 1U;
             uint64_t m = g_bm_runnable[w];
             while (m) {
-                int b = ctz64(m);
+                int b = astra_ctz64(m);
                 m &= m - 1;
                 int idx = (w << 6) + b;
+                if (yield_skip && &g_procs[idx] == yield_skip) continue;
                 int dist = (idx - g_rr_cursor + MAX_PROCS) % MAX_PROCS;
                 if (dist < best_dist) {
                     best_dist = dist;
@@ -633,15 +769,33 @@ static proc_t *pick_next_eevdf(void) {
             g_rr_cursor = (best_idx + 1) % MAX_PROCS;
             return &g_procs[best_idx];
         }
-        return NULL;
+        return yield_skip;
     }
+
+    uint64_t min_v = ~0ULL;
+    uint32_t sm = g_sm_runnable;
+    while (sm) {
+        int w = astra_ctz64((uint64_t)sm);
+        sm &= sm - 1U;
+        uint64_t m = g_bm_runnable[w];
+        while (m) {
+            int b = astra_ctz64(m);
+            m &= m - 1;
+            uint64_t v = g_procs[(w << 6) + b].vruntime;
+            if (v < min_v) min_v = v;
+        }
+    }
+    if (min_v > g_min_vruntime) g_min_vruntime = min_v;
 
     uint64_t sum_w = 0;
     uint64_t sum_wv = 0;
-    for (int w = 0; w < BM_WORDS; w++) {
+    sm = g_sm_runnable;
+    while (sm) {
+        int w = astra_ctz64((uint64_t)sm);
+        sm &= sm - 1U;
         uint64_t m = g_bm_runnable[w];
         while (m) {
-            int b = ctz64(m);
+            int b = astra_ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
             uint32_t ew = effective_weight(p);
@@ -655,17 +809,21 @@ static proc_t *pick_next_eevdf(void) {
     proc_t *best = NULL;
     proc_t *fallback = NULL;
 
-    for (int w = 0; w < BM_WORDS; w++) {
+    sm = g_sm_runnable;
+    while (sm) {
+        int w = astra_ctz64((uint64_t)sm);
+        sm &= sm - 1U;
         uint64_t m = g_bm_runnable[w];
         while (m) {
-            int b = ctz64(m);
+            int b = astra_ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
-            uint64_t slice = (p->io_boost && runnable_cnt <= 8)
+            uint64_t slice = (p->io_boost && runnable_cnt <= 8U)
                            ? BOOST_SLICE_NS
                            : (p->slice_ns ? p->slice_ns : DEFAULT_SLICE_NS);
             uint32_t ew = effective_weight(p);
             p->vdeadline = p->vruntime + scale_vtime(slice, ew);
+            if (p == yield_skip) continue;
             if (!fallback || p->vdeadline < fallback->vdeadline ||
                 (p->vdeadline == fallback->vdeadline && p->pid < fallback->pid)) {
                 fallback = p;
@@ -680,17 +838,19 @@ static proc_t *pick_next_eevdf(void) {
         }
     }
     g_stats.sched_eevdf_picks++;
-    return best ? best : fallback;
+    if (best) return best;
+    if (fallback) return fallback;
+    return yield_skip;
 }
 
 /* Direct task-to-task context switch (IRQs must be disabled).
  * Falls back to g_sched_ctx only when no runnable task exists (idle). */
-static void sched_switch_out(proc_t *p, uint64_t now) {
+static void sched_switch_out(proc_t *p, uint64_t now, proc_t *yield_skip) {
     if (g_next_timer_ns == 0 || now >= g_next_timer_ns ||
         (g_rt_timer_earliest_ns != 0 && now >= g_rt_timer_earliest_ns)) {
         wakeup_timers(now);
     }
-    proc_t *next = pick_next_eevdf();
+    proc_t *next = pick_next_eevdf(yield_skip);
     if (!next) {
         arch_context_switch(&p->ctx, &g_sched_ctx);
         return;
@@ -739,7 +899,7 @@ static void sched_switch_out(proc_t *p, uint64_t now) {
     arch_context_switch(&p->ctx, &next->ctx);
 }
 
-void sched_yield(void) {
+static void sched_resched_common(bool voluntary) {
     proc_t *p = g_current;
     if (!p) return;
     bool was_irq = arch_irq_enabled();
@@ -757,12 +917,21 @@ void sched_yield(void) {
             p->vruntime > g_min_vruntime) {
             g_min_vruntime = p->vruntime;
         }
+        if (voluntary) p->io_boost = false;
         update_vdeadline(p);
         p->state = PROC_RUNNABLE;
         sched_sync_proc(p);
     }
-    sched_switch_out(p, now);
+    sched_switch_out(p, now, voluntary ? p : NULL);
     if (was_irq) arch_enable_irq();
+}
+
+void sched_preempt(void) {
+    sched_resched_common(false);
+}
+
+void sched_yield(void) {
+    sched_resched_common(true);
 }
 
 static void sched_sleep_impl(void *chan, uint64_t val, bool is_deadline) {
@@ -799,7 +968,7 @@ static void sched_sleep_impl(void *chan, uint64_t val, bool is_deadline) {
     p->sleep_until_ns = deadline;
     p->state = PROC_SLEEPING;
     sched_sync_proc(p);
-    sched_switch_out(p, now);
+    sched_switch_out(p, now, NULL);
     if (was_irq) arch_enable_irq();
 }
 
@@ -852,7 +1021,7 @@ void sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns) {
     p->sleep_until_ns = timeout_ns ? (now + timeout_ns) : 0;
     p->state = PROC_SLEEPING;
     sched_sync_proc(p);
-    sched_switch_out(p, now);
+    sched_switch_out(p, now, NULL);
     if (was_irq) arch_enable_irq();
 }
 
@@ -877,51 +1046,59 @@ void sched_stop(void) {
     p->sleep_until_ns = 0;
     p->state = PROC_STOPPED;
     sched_sync_proc(p);
-    sched_switch_out(p, now);
+    sched_switch_out(p, now, NULL);
     if (was_irq) arch_enable_irq();
-}
-
-static void sort_waiters_fifo(proc_t **a, int n) {
-    static const int gaps[] = {701, 301, 132, 57, 23, 10, 4, 1};
-    for (int gi = 0; gi < (int)(sizeof(gaps) / sizeof(gaps[0])); gi++) {
-        int gap = gaps[gi];
-        if (gap >= n) continue;
-        for (int i = gap; i < n; i++) {
-            proc_t *tmp = a[i];
-            uint64_t seq = tmp->sleep_seq;
-            int j = i;
-            while (j >= gap && a[j - gap]->sleep_seq > seq) {
-                a[j] = a[j - gap];
-                j -= gap;
-            }
-            a[j] = tmp;
-        }
-    }
 }
 
 void sched_wake_n(void *chan, int max_wake) {
     if (!chan) return;
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
-    if (g_chan_waiters[chan_hash(chan)] == 0) {
+    uint32_t h = chan_hash(chan);
+    if (g_chan_waiters[h] == 0) {
         if (was_irq) arch_enable_irq();
         return;
     }
     int woken = 0;
-    for (int w = 0; w < BM_WORDS; w++) {
-        uint64_t m = g_bm_sleeping[w];
-        while (m) {
-            int b = ctz64(m);
-            m &= m - 1;
-            proc_t *p = &g_procs[(w << 6) + b];
-            if (p->state == PROC_SLEEPING) {
-                bool matched = (p->wait_chan == chan);
-                if (!matched && p->wait_chan_cnt > 0) {
-                    for (uint8_t i = 0; i < p->wait_chan_cnt; i++) {
-                        if (p->wait_chans[i] == chan) {
-                            matched = true;
-                            break;
-                        }
+
+    /* Pass 1: O(1) direct intrusive FIFO bucket walk for primary wait_chan */
+    int16_t cur = g_chan_head[h];
+    while (cur >= 0) {
+        int16_t next = g_chan_next[cur];
+        proc_t *p = &g_procs[cur];
+        if (p->state == PROC_SLEEPING && p->wait_chan == chan) {
+            p->wait_chan = NULL;
+            p->wait_chan_cnt = 0;
+            p->sleep_until_ns = 0;
+            p->io_boost = true;
+            g_stats.sched_io_boosts++;
+            sched_enqueue(p);
+            woken++;
+            if ((max_wake > 0 && woken >= max_wake) || g_chan_waiters[h] == 0) {
+                if (was_irq) arch_enable_irq();
+                return;
+            }
+        }
+        cur = next;
+    }
+
+    /* Pass 2: Extra multi-channel sleepers (poll/select/epoll), only if any exist */
+    if (__builtin_expect(g_sm_multi_wait != 0 && g_chan_waiters[h] > 0, 0)) {
+        uint32_t sm = g_sm_multi_wait;
+        while (sm) {
+            int w = astra_ctz64((uint64_t)sm);
+            sm &= sm - 1U;
+            uint64_t m = g_bm_multi_wait[w];
+            while (m) {
+                int b = astra_ctz64(m);
+                m &= m - 1;
+                proc_t *p = &g_procs[(w << 6) + b];
+                if (p->state != PROC_SLEEPING || p->wait_chan_cnt == 0) continue;
+                bool matched = false;
+                for (uint8_t i = 0; i < p->wait_chan_cnt; i++) {
+                    if (p->wait_chans[i] == chan) {
+                        matched = true;
+                        break;
                     }
                 }
                 if (matched) {
@@ -932,11 +1109,7 @@ void sched_wake_n(void *chan, int max_wake) {
                     g_stats.sched_io_boosts++;
                     sched_enqueue(p);
                     woken++;
-                    if (max_wake > 0 && woken >= max_wake) {
-                        if (was_irq) arch_enable_irq();
-                        return;
-                    }
-                    if (g_chan_waiters[chan_hash(chan)] == 0) {
+                    if ((max_wake > 0 && woken >= max_wake) || g_chan_waiters[h] == 0) {
                         if (was_irq) arch_enable_irq();
                         return;
                     }
@@ -960,35 +1133,27 @@ int sched_futex_wake(void *chan, int max_wake) {
         if (was_irq) arch_enable_irq();
         return 0;
     }
-    int n = 0;
-    for (int w = 0; w < BM_WORDS; w++) {
-        uint64_t m = g_bm_sleeping[w];
-        while (m) {
-            int b = ctz64(m);
-            m &= m - 1;
-            proc_t *p = &g_procs[(w << 6) + b];
-            if (p->state == PROC_SLEEPING && p->wait_chan == chan) {
-                g_futex_tmp[n++] = p;
-            }
-        }
-    }
-    if (n > max_wake) {
-        sort_waiters_fifo(g_futex_tmp, n);
-    }
-    int limit = (n < max_wake) ? n : max_wake;
+    int woken = 0;
     bool boost = (max_wake == 1);
-    for (int i = 0; i < limit; i++) {
-        proc_t *p = g_futex_tmp[i];
-        p->wait_chan = NULL;
-        p->wait_chan_cnt = 0;
-        p->sleep_until_ns = 0;
-        p->sleep_timed_out = false;
-        p->futex_woken = true;
-        if (boost) p->io_boost = true;
-        sched_enqueue(p);
+    int16_t cur = g_chan_head[h];
+    while (cur >= 0) {
+        int16_t next = g_chan_next[cur];
+        proc_t *p = &g_procs[cur];
+        if (p->state == PROC_SLEEPING && p->wait_chan == chan) {
+            p->wait_chan = NULL;
+            p->wait_chan_cnt = 0;
+            p->sleep_until_ns = 0;
+            p->sleep_timed_out = false;
+            p->futex_woken = true;
+            if (boost) p->io_boost = true;
+            sched_enqueue(p);
+            woken++;
+            if (woken >= max_wake || g_chan_waiters[h] == 0) break;
+        }
+        cur = next;
     }
     if (was_irq) arch_enable_irq();
-    return limit;
+    return woken;
 }
 
 int sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req) {
@@ -1000,40 +1165,37 @@ int sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req) {
         if (was_irq) arch_enable_irq();
         return 0;
     }
-    int n = 0;
-    for (int w = 0; w < BM_WORDS; w++) {
-        uint64_t m = g_bm_sleeping[w];
-        while (m) {
-            int b = ctz64(m);
-            m &= m - 1;
-            proc_t *p = &g_procs[(w << 6) + b];
-            if (p->state == PROC_SLEEPING && p->wait_chan == ch1) {
-                g_futex_tmp[n++] = p;
-            }
-        }
-    }
-    if (n > max_wake) {
-        sort_waiters_fifo(g_futex_tmp, n);
-    }
     int woken = 0;
     int requeued = 0;
-    for (int i = 0; i < n; i++) {
-        proc_t *p = g_futex_tmp[i];
-        if (woken < max_wake) {
-            p->wait_chan = NULL;
-            p->wait_chan_cnt = 0;
-            p->sleep_until_ns = 0;
-            p->sleep_timed_out = false;
-            p->futex_woken = true;
-            sched_enqueue(p);
-            woken++;
-        } else if (requeued < max_req) {
-            p->wait_chan = ch2;
-            sched_sync_proc(p);
-            requeued++;
-        } else {
+    int16_t stop_tail = g_chan_tail[h1];
+    int16_t cur = g_chan_head[h1];
+    while (cur >= 0) {
+        bool is_last = (cur == stop_tail);
+        int16_t next = g_chan_next[cur];
+        proc_t *p = &g_procs[cur];
+        if (p->state == PROC_SLEEPING && p->wait_chan == ch1) {
+            if (woken < max_wake) {
+                p->wait_chan = NULL;
+                p->wait_chan_cnt = 0;
+                p->sleep_until_ns = 0;
+                p->sleep_timed_out = false;
+                p->futex_woken = true;
+                sched_enqueue(p);
+                woken++;
+            } else if (requeued < max_req) {
+                if (ch1 != ch2) {
+                    p->wait_chan = ch2;
+                    sched_sync_proc(p);
+                }
+                requeued++;
+            } else {
+                break;
+            }
+        }
+        if (is_last || (woken >= max_wake && requeued >= max_req) || g_chan_waiters[h1] == 0) {
             break;
         }
+        cur = next;
     }
     if (was_irq) arch_enable_irq();
     return woken + requeued;
@@ -1044,25 +1206,34 @@ void sched_run(void) {
         arch_disable_irq();
         uint64_t now = arch_time_ns();
         wakeup_timers(now);
-        proc_t *next = pick_next_eevdf();
+        proc_t *next = pick_next_eevdf(NULL);
         if (!next) {
             uint64_t target = sched_earliest_timer_ns(now);
             if (target != 0 && target <= now) {
                 continue;
             }
-            /* PM QoS (/dev/cpu_dma_latency <= 100 us), active RT timer, or short
-             * cpuidle-haltpoll window: stay in C0 poll instead of wfi/idle so QEMU
-             * does not park the vCPU in host ppoll(). */
-            uint64_t poll_cap = (g_pm_qos_zero_refs > 0 || g_rt_timer_earliest_ns != 0)
-                              ? 50000000ULL : 500000ULL;
+            /* Hybrid halt-poll idle:
+             * - For RT/low-latency timers (cyclictest intervals 1.0..4.5 ms): C0-poll up to
+             *   5 ms to eliminate QEMU ppoll() wakeup overshoot; for longer sleeps, yield via
+             *   wfi/idle until 2 ms before deadline and C0-poll the short final tail.
+             * - For normal non-RT timers: C0-poll only up to 250 us and yield via wfi/idle. */
+            bool low_lat = (g_pm_qos_zero_refs > 0 || g_rt_timer_earliest_ns != 0);
+            uint64_t poll_cap = low_lat ? 5000000ULL : 250000ULL;
             if (target != 0 && (target - now) <= poll_cap) {
                 while (arch_time_ns() < target) {
                     asm volatile("" ::: "memory");
                 }
                 continue;
             }
-            /* Dynamic one-shot high-resolution wakeup timer for sleeping tasks */
-            sched_rearm_timer(now, true);
+            if (low_lat && target != 0) {
+                uint64_t early = target - 2000000ULL;
+                if (early > now + 100000000ULL) early = now + 100000000ULL;
+                g_next_timer_ns = early;
+                arch_timer_set_next(early - now);
+            } else {
+                /* Dynamic one-shot high-resolution wakeup timer for sleeping tasks */
+                sched_rearm_timer(now, true);
+            }
             /* No runnable process right now: enable interrupts and wait for timer tick */
             arch_enable_irq();
 #if defined(ARCH_RISCV64)

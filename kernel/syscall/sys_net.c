@@ -205,6 +205,7 @@ struct ksocket {
     uint64_t rcvtimeo_ns;
     uint64_t sndtimeo_ns;
     pid_t    cred_pid;
+    pid_t    listener_pid;
     uid_t    cred_uid;
     gid_t    cred_gid;
     uint16_t local_port;
@@ -464,6 +465,7 @@ static ksocket_t *sock_alloc(int domain, int type, int protocol, bool nonblock) 
     proc_t *cur = proc_current();
     if (cur) {
         s->cred_pid = cur->tgid;
+        s->listener_pid = cur->pid;
         s->cred_uid = cur->euid;
         s->cred_gid = cur->egid;
     }
@@ -952,7 +954,10 @@ void ksocket_set_nonblock(ksocket_t *s, bool nonblock) {
 
 bool ksocket_can_read(ksocket_t *s) {
     if (!s) return true;
-    if (s->listening) return s->accept_cnt > 0 || s->closed;
+    if (s->listening) {
+        if (g_current) s->listener_pid = g_current->pid;
+        return s->accept_cnt > 0 || s->closed;
+    }
     if (sock_is_dgram_mode(s)) {
         if (s->dg_cnt > 0 || s->closed || s->shut_rd) return true;
         if (s->type == SOCK_SEQPACKET && (s->peer_closed || s->peer_shut_wr || (s->peer && s->peer->closed))) return true;
@@ -1608,6 +1613,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (!f->sock->accept_q) return -ENOMEM;
         }
         f->sock->listening = true;
+        f->sock->listener_pid = p->pid;
         return 0;
     }
 
@@ -1679,6 +1685,24 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 sched_yield();
             }
             if (!srv) return -ECONNREFUSED;
+            if (!s->nonblock && srv->accept_cnt == 0 && srv->listener_pid > 0 && srv->listener_pid != p->pid) {
+                int srv_slot = srv->slot;
+                pid_t srv_pid = srv->listener_pid;
+                for (int y = 0; y < 4; y++) {
+                    proc_t *sp = proc_find(srv_pid);
+                    if (!sp || sp->state != PROC_RUNNABLE) break;
+                    sched_yield();
+                    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
+                        srv->closed || !srv->listening || srv->local_port != port ||
+                        srv->type != s->type || srv->accept_cnt != 0) {
+                        break;
+                    }
+                }
+                if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
+                    srv->closed || !srv->listening) {
+                    return -ECONNREFUSED;
+                }
+            }
             if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
 
             sock_autobind_inet(s);
@@ -1754,6 +1778,24 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 sched_yield();
             }
             if (!srv) return -ECONNREFUSED;
+            if (!s->nonblock && srv->accept_cnt == 0 && srv->listener_pid > 0 && srv->listener_pid != p->pid) {
+                int srv_slot = srv->slot;
+                pid_t srv_pid = srv->listener_pid;
+                for (int y = 0; y < 4; y++) {
+                    proc_t *sp = proc_find(srv_pid);
+                    if (!sp || sp->state != PROC_RUNNABLE) break;
+                    sched_yield();
+                    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
+                        srv->closed || !srv->listening || srv->local_port != port ||
+                        srv->type != s->type || srv->accept_cnt != 0) {
+                        break;
+                    }
+                }
+                if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
+                    srv->closed || !srv->listening) {
+                    return -ECONNREFUSED;
+                }
+            }
             if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
 
             s->peer_is_v4 = is_v4;
@@ -1852,6 +1894,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         ksocket_t *srv = f->sock;
         if (srv->type == SOCK_DGRAM || srv->type == SOCK_RAW) return -EOPNOTSUPP;
         if (!srv->listening || !srv->accept_q) return -EINVAL;
+        srv->listener_pid = p->pid;
         uint32_t ulen = 0;
         if (a1) {
             if (!a2) return -EFAULT;

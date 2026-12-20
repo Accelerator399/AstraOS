@@ -758,14 +758,24 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
     dst->brk_cur     = src->brk_cur;
     dst->mmap_cursor = src->mmap_cursor;
 
+    vma_t **dst_tail = &dst->vmas;
+    bool src_modified = false;
+
     for (vma_t *v = src->vmas; v; v = v->next) {
-        /* mlock() is not inherited across fork(); VMA_WIPEONFORK is inherited */
-        uint32_t child_flags = v->flags & ~VMA_LOCKED;
-        if (mm_add_vma(dst, v->start, v->end, v->prot, child_flags,
-                       v->vn, v->file_off, v->file_size) < 0) {
+        /* src->vmas is already sorted and non-overlapping: O(1) tail-append clone */
+        vma_t *nv = (vma_t *)kmalloc(sizeof(vma_t));
+        if (!nv) {
+            if (src_modified) arch_tlb_flush_mm(src->pgtbl_pa);
             mm_destroy(dst);
             return NULL;
         }
+        *nv = *v;
+        /* mlock() is not inherited across fork(); VMA_WIPEONFORK is inherited */
+        nv->flags = v->flags & ~VMA_LOCKED;
+        nv->next  = NULL;
+        if (nv->vn) vnode_ref(nv->vn);
+        *dst_tail = nv;
+        dst_tail = &nv->next;
 
         if (v->flags & VMA_WIPEONFORK) {
             /* Child faults fresh zero pages instead of inheriting parent data */
@@ -774,31 +784,45 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
 
         bool is_shared = (v->flags & VMA_MAP_SHARED) != 0;
         bool mat_anon_shared = (is_shared && !v->vn && (v->end - v->start) <= (16ULL << 20));
-        for (vaddr_t va = mat_anon_shared ? v->start : arch_mmu_next_mapped(src->pgtbl_pa, v->start, v->end);
-             va < v->end;
-             va = mat_anon_shared ? (va + PAGE_SIZE) : arch_mmu_next_mapped(src->pgtbl_pa, va + PAGE_SIZE, v->end)) {
+        if (!mat_anon_shared) {
+            vnode_t *shared_vn = (is_shared && v->vn && S_ISREG(v->vn->mode)) ? v->vn : NULL;
+            if (arch_mmu_clone_cow_range(src->pgtbl_pa, dst->pgtbl_pa,
+                                         v->start, v->end,
+                                         is_shared, (v->prot & VMA_PROT_WRITE) != 0,
+                                         &src_modified, &g_stats.fork_pages_shared,
+                                         shared_vn, v->file_off, v->start) < 0) {
+                if (src_modified) arch_tlb_flush_mm(src->pgtbl_pa);
+                mm_destroy(dst);
+                return NULL;
+            }
+            continue;
+        }
+
+        /* Small anonymous MAP_SHARED VMA: materialize unmapped pages so parent & child share frames */
+        for (vaddr_t va = v->start; va < v->end; va += PAGE_SIZE) {
             pte_t *spte = arch_mmu_walk(src->pgtbl_pa, va, false);
             if (!spte || !arch_pte_is_valid(*spte)) {
-                if (mat_anon_shared) {
-                    /* Materialize anonymous MAP_SHARED page so parent & child share one frame */
-                    paddr_t pa = pmm_alloc_page();
-                    if (!pa) {
-                        mm_destroy(dst);
-                        return NULL;
-                    }
-                    memset(pa_to_va(pa), 0, PAGE_SIZE);
-                    uint32_t sf = prot_to_pte_flags(v->prot) | PTE_FLAG_SHARED;
-                    if (arch_mmu_map(src->pgtbl_pa, va, pa, sf) < 0) {
-                        pmm_free_page(pa);
-                        mm_destroy(dst);
-                        return NULL;
-                    }
-                    pmm_ref_inc(pa);
-                    if (arch_mmu_map(dst->pgtbl_pa, va, pa, sf) < 0) {
-                        pmm_ref_dec(pa);
-                        mm_destroy(dst);
-                        return NULL;
-                    }
+                paddr_t pa = pmm_alloc_page();
+                if (!pa) {
+                    if (src_modified) arch_tlb_flush_mm(src->pgtbl_pa);
+                    mm_destroy(dst);
+                    return NULL;
+                }
+                memset(pa_to_va(pa), 0, PAGE_SIZE);
+                uint32_t sf = prot_to_pte_flags(v->prot) | PTE_FLAG_SHARED;
+                if (arch_mmu_map(src->pgtbl_pa, va, pa, sf) < 0) {
+                    pmm_free_page(pa);
+                    if (src_modified) arch_tlb_flush_mm(src->pgtbl_pa);
+                    mm_destroy(dst);
+                    return NULL;
+                }
+                src_modified = true;
+                pmm_ref_inc(pa);
+                if (arch_mmu_map(dst->pgtbl_pa, va, pa, sf) < 0) {
+                    pmm_ref_dec(pa);
+                    if (src_modified) arch_tlb_flush_mm(src->pgtbl_pa);
+                    mm_destroy(dst);
+                    return NULL;
                 }
                 continue;
             }
@@ -806,32 +830,18 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
             paddr_t pa = arch_pte_to_pa(*spte);
             uint32_t f = arch_pte_to_flags(*spte);
             pmm_ref_inc(pa);
-
-            if (!is_shared && ((f & PTE_FLAG_W) || (v->prot & VMA_PROT_WRITE))) {
-                /* Mark both parent & child PTEs read-only + CoW */
-                uint32_t cow_f = (f & ~PTE_FLAG_W) | PTE_FLAG_COW;
-                *spte = arch_make_pte(pa, cow_f);
-                if (arch_mmu_map(dst->pgtbl_pa, va, pa, cow_f) < 0) {
-                    pmm_ref_dec(pa);
-                    mm_destroy(dst);
-                    return NULL;
-                }
-                g_stats.fork_pages_shared++;
-            } else {
-                if (arch_mmu_map(dst->pgtbl_pa, va, pa, f) < 0) {
-                    pmm_ref_dec(pa);
-                    mm_destroy(dst);
-                    return NULL;
-                }
-                if (is_shared && v->vn && S_ISREG(v->vn->mode)) {
-                    off_t foff = v->file_off + (off_t)(va - v->start);
-                    shared_file_page_inc(v->vn, foff, pa);
-                }
+            if (arch_mmu_map(dst->pgtbl_pa, va, pa, f) < 0) {
+                pmm_ref_dec(pa);
+                if (src_modified) arch_tlb_flush_mm(src->pgtbl_pa);
+                mm_destroy(dst);
+                return NULL;
             }
         }
     }
     shm_on_mm_clone(src, dst);
-    arch_tlb_flush_mm(src->pgtbl_pa);
+    if (src_modified) {
+        arch_tlb_flush_mm(src->pgtbl_pa);
+    }
     return dst;
 }
 

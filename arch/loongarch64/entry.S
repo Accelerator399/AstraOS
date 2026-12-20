@@ -174,7 +174,70 @@ la_trap_vector:
     b       _la_save_tf
 
 _la_from_user:
-    /* $sp is now kernel_sp, SAVE0 holds user_sp */
+    /* $sp is now kernel_sp, SAVE0 holds user_sp.
+     * Leaf-syscall fast path for getppid(173), getpid(172), gettid(178):
+     * saves only $t0 on miss; on hit avoids 31-reg trapframe, C dispatch, and PRMD write. */
+    addi.d  $sp, $sp, -32
+    st.d    $t0, $sp, 0
+    addi.d  $t0, $a7, -173
+    beqz    $t0, _la_fast_hit
+    addi.d  $t0, $a7, -172
+    beqz    $t0, _la_fast_hit
+    addi.d  $t0, $a7, -178
+    beqz    $t0, _la_fast_hit
+    ld.d    $t0, $sp, 0
+    addi.d  $sp, $sp, 32
+    b       _la_save_tf
+
+_la_fast_hit:
+    st.d    $t1, $sp, 8
+    st.d    $t2, $sp, 16
+    csrrd   $t0, CSR_ESTAT
+    srli.d  $t0, $t0, 16
+    andi    $t0, $t0, 0x3f
+    addi.d  $t0, $t0, -0xb          /* Ecode == 0xB (SYSCALL) */
+    bnez    $t0, _la_fast_bail
+    la.local $t0, g_rt_timer_earliest_ns
+    ld.d    $t0, $t0, 0
+    bnez    $t0, _la_fast_bail
+    la.local $t0, g_current
+    ld.d    $t1, $t0, 0
+    beqz    $t1, _la_fast_bail
+    ld.wu   $t2, $t1, 12            /* tracer_pid */
+    bnez    $t2, _la_fast_bail
+    ld.d    $t2, $t1, 16            /* sig_pending */
+    bnez    $t2, _la_fast_bail
+    ld.wu   $t2, $t1, 24            /* has_saved_sigmask | syscall_restart | need_resched | _hot_pad */
+    bnez    $t2, _la_fast_bail
+
+    addi.d  $t0, $a7, -173
+    beqz    $t0, 1f
+    addi.d  $t0, $a7, -172
+    beqz    $t0, 2f
+    ld.w    $a0, $t1, 0             /* SYS_gettid -> pid (+0) */
+    b       3f
+1:
+    ld.w    $a0, $t1, 8             /* SYS_getppid -> ppid (+8) */
+    b       3f
+2:
+    ld.w    $a0, $t1, 4             /* SYS_getpid -> tgid (+4) */
+3:
+    csrrd   $t0, CSR_ERA
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, CSR_ERA
+
+    ld.d    $t0, $sp, 0
+    ld.d    $t1, $sp, 8
+    ld.d    $t2, $sp, 16
+    addi.d  $sp, $sp, 32
+    csrwr   $sp, CSR_SAVE0          /* $sp = user_sp, SAVE0 = kernel_sp */
+    ertn
+
+_la_fast_bail:
+    ld.d    $t0, $sp, 0
+    ld.d    $t1, $sp, 8
+    ld.d    $t2, $sp, 16
+    addi.d  $sp, $sp, 32
 
 _la_save_tf:
     /* Allocate trapframe_t: 37 * 8 = 296 -> 304 bytes (16-byte aligned) */
@@ -236,13 +299,16 @@ _la_save_tf:
 
 .global la_trap_ret
 la_trap_ret:
-    /* Restore PRMD & ERA */
+    /* Restore PRMD & ERA (skip PRMD write when unchanged) */
     ld.d    $t0, $sp, (32*8)
     csrwr   $t0, CSR_ERA
     ld.d    $t0, $sp, (33*8)
     /* Check PPLV (bits [1:0] of PRMD) BEFORE csrwr overwrites $t0! */
     andi    $t1, $t0, 0x3
+    csrrd   $t2, CSR_PRMD
+    beq     $t0, $t2, 1f
     csrwr   $t0, CSR_PRMD
+1:
 
     beqz    $t1, _la_ret_to_kernel
     ld.d    $t0, $sp, (36*8)
