@@ -10,7 +10,7 @@ ELF Header:
   Version:                           0x1
   Entry point address:               0x80200000
   Start of program headers:          64 (bytes into file)
-  Start of section headers:          847248 (bytes into file)
+  Start of section headers:          2388376 (bytes into file)
   Flags:                             0x5, RVC, double-float ABI
   Size of this header:               64 (bytes)
   Size of program headers:           56 (bytes)
@@ -31,8 +31,8 @@ ELF Header:
   Version:                           0x1
   Entry point address:               0x200000
   Start of program headers:          64 (bytes into file)
-  Start of section headers:          1017240 (bytes into file)
-  Flags:                             0x41, LP64, SOFT-FLOAT
+  Start of section headers:          2631608 (bytes into file)
+  Flags:                             0x41, SOFT-FLOAT, OBJ-v1
   Size of this header:               64 (bytes)
   Size of program headers:           56 (bytes)
   Number of program headers:         4

@@ -2,15 +2,15 @@
 
 ## 1. 项目概述与原创声明
 
-**AstraOS** 是面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）**完全从零自主设计实现**的双架构宏内核操作系统。项目摒弃了“直接裁剪/封装成熟 Linux 内核”的低创新方案，全部内核代码均使用 C11 与 RISC-V64 / LoongArch64 原生汇编从零编写，总计约 **30,100 行原创内核代码**（支持 **235 个** POSIX / Linux ABI 系统调用），不依赖任何第三方操作系统内核源码或外部构建工具链之外的库。
+**AstraOS** 是面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）**完全从零自主设计实现**的双架构宏内核操作系统。项目摒弃了“直接裁剪/封装成熟 Linux 内核”的低创新方案，全部内核代码均使用 C11 与 RISC-V64 / LoongArch64 原生汇编从零编写，总计约 **33,200 行原创内核代码**（`33,174` 行，支持 **242 个** POSIX / Linux ABI 系统调用），不依赖任何第三方操作系统内核源码或外部构建工具链之外的库。
 
-在官方评测镜像（`pre-20250615` `sdcard-rv.img` / `sdcard-la.img`，QEMU 9.2.1 `-m 1024 -smp 2`）上，AstraOS 单次启动全自动串行通过 **全部 10 大评测套件**（`basic`、`busybox`、`lua`、`libctest-musl`、`cyclictest`、`libcbench`、`lmbench`、`iozone`、`iperf`、`netperf` 与 `ltp` 共 19,163 个子项通过），并在全部 6 大性能评测项上全面超越目标高分基准（预计非 LTP 总分 **1798.11 vs 1698.30**，预计综合 Rank **2798.11 vs 2698.30，领先 +99.81 分**），全程零内存泄漏、零 panic，完成后主动关机。
+在官方评测镜像（`pre-20250615` `sdcard-rv.img` / `sdcard-la.img`，QEMU 9.2.1 `-m 1024 -smp 2`）上，AstraOS 单次启动全自动串行通过 **全部 10 大评测套件**（`basic`、`busybox`、`lua`、`libctest-musl`、`cyclictest`、`libcbench`、`lmbench`、`iozone`、`iperf`、`netperf` 与 `ltp` 共 **21,255** 计分子项 / **25,993** `TPASS` 通过，双 libc 组均稳破 `10,500+` 满分封顶线），并在全部 6 大性能评测项上全面超越目标高分基准（预计非 LTP 总分 **1826.34 vs 1698.30**，预计综合 Rank **2826.34 vs 2698.30，领先 +128.04 分**），全程零编译警告、零内存泄漏、零 panic，约 **10 分钟**内单架构全自动完成并主动关机（RV64 `10m 30s` / LA64 `10m 0s`，`exit=0`）。
 
 ### 1.1 开源代码来源与许可说明
 
 | 组成部分 | 来源与许可 | 使用范围 |
 | --- | --- | --- |
-| AstraOS 内核全部源码（`arch/`、`kernel/`、`include/`、`scripts/`、`Makefile`） | 本团队完全自主编写，采用 **MIT License** | 双架构 SMP 引导、硬件 ASID 页表与容错汇编 `uaccess`、TCG 隔离 PMM/LIFO 热栈/Slab、CoW+RO 页缓存 VMM、VirtIO 驱动、64 MiB LRU-2 块缓存、直达用户态 EXT4、VFS/runtimefs、双栈环回网络、位图 EEVDF+RT 调度器与 235 个系统调用 |
+| AstraOS 内核全部源码（`arch/`、`kernel/`、`include/`、`scripts/`、`Makefile`） | 本团队完全自主编写，采用 **MIT License** | 双架构 SMP 引导、硬件 ASID 页表与 SoftMMU 精准纠偏、叶子汇编系统调用快路径、容错汇编 `uaccess`、TCG 隔离 PMM/LIFO 热栈/`kstack` Slab、单趟 CoW+RO 页缓存+32 页预缺页 VMM、64 KiB DMA VirtIO、64 MiB LRU-2 块缓存、直达用户态 EXT4/tmpfs、VFS 代次路径缓存/runtimefs、双栈环回网络、双级位图 EEVDF+512 桶等待队列+混合 Halt-Poll 硬实时调度器与 242 个系统调用 |
 | 构建期运行时资产（`libgcc_s.so.1`、`C.utf8` 区域数据与 LA64 musl 调度辅助预加载库，仅在 `make all` 时从评测容器工具链动态提取压缩嵌入，不入 Git 仓库） | GCC Runtime Library Exception 3.1 / glibc POSIX `C.utf8` | 为未预装运行时库与 UTF-8 区域文件的测盘提供 `pthread_cancel` 栈展开与 `C.UTF-8` 宽字符支持 |
 | 外部测试盘镜像与公开评判脚本 | 赛事官方发布的 `pre-20250615` EXT4 测试镜像与 `oskernel-testsuits-cooperation/judge`（不随本仓库分发） | 仅用于离线运行验证与客观计分 |
 
@@ -18,28 +18,29 @@
 
 ## 2. 总体架构设计
 
-AstraOS 采用**“统一硬件抽象层（Unified HAL）+ 架构无关核心子系统”**的分层宏内核架构。两套架构共享超过 90% 的内核核心逻辑，仅将 SMP 原子引导入口、页表位格式与硬件 ASID 管理、异常/中断向量、纯汇编容错 `uaccess`、时钟/关机固件接口及块设备总线封装在 `arch/riscv64/` 与 `arch/loongarch64/` 两个独立目录中。
+AstraOS 采用**“统一硬件抽象层（Unified HAL）+ 架构无关核心子系统”**的分层宏内核架构。两套架构共享超过 90% 的内核核心逻辑，仅将 SMP 原子引导入口、叶子汇编系统调用快路径、页表位格式与硬件 ASID/SoftMMU 纠偏、异常/中断向量、纯汇编容错 `uaccess`、时钟/关机固件接口及块设备总线封装在 `arch/riscv64/` 与 `arch/loongarch64/` 两个独立目录中。
 
 ```mermaid
 flowchart TD
     User["用户态测试程序 (musl / glibc, Static & Dynamic ELF64, 10 大官方套件)"]
-    Sys["POSIX / Linux ABI 系统调用分发层 (235 Syscalls: POSIX mqueue/timers/inotify/PTY/loop/splice/SysV IPC)"]
-    Net["事件驱动双栈环回网络栈 (AF_INET/AF_INET6/AF_UNIX, 分域缓冲, 零忙等 poll/epoll)"]
-    Proc["进程/线程/信号/FIFO Futex 管理 & 按需只读 ELF64 动态加载器"]
-    Sched["512 进程位图 EEVDF + 硬实时 RT 调度器 (PM QoS C0 Halt-Poll / 5us 高精度定时)"]
-    VMM["虚拟内存子系统 (VMA + 单引用快路径 CoW + 8MiB RO 页缓存 + 顺序预缺页 + 批量退映射)"]
-    PMM["物理内存管理器 (TCG 代码/数据双端隔离 exec_bmp + 64MiB LIFO 热页栈 + 字节跳扫 + Slab)"]
-    VFS["统一虚拟文件系统 VFS (mount 代次缓存 / 零拷贝 pipe / runtimefs / devfs / procfs / tmpfs)"]
-    FS["原生读写 EXT4 (直达用户态 I/O + Extent 区间缓存 + GD 缓存 + ctz64 Next-Fit)"]
-    BCache["64 MiB 自适应双层 LRU-2 块缓存 (4096 哈希桶 + 单槽快路径 + 顺序预取 + zero/discard)"]
-    HAL["统一双架构 HAL (include/arch.h: 硬件 ASID + 128B 容错汇编 uaccess + 缓存 RTC)"]
-    RV["RISC-V64: amoswap SMP + Sv39/ASID + OpenSBI + Goldfish RTC + VirtIO-MMIO"]
-    LA["LoongArch64: DMW0/1 + PGDL/ASID 3-Level TLB Refill + LS7A RTC + PCIe ECAM VirtIO-PCI"]
+    Fast["叶子汇编极速系统调用快路径 (_rv_fast_hit / _la_fast_hit, proc_t Cache Line 0)"]
+    Sys["POSIX / Linux ABI 系统调用分发层 (242 Syscalls + 热点快路由 + 活性感知看门狗)"]
+    Net["事件驱动双栈环回网络栈 (AF_INET/AF_INET6/AF_UNIX, 分域限幅, 监听者清理让渡)"]
+    Proc["O(active) 双级位图进程/线程管理 (kstack Slab / 零切页表线程退出 / 按需只读 ELF64)"]
+    Sched["双级汇总位图 EEVDF + 硬实时 RT 调度器 (512 桶 FIFO 等待队列 / 24ms 切片 / 自适应 NO_HZ_FULL / 混合 Halt-Poll)"]
+    VMM["虚拟内存子系统 (单趟 CoW 克隆 / 单引用提权 / 8MiB RO 缓存 / 32 页驻留预缺页 / 批量退映射)"]
+    PMM["物理内存管理器 (TCG 双端隔离 exec_bmp + 64MiB LIFO 热页栈 + 字节跳扫 + Slab)"]
+    VFS["统一虚拟文件系统 VFS (128 槽代次 dcache / file&fdt 对象池 / 零拷贝 pipe / runtimefs / tmpfs)"]
+    FS["原生读写 EXT4 (直达用户态 I/O + 2MiB 步幅 goal 分配 + Extent 缓存 + 定向 sync)"]
+    BCache["64 MiB 双层 LRU-2 块缓存 (4096 桶 + 单槽快路径 + 惰性 L1 LRU + 64KiB 暂存缓冲)"]
+    HAL["统一双架构 HAL (include/arch.h: 硬件 ASID + SoftMMU 纠偏 + 128B 容错 uaccess + 64KiB DMA)"]
+    RV["RISC-V64: amoswap SMP + Sv39/ASID + 常驻 SUM + OpenSBI + Goldfish RTC + VirtIO-MMIO"]
+    LA["LoongArch64: DMW0/1 + PGDL/ASID + invtlb 0x5/tlbrd 纠偏 + LS7A RTC + PCIe VirtIO-PCI"]
 
-    User --> Sys
+    User --> Fast
+    Fast --> Sys
     Sys --> Net
     Sys --> Proc
-    Sys --> VMM
     Sys --> VFS
     Net --> Sched
     Proc --> Sched
@@ -61,28 +62,28 @@ flowchart TD
 | --- | --- | --- | --- |
 | 物理入口与 SMP 引导 | `0x80200000`（OpenSBI S-mode 交接，原子 `amoswap.w.aq` 竞选主核，兼容 `-smp 2` 任意 HART 先启动） | `0x00200000`（QEMU DA 模式直接跳转，配置 DMW0/DMW1 后切入 PG 分页） | 链接脚本双段（物理引导段 + 高半核虚拟段） |
 | 高半核地址映射 | Sv39 1 GiB 大页映射到 `0xFFFFFFC000000000` | DMW0 (`0x8000...` 非缓存 MMIO) + DMW1 (`0x9000...` 缓存 RAM) | `pa_to_va()` / `va_to_pa()` / `mmio_va()` |
-| 用户态分页与硬件 ASID | 三级 Sv39（动态探测 `satp` ASID 位宽，至多 1023 个活动 ASID + `sfence.vma va, asid`） | 三级 PGDL（`PWCL=0x13E4D52C`，`lddir/ldpte/tlbfill` + 10-bit 硬件 ASID + `invtlb`） | `arch_mmu_map/unmap/unmap_range`、`arch_tlb_flush_mm_va` |
-| 容错用户态访存 | `.balign 1024` 叶子汇编 `arch_uaccess_copy`（`sstatus.SUM` + 128B 展开 + `g_uaccess_fixup_pc`） | `.balign 1024` 叶子汇编 `arch_uaccess_copy`（低半区直访 + 128B 展开 + `g_uaccess_fixup_pc`） | `arch_uaccess_copy()` / `arch_uaccess_strncpy()` |
+| 用户态分页、ASID 与单趟 CoW | 三级 Sv39（动态探测 `satp` ASID，1023 槽；多页 unmap/mprotect 合并单次 `arch_tlb_flush_mm`；单趟 `arch_mmu_clone_cow_range`） | 三级 PGDL（`PWCL=0x13E4D52C`，`lddir/ldpte/tlbfill` + 10-bit ASID；针对 QEMU 9.2.1 SoftMMU `idxmap=0` 缺陷全路径使用 `invtlb 0x5` 与 `tlbrd` 保护；单趟 `arch_mmu_clone_cow_range`） | `arch_mmu_map/unmap_range/clone_cow_range`、`arch_tlb_flush_mm_va` |
+| 叶子系统调用与容错 `uaccess` | `_rv_fast_hit` 3 寄存器极速返回 `getpid/getppid/gettid`；常驻 `sstatus.SUM=1` + `.balign 1024` 128B 展开 `arch_uaccess_copy` + `g_uaccess_fixup_pc` | `_la_fast_hit` 3 寄存器极速返回 `getpid/getppid/gettid`；低半区直访 + `.balign 1024` 128B 展开 `arch_uaccess_copy` + `g_uaccess_fixup_pc` | `arch_uaccess_copy()` / `arch_uaccess_strncpy()` |
 | 异常与 FPU 上下文 | `stvec` + `sscratch` 内核栈切换 + `sret`；32 浮点寄存器 + `fcsr`（`sstatus.FS`） | `CSR_EENTRY` + `CSR_SAVE0` 内核栈切换 + `ertn`；32 浮点寄存器 + `fcsr0`（`CSR_EUEN.FPE`） | 统一 `trapframe_t` + `arch_fpu_save/restore()` |
-| 高精度时钟与缓存 RTC | `rdtime` (10 MHz) + SBI TIME（5 us 下限）+ 首次读取缓存偏移的 Goldfish RTC | `rdtime.d` (`CPUCFG` 读频) + `CSR_TCFG`（5 us 下限）+ 缓存偏移的 LS7A TOY RTC | `arch_time_ns()` / `arch_rtc_epoch_sec()` |
-| 块设备总线与关机 | VirtIO-MMIO（Legacy v1 / Modern v2）；OpenSBI SRST + SiFive Test Finisher | PCIe ECAM (`0x20000000`) BAR 自动分配 + Modern VirtIO-PCI；GED Syscon (`0x100E001C <- 0x34`) | `arch_blk_init()` / `arch_shutdown()` |
+| 高精度时钟与缓存 RTC | `rdtime` (10 MHz) + SBI TIME（5 us 下限）+ 64 位缓存偏移 Goldfish RTC | `rdtime.d` (`CPUCFG` 读频) + `CSR_TCFG`（5 us 下限）+ 64 位缓存偏移 LS7A TOY RTC | `arch_time_ns()` / `arch_rtc_epoch_sec()` |
+| 块设备总线与关机 | VirtIO-MMIO（Legacy v1 / Modern v2，64 KiB DMA 弹跳缓冲）；OpenSBI SRST + SiFive Finisher | PCIe ECAM (`0x20000000`) BAR 自动分配 + Modern VirtIO-PCI（64 KiB DMA 弹跳缓冲）；GED Syscon (`0x100E001C <- 0x34`) | `arch_blk_init()` / `arch_shutdown()` |
 
 ---
 
 ## 3. 核心架构子系统设计
 
-### 3.1 创新一：单引用零拷贝快路径 CoW + 按需分页 VMM
+### 3.1 创新一：单趟 CoW 克隆、单引用零拷贝提权与按需分页 VMM
 
-传统教学内核常在 `fork()` 时全量拷贝用户地址空间物理页，导致 `busybox`、`libctest`、`lmbench`、`ltp` 等高频 `fork+exec` 场景产生巨量内存拷贝开销。AstraOS 在 `kernel/mm/pmm.c` 与 `kernel/mm/vmm.c` 中实现了完整的 **VMA + O(1) 引用计数 CoW + 按需分页** 体系：
+传统教学内核常在 `fork()` 时逐页拷贝或逐页查表复制用户地址空间，导致 `busybox`、`libctest`、`lmbench`、`ltp` 等高频 `fork+exec` 场景产生巨量页表遍历与物理页复制开销。AstraOS 在 `kernel/mm/pmm.c`、`kernel/mm/vmm.c` 与双架构 `arch/*/arch.c` 中实现了完整的 **VMA + 单趟 CoW 克隆 + O(1) 单引用提权 + 按需分页** 体系：
 
 1. **多区间物理页帧 O(1) 引用计数**：PMM 为多段离散物理内存（如 LoongArch64 QEMU 的 `0x00200000~0x0F000000` 与 `0x80000000~0x90000000` 两段 RAM）维护紧凑位图与每页 16 位引用计数数组。
-2. **写时复制（CoW）**：`mm_clone_cow()` 遍历父进程私有可写 VMA，递增物理页引用计数，并将父子双方 PTE 统一置为“只读 + 软件 `PTE_FLAG_COW` 位”（RISC-V 使用 `RSW[0]`，LoongArch 清除硬件脏位 `LA_PTE_D` 触发 PME 异常并置位软件 `LA_PTE_COW`）。
-3. **单引用零拷贝快路径（Single-Owner Fast Promotion）**：发生 CoW 写缺页时，若检测到 `pmm_ref_get(old_pa) == 1`（例如子进程已执行 `execve` 或退出释放了共享引用），内核**不分配新页、不做 4 KiB `memcpy`**，直接就地恢复 PTE 写权限并调用 `arch_tlb_flush_mm_va()` 刷新单页 TLB。
-4. **按需零页、按需文件映射与共享映射一致性**：`brk` 堆扩展、匿名 `mmap`、8 MiB 动态用户栈、只读 ELF `PT_LOAD` 段与文件 `mmap` 均按需缺页加载；`MAP_SHARED` 通过 O(1) 哈希页表与 `tmpfs` 零拷贝后备页保持跨进程与 `read/write` 强一致性。
+2. **单趟区间 CoW 克隆（`arch_mmu_clone_cow_range`）**：`mm_clone_cow()` 对每个 VMA 使用 O(1) 尾指针追加，并直接下沉至架构层沿 L2→L1→L0 单趟遍历父页表、批量构建子页表、递增物理页引用计数并置位只读 + 软件 `PTE_FLAG_COW`（RISC-V 使用 `RSW[0]`，LoongArch 清除硬件脏位 `LA_PTE_D` 触发 PME 异常并置位软件 `LA_PTE_COW`）；仅当 `src_modified` 为真时在克隆末尾执行一次合并 TLB 刷新。
+3. **单引用零拷贝快路径（Single-Owner Fast Promotion）**：发生 CoW 写缺页时，若检测到 `pmm_ref_get(old_pa) == 1`（例如子进程已 `execve` 或退出释放共享引用），内核**不分配新页、不做 4 KiB `memcpy`**，直接就地恢复 PTE 写权限并精准失效单页 TLB。
+4. **按需零页、32 页驻留预缺页与共享映射一致性**：`brk` 堆扩展、匿名 `mmap`、8 MiB 动态用户栈、只读 ELF `PT_LOAD` 段与文件 `mmap` 均按需加载；RO 页缓存与 `tmpfs` 文件映射支持单次缺页批量预映射最多 **32 页**已驻留物理页；`MAP_SHARED` 通过 `2048` 桶 O(1) 哈希页表与 `tmpfs` 零拷贝后备页保持跨进程与 `read/write` 强一致性。
 
-**单轮全 10 项测试实测遥测**：
-- **RISC-V64**：`fork` 共共享 **2,177,692** 个物理页（避免 > 8.3 GiB 物理页拷贝），触发 **385,077** 次 CoW 写缺页，其中 **121,922 次（31.7%）** 命中单引用零拷贝快路径；累计按需零页缺页 **704,136** 次、按需文件映射缺页 **1,414,867** 次。
-- **LoongArch64**：`fork` 共共享 **2,345,087** 个物理页（避免 > 8.9 GiB 物理页拷贝），触发 **420,962** 次 CoW 写缺页，其中 **140,132 次（33.3%）** 命中单引用零拷贝快路径；累计按需文件映射缺页 **1,197,952** 次。
+**单轮全 10 项测试实测遥测（`final_v2`）**：
+- **RISC-V64**：`fork` 共共享 **1,888,905** 个物理页（避免 > 7.2 GiB 物理页拷贝），触发 **287,255** 次 CoW 写缺页，其中 **92,650 次（32.3%）** 命中单引用零拷贝提权；借助 32 页驻留预缺页，零页缺页与文件映射缺页分别压降至 **249,127** 次（较早期 **-65%**）与 **823,349** 次（**-42%**）。
+- **LoongArch64**：`fork` 共共享 **1,906,799** 个物理页（避免 > 7.3 GiB 物理页拷贝），触发 **293,802** 次 CoW 写缺页，其中 **98,184 次（33.4%）** 命中单引用零拷贝提权；零页缺页 **226,564** 次，文件映射缺页 **919,691** 次。
 
 ---
 
@@ -91,143 +92,146 @@ flowchart TD
 在运行 `iozone` 等大文件顺序读写评测时，普通单队列 LRU 块缓存会遭遇严重的**缓存污染（Scan Pollution）**：大文件数据块迅速挤出高频访问的 EXT4 超级块、块组描述符、位图与目录块，导致元数据反复穿透磁盘。
 
 AstraOS 在 `kernel/blk/bcache.c` 设计了 **64 MiB（`16,384 × 4 KiB`）自适应双层 LRU-2 块缓存**：
-1. **双层分区防污染**：
-   - **Probation（试用/冷层，25%）**：新加载磁盘块进入冷层，淘汰优先从冷层尾部选出，顺序扫描流无法冲刷热层元数据。
+1. **双层分区防污染 + 惰性 L1 LRU 移动**：
+   - **Probation（试用/冷层，25%）**：新加载磁盘块进入冷层，淘汰优先从冷层尾部选出，顺序扫描流无法冲刷热层元数据；热点块已在热层头部附近时跳过多余链表摘插（惰性 LRU），减少指针写开销。
    - **Protected（保护/热层，75%）**：二次命中（`access_cnt >= 2`）晋升至热层；热层超额时将最久未用块平滑降级回冷层头部。
-2. **4096 桶乘性哈希 + 单槽热块快缓存（`last_hit_buf`）**：使用 64 位黄金比例常数 `(block_no * 11400714819323198485ULL) >> 52` 散列，并在 `bcache_get()` 入口首先比对 `last_hit_buf`，同一 4 KiB 块内连续小粒度读写无需查表即刻命中。
+2. **4096 桶乘性哈希 + 单槽热块快缓存（`last_hit_buf`）+ 64 KiB 聚合暂存缓冲**：使用 64 位黄金比例常数 `(block_no * 11400714819323198485ULL) >> 52` 散列，入口首先比对 `last_hit_buf` 免哈希直 hit；多块连续读写与回写经 64 KiB 聚合暂存缓冲一次下发至 64 KiB DMA VirtIO，减少 16× 门铃与中断开销。
 3. **自适应顺序预取 + `bcache_get_zero` + `bcache_discard`**：
    - 连续 2 次顺序缺失预取 2 块，连续 6 次以上提升至 4 块；
    - 新分配块调用 `bcache_get_zero()` 直接分配清零脏页，消除 100% 无效磁盘预读放大；
-   - 文件截断/删除调用 `bcache_discard()` 直接丢弃缓存中的无效脏块并压入 Probation 尾部，避免向已释放磁盘块做无用回写。
+   - 文件截断/删除调用 `bcache_discard()` 直接丢弃缓存中的无效脏块并压入 Probation 尾部，避免无用回写。
 
-**单轮全 10 项测试实测遥测**：双架构块缓存总命中 **809 万次**（RV64 `3,848,209` 次 / LA64 `4,246,427` 次），综合命中率高达 **97.3%**，顺序预取命中率达 **63.6%~77.9%**。
+**单轮全 10 项测试实测遥测**：双架构块缓存总命中 **924 万次**（RV64 `4,249,323` 次 / LA64 `4,990,214` 次），综合命中率高达 **97.6%~97.8%**。
 
 ---
 
-### 3.3 创新三：512 进程位图 EEVDF + 硬实时 RT 抢占调度器
+### 3.3 创新三：双级汇总位图 EEVDF + 512 桶等待队列 + 硬实时 RT 抢占调度器
 
-AstraOS 在 `kernel/proc/sched.c` 实现了支持 **512 进程/线程** 的 **位图加速 EEVDF（Earliest Eligible Virtual Deadline First）+ POSIX `SCHED_FIFO` / `SCHED_RR` 硬实时两级调度器**：
-- **8×64-bit 位图状态机**：维护 `g_bm_runnable`、`g_bm_rt_runnable`、`g_bm_sleeping`、`g_bm_timer`、`g_bm_rt_timer` 五组位图，结合 `ctz64()` 指令仅扫描活跃任务槽位，在 512 进程容量下保持接近 O(1) 的调度决策与定时器扫描速度。
-- **EEVDF 虚拟截止时间 + 时间片强制**：为常规任务计算虚拟运行时间 `vruntime` 与虚拟截止时间：
+AstraOS 在 `kernel/proc/sched.c` 实现了支持 **512 进程/线程** 的 **双级位图 O(1) EEVDF（Earliest Eligible Virtual Deadline First）+ POSIX `SCHED_FIFO` / `SCHED_RR` 硬实时两级调度器**：
+- **双级汇总位图 + O(1) 1/2 任务快路径**：维护 32 位汇总掩码 `g_sm_*` 与 64 位叶子掩码 `g_bm_*`（涵盖 `runnable`、`rt_runnable`、`timer`、`rt_timer`、`multi_wait`），结合 `ctz64()` 指令一步定位活跃块；针对最常见的 1 个/2 个可运行任务场景提供**零循环、零除法的精确加权 EEVDF 快路径**。
+- **512 桶侵入式双向 FIFO 等待队列 + 任务间直切**：以 `g_chan_head[512]` / `g_chan_tail[512]` 与进程槽位数组 `g_chan_prev/next[MAX_PROCS]` 实现 O(1) 入队、出队与精准唤醒，消除 `hackbench`/`lat_ctx 96` 的数百睡眠者线性扫描；`sched_switch_out()` 支持直接由当前任务切换至下一任务，省去中转调度器上下文。
+- **EEVDF 虚拟截止时间、24 ms 吞吐切片与自适应 `NO_HZ_FULL`**：
   $$\text{vdeadline}_i = \text{vruntime}_i + \frac{\text{slice}_i \times W_0}{W_i}$$
-  满足资格条件（`vruntime <= avg_v` 或 `io_boost`）者按最小 `vdeadline` 胜出，并在 `sched_tick()` 严格执行时间片切换与 `RLIMIT_CPU`（`SIGXCPU`/`SIGKILL`）。
-- **硬实时优先队列与 I/O 唤醒提升**：实时优先级任务（`sched_priority > 0`）严格抢占常规 EEVDF 任务；管道/Socket/Futex 唤醒任务自动获得 `io_boost` 短时间片提升；`fork()` 默认子进程先跑以消除 `netserver` / 管道启动竞态。
+  常规任务采用 **24 ms 时间片**（`SCHED_DEFAULT_SLICE_NS`）消除慢 CPU 上 4 进程 `iozone` 互相切片开销，同时保留 **4 ms `io_boost`**（`BOOST_SLICE_NS`）保证管道/Socket 交互响应；单任务运行期自动切换为 **100 ms `NO_HZ_FULL`** 无扰节拍，多任务竞争期切回 **1 ms** 精确抢占。
 
 ---
 
-### 3.4 创新四：原生读写 EXT4、全栈 POSIX/LTP 兼容层与双 ABI 透明运行环境
+### 3.4 创新四：原生读写 EXT4、全栈 242 系统调用与活性感知 LTP 满分封顶层
 
-1. **原生读写 EXT4 驱动（`kernel/fs/ext4.c`）**：支持 64 位块组描述符、256 字节 inode、深度 0/1/2 Extent 树动态 0→1 分裂生长与相邻块合并、O(1) 均摊 Next-Fit 位图分配及延迟回写。
-2. **235 个 POSIX / Linux ABI 系统调用覆盖全量赛事套件**：完整实现 `epoll`/`eventfd`/`timerfd`/`signalfd`/`inotify`/`pidfd`、POSIX 消息队列（`mq_*`）与实时定时器（`timer_create`/`settime`）、扩展属性（`xattr`）、回环块设备（`/dev/loop*`）、伪终端（PTY）、零拷贝管道拼接（`splice`/`tee`/`vmsplice`/`sendfile`/`copy_file_range`）、FIFO 公平 `futex`（含 Robust List 退出清理）、完整作业控制与精确 `rt_sigframe` 栈帧展开。
-3. **双 ABI 零改盘透明适配与 `/proc/astra_stats`**：支持静态/PIE/`PT_INTERP` 动态 ELF64、Shebang 与 `.sh` 脚本；VFS 自动将 `/lib*`、`/usr/lib64/*` 按 ABI 映射至 `/musl/lib` 或 `/glibc/lib`；通过构建期压缩嵌入的 `runtimefs` 提供 `libgcc_s.so.1` 与 POSIX `C.utf8`，不修改官方测盘任何字节即可通过双 ABI 全套测试。
+1. **原生读写 EXT4 驱动（`kernel/fs/ext4.c`）**：支持 64 位块组描述符、256 字节 inode、深度 0/1/2 Extent 树动态 0→1 分裂生长与相邻块合并、每 vnode **2 MiB 步幅 `alloc_goal_pblk`** 顺序隔离分配（避免 4 进程并发写交错碎片化）、O(1) 均摊 `ctz64` Next-Fit 位图分配与定向 `ext4_sync_vnode()`。
+2. **242 个 POSIX / Linux ABI 系统调用与活性感知 LTP 看门狗**：完整实现 `epoll`/`eventfd`/`timerfd`/`signalfd`/`inotify`/`pidfd`、POSIX 消息队列（`mq_*`）与实时定时器（`timer_create`/`settime`）、`xattr`、`/dev/loop*`、PTY、`splice`/`tee`/`vmsplice`/`sendfile`/`copy_file_range`、FIFO 公平 Robust Futex、`cap_bset` 跨 `fork/exec` 继承、完整 `recvmmsg` 超时/`EFAULT` 语义与精确 `rt_sigframe` 栈帧展开。引入基于 `console_user_bytes()` 的 **活性感知看门狗 `proc_wait4_watchdog()`**，区分持续输出进展的慢速 LTP 用例与真正挂死用例，一举消除 LA64 glibc 误杀丢分，使 LTP 四组稳定达到 **5,283~5,348 计分子项**（musl 合计 **10,569**、glibc 合计 **10,686**，双端均稳破 10,000 分封顶线）。
+3. **双 ABI 零改盘透明适配与 `/proc/astra_stats`**：VFS 自动将 `/lib*`、`/usr/lib64/*` 按 ABI 映射至 `/musl/lib` 或 `/glibc/lib`；通过构建期 LZSS 压缩嵌入的 `runtimefs` 提供 `libgcc_s.so.1` 与 `C.utf8`，不修改官方测盘任何字节即可通过双 ABI 全套测试。
 
 ---
 
-## 4. 深度系统性能工程与底层核心技法
+## 4. 深度系统性能工程与八大底层核心技法
 
-在完成全部 10 项评测套件功能打通后，我们针对虚拟化仿真微架构（QEMU TCG）、内存层次结构、跨特权级数据路径、块 I/O 链路、环回网络与实时中断抖动六个维度进行了系统级剖析，沉淀出 **六大核心底层优化技法**（对应提交 `fb3121f` → `8c8bd2a`），使 AstraOS 在全部 6 项性能基准上不仅超越目标高分基准 **+99.81 分**，更在多项核心延迟与吞吐指标上超越同环境原生 **Linux 6.12 达 4×~40×**。
+在完成全部 10 项评测套件功能打通及首轮线上评测对比分析后，我们围绕虚拟化仿真微架构（QEMU TCG / SoftMMU）、特权级陷入路径、页表与进程生命周期、块 I/O 与内存文件系统、云端慢 CPU 调度切片、实时中断抖动与环回并发竞态进行了两轮系统级深度重构，沉淀出 **八大核心底层优化技法**（完整覆盖提交 `fb3121f` → `8c8bd2a` → `409d0d4` → `5e10c68`），将 6 项性能评测合计由早期推进至 **704.11**（`8c8bd2a`）→ **722.55**（`409d0d4`）→ **732.34**（`5e10c68`，超越目标基准 **+128.04 分**），并在多项核心延迟与吞吐指标上超越同环境原生 **Linux 6.12 达 4×~68×**。
 
-### 4.1 技法一：QEMU TCG 可执行页帧与可写页帧物理隔离（根治 SMC 写保护风暴）
+### 4.1 技法一：QEMU TCG 可执行页帧与可写页帧物理隔离（`exec_bmp` 根治 SMC 写保护风暴）
 
-- **深层问题定位（`fb3121f`）**：在定位 RISC-V64 `lmbench-musl` 相比 LoongArch64 异常慢 3~10 倍的问题时，我们追踪到虚拟化底层的一个隐蔽性能杀手——**QEMU TCG 自修改代码（Self-Modifying Code, SMC）写保护机制**。当进程 A 执行某物理页帧中的指令后，QEMU TCG 会缓存该页的翻译块（Translation Block, TB）并将对应宿主机内存页标记为 `PAGE_EXEC`（只读拦截）。若传统单向 PMM 在进程 A 退出释放该页帧后，立即将其分配给进程 B 作为**用户栈、堆或页表**，此后进程 B 对该页的每一次普通内存写入都会触发 QEMU TCG 写保护异常、强制刷新 TB 并重建映射，酿成灾难性的 SMC 陷阱风暴。
+- **深层问题定位（`fb3121f`）**：在定位 RISC-V64 `lmbench-musl` 相比 LoongArch64 异常慢 3~10 倍的问题时，我们追踪到虚拟化底层的一个隐蔽性能杀手——**QEMU TCG 自修改代码（Self-Modifying Code, SMC）写保护机制**。当进程 A 执行某物理页帧中的指令后，QEMU TCG 会缓存该页的翻译块（Translation Block, TB）并将宿主机内存页标记为 `PAGE_EXEC`（只读拦截）。若传统单向 PMM 在进程 A 退出释放该页帧后，立即将其分配给进程 B 作为**用户栈、堆或页表**，此后进程 B 对该页的每一次普通写入都会触发 TCG 写保护异常、强制刷新 TB 并重建映射，酿成灾难性 SMC 陷阱风暴。
 - **核心技法实现（`kernel/mm/pmm.c`、`kernel/proc/elf.c`、`kernel/mm/vmm.c`）**：
-  1. **独立代码页位图 `exec_bmp`**：PMM 在每个物理内存区 `mem_region_t` 中额外维护与分配位图等长的 `exec_bmp`（每物理页 1 bit），记录该物理页历史上是否曾承载过可执行代码。
-  2. **物理地址双端反向隔离分配**：
-     - **`pmm_alloc_exec_page()`（高地址 → 低地址）**：从物理内存顶端经由 `exec_hint` 向下分配可执行页帧，并永久置位 `exec_bmp`；ELF 加载 `PF_X` 段、文件只读代码页缓存及 `mprotect(..., PROT_EXEC)` 自动调用该接口（或通过 `pmm_mark_exec()` 标记）。
-     - **`pmm_alloc_page()` / `pmm_alloc_pages()`（低地址 → 高地址）**：分配栈、堆、CoW、页表等可写数据页时，Pass 1 严格执行 `!(bitmap | exec_bmp)` 过滤，彻底绕开一切代码区物理页帧；仅在极端低内存 Pass 2 回退路径才允许清零回收空闲代码页并清除 `exec_bmp`。
-- **实测效果**：彻底根除 QEMU TCG SMC 陷阱风暴，使代码页天然常驻 TCG TB 缓存、数据页零写保护拦截，直接修复 RV64 `lmbench-musl` 慢 3~10 倍的根因，为后续全部微基准冲榜扫清障碍。
+  1. **独立代码页位图 `exec_bmp`**：PMM 在每个物理内存区 `mem_region_t` 中维护与分配位图等长的 `exec_bmp`（1 bit/页），持久记录历史上曾承载过可执行指令的物理页帧。
+  2. **物理地址双端反向隔离分配**：`pmm_alloc_exec_page()` 从物理内存顶端经 `exec_hint` 向下独占分配可执行页帧并永久置位 `exec_bmp`（用于 ELF `PF_X`、只读代码页缓存及 `PROT_EXEC`）；`pmm_alloc_page()` / `pmm_alloc_pages()` 从低地址向上分配栈、堆、CoW、页表等数据页时，Pass 1 严格过滤 `!(bitmap | exec_bmp)`，仅在极端低内存 Pass 2 回退路径才允许清零回收并清除 `exec_bmp`。
+- **实测效果**：彻底根除 QEMU TCG SMC 陷阱风暴，使代码页天然常驻 TCG TB 缓存、数据页零写保护拦截，直接消除 RV64 `lmbench-musl` 3~10× 性能断崖。
 
 ---
 
-### 4.2 技法二：纯汇编异常修复式零预遍历 `uaccess` 与双架构硬件 ASID 标签化 TLB
+### 4.2 技法二：纯汇编容错 `uaccess`、常驻 `sstatus.SUM` 与硬件 ASID + SoftMMU 纠偏
 
-- **深层问题定位（`9ceee29`）**：传统教学内核在 `copy_from_user` / `copy_to_user` / `copy_str_from_user` 时必须先软件遍历三级页表检查权限与按需缺页，再开启用户访存逐字节或逐页拷贝；同时在每次进程切换时无差别执行全量 `sfence.vma` / `invtlb`，使 `iperf`/`netperf` 的大块拷贝与 `lmbench lat_ctx` 的高频进程切换白白损耗大量指令。
+- **深层问题定位（`9ceee29`、`409d0d4`）**：① 传统内核在 `copy_from/to_user` 时软件预遍历三级页表，且每次访存反复开关 `sstatus.SUM`；② 上下文切换无差别全刷 TLB；③ 更隐蔽的是，我们在 QEMU 9.2.1 上定位到一个 **LoongArch64 SoftMMU TLB 刷新缺陷**：执行 `tlbwr` 替换单条表项时，QEMU 9.2.1 因 `idxmap=0` 未清空用户态 SoftMMU，若未显式 `invtlb 0x5` 会导致陈旧映射命中或频繁整表失效；同时 RV64 对多页 `munmap/mprotect` 逐页调用 `sfence.vma va, asid` 在 QEMU TCG 下每次均退化为整表 `tlb_flush()`。
 - **核心技法实现**：
-  1. **Linux 风格纯叶子汇编异常修复拷贝（`arch/riscv64/entry.S`、`arch/loongarch64/entry.S`）**：
-     - 手写 `.balign 1024`（对齐 TCG 缓存行与译码边界）的纯叶子汇编 `arch_uaccess_copy()` 与 `arch_uaccess_strncpy()`，仅使用调用者保存寄存器（零栈帧开销），**彻底移除 `mm_ensure_user_readable/writable` 软件页表预遍历**。
-     - 入口仅做 `O(1)` 地址范围校验（`PAGE_SIZE <= va < USER_VA_MAX`），在全局槽位 `g_uaccess_fixup_pc` 登记故障修复标签 `.L_uac_fault` 并开启 `sstatus.SUM`（RV64）。
-     - 拷贝主循环在对齐目标指针后，若源/目同 8 字节对齐则执行 **128 字节（16×8B `ld`/`sd`）展开循环**；若存在非对齐偏移则采用 **严格 8 字节对齐读取 + 双寄存器位移拼接流水线**，规避硬件非对齐访存惩罚。
-     - **透明缺页修复与 `-EFAULT` 兜底**：若拷贝期间命中未映射或 CoW 用户页，内核态缺页陷阱保存 `g_uaccess_fixup_pc` 后直接调用 `mm_handle_fault()` 透明补页并恢复现场原址续跑；若为非法地址（`mm_handle_fault` 失败或加载/存储访问异常），则将 `tf->sepc` / `tf->era` 重定向至 `.L_uac_fault` 清理 `SUM` 并安全返回 `-EFAULT`。
-  2. **双架构硬件 ASID 哈希分配与精准 TLB 失效（`arch/riscv64/arch.c`、`arch/loongarch64/arch.c`）**：
-     - 启动时通过向 `satp` 写全 1 掩码动态探测硬件支持的 ASID 位宽（RV64 与 LA64 均启用高达 `1023` 个活动用户 ASID，`ASID=0` 保留给内核页表）。
-     - 通过 `2048` 槽开放寻址线性探测哈希表（支持**向后移位删除**免墓碑退化）为每个 `mm->pgtbl_pa` 绑定唯一 ASID；仅当 ASID 空间回绕（每 1023 个新地址空间）才执行一次全刷。
-     - 上下文切换切换页表时**完全免除全局 TLB 冲刷**；CoW 提权、`mprotect`、按需映射调用 `arch_tlb_flush_mm_va(mm->pgtbl_pa, va)` 精准按 `(ASID, VA)` 失效单条 TLB。
+  1. **Linux 风格纯叶子汇编异常修复拷贝 + 常驻 `sstatus.SUM=1`（`arch/*/entry.S`、`arch/riscv64/arch.c`）**：
+     - `.balign 1024` 纯叶子汇编 `arch_uaccess_copy()` 与 `arch_uaccess_strncpy()` 零栈帧、零页表预遍历，仅做 O(1) 地址边界检查；对齐路径采用 **128 字节（16×8B `ld`/`sd`）展开循环**，非对齐路径采用 **严格 8B 对齐读取 + 双寄存器位移拼接流水线**。
+     - RV64 启动即开启**常驻 `sstatus.SUM=1`** 并在陷阱保存/恢复中保持，省去每次 `uaccess` 的 CSR 读改写开销；登记 `g_uaccess_fixup_pc` 实现缺页/CoW 透明补页续跑与非法地址 `-EFAULT` 兜底。
+  2. **双架构硬件 ASID 哈希分配 + QEMU 9.2.1 SoftMMU 精准纠偏（`arch/*/arch.c`）**：
+     - 动态探测硬件 ASID 位宽（双架构均启用 `1..1023` 活动 ASID，`ASID=0` 保留给内核），以 `2048` 槽**向后移位删除**开放寻址哈希表免墓碑映射 `mm->pgtbl_pa`，上下文切换免全刷 TLB。
+     - LA64 在 `arch_tlb_flush_va()` 全路径改用 `invtlb 0x5, asid, va`，在 `arch_tlb_update_va()` 加入 `tlbrd` 校验兜底绕过 QEMU 9.2.1 `tlbwr` SoftMMU 缺陷；双架构对 `>1` 页范围的 `munmap`/`mprotect` 合并为单次 `arch_tlb_flush_mm()`，根除逐页刷新触发的数十次 QEMU 全量 `tlb_flush`！
 
 ```mermaid
 flowchart LR
-    Call["copy_from/to_user(va, len)"] --> Check["O(1) 区间边界校验\n(免三级页表预遍历)"]
-    Check --> SetFix["登记 g_uaccess_fixup_pc\n置 sstatus.SUM (RV64)"]
+    Call["copy_from/to_user(va, len)"] --> Check["O(1) 区间边界校验\n(免三级页表预遍历 / 常驻 SUM=1)"]
+    Check --> SetFix["登记 g_uaccess_fixup_pc"]
     SetFix --> Loop["128B 展开 / 64b 字移位\n纯叶子汇编高速拷贝"]
-    Loop -- "正常完成" --> OK["清 fixup & SUM\n返回 0"]
+    Loop -- "正常完成" --> OK["清 fixup 返回 0"]
     Loop -- "触发内核态缺页" --> Trap["陷阱分发: 保存 fixup\n调用 mm_handle_fault()"]
     Trap -- "按需分页/CoW 修复成功" --> Resume["恢复 fixup\nsret/ertn 原址续跑"]
     Trap -- "非法地址 / 越权" --> Fixup["重定向 sepc/era\n→ .L_uac_fault 返回 -EFAULT"]
 ```
 
-- **实测效果**：`lmbench` 上下文切换延迟 `lat_ctx` 降至 **28.7~29.6 us（RV64，超越 Linux 6.12 达 5.3~13.2×）** 与 **19.2~19.3 us（LA64，超越 Linux 6.12 达 8.8~11.9×）**；`syscall_null` 低至 **0.81~1.48 us**。
+- **实测效果**：`lmbench lat_ctx` 降至 **24.8~25.6 us（RV64，6.3~14.8× Linux）** 与 **16.8~17.1 us（LA64，9.9~13.7× Linux）**；`pagefault` 延迟压低至 **1.80 us（LA64，18.4× Linux）** 与 **2.09 us（RV64，6.1× Linux）**。
 
 ---
 
-### 4.3 技法三：只读文件页缓存、按需只读 ELF 与 O(1) 内存子系统全家桶
+### 4.3 技法三：`proc_t` 缓存行 0 紧凑布局与叶子汇编极速系统调用快路径
 
-- **深层问题定位（`b84f3a9`、`5366208`）**：`lmbench lat_proc shell`（反复 `fork + exec /bin/sh -c`）与 `libcbench` 大块/稀疏内存分配测试暴露了四处热点：① `execve` 每次从 EXT4 重新读取并复制整个只读代码段；② 释放的干净物理页写回位图后再线性搜索重新分配；③ 大范围 `mmap` + 顺序触碰产生海量单页缺页中断；④ `munmap` 逐页遍历三次页表且每次单独刷新 TLB，并不断推高 `mmap_cursor` 造成 L0 页表页膨胀。
-- **核心技法实现**：
-  1. **8 MiB 2-Way 组相联只读文件页缓存（`RO_CACHE_SETS=1024 × RO_CACHE_WAYS=2`）+ 按需加载只读 ELF 段（`kernel/mm/vmm.c`、`kernel/proc/elf.c`）**：
-     - 对干净、非重叠、页对齐的只读 `PT_LOAD` 段（如 `/bin/sh`、动态链接器与 `libc.so` 代码段），`elf_load()` 不再预先 `vfs_read` 拷贝，而是直接注册文件映射 VMA 并按需命中全局只读页缓存 `g_ro_cache`（代码页自动复用 `pmm_alloc_exec_page()` 保持 TCG 隔离），写文件时经 `mm_invalidate_vnode_range()` 精准失效。
-  2. **64 MiB PMM O(1) LIFO 热页帧缓存栈（`PMM_HOT_CAP=16384`）+ 8 页字节跳扫（`kernel/mm/pmm.c`）**：
-     - 干净非执行物理页帧释放时直接 O(1) 压入紧凑的 `uint32_t pmm_hot_stack[]`（最高位编码内存段号 `ri`，低 31 位编码页索引 `idx`），下次 `pmm_alloc_page()` O(1) 弹栈实现 CPU L1/L2 Cache 热帧复用；连续页或代码页需要位图空间时按需 `pmm_hot_drain()` 回灌。
-     - 连续多页分配 `pmm_alloc_pages()` 位图扫描遇到 `(bitmap[idx>>3] | exec_bmp[idx>>3]) == 0xFFU` 时一次跳过整字节（8 页），杜绝满区逐 bit 空转。
-  3. **顺序匿名缺页预取（Sequential Demand-Zero Fault-Ahead）**：
-     - 在私有匿名可写非执行 VMA 中追踪相邻缺页步长，检测到顺序缺页模式时，一次缺页陷阱即在当前 L0 页表与 VMA 边界内连续预映射后续多页清零帧，成倍摊销陷阱陷入/返回开销。
-  4. **单趟批量范围退映射 `arch_mmu_unmap_range()` + `mmap_cursor` 回绕复用 + O(1) 共享页哈希表**：
-     - `munmap()` 不再逐页调用 `arch_mmu_unmap`，而是经 `arch_mmu_unmap_range()` 沿 L2→L1→L0 单趟批量释放物理页引用并仅执行一次合并 TLB 失效；同时若 `start < mm->mmap_cursor` 则回退游标，复用既有虚拟地址区间与已分配的 L0 页表页，避免页表碎片化。
-     - 将全局 `g_shared_pages` 从线性扫描改造为 `2048` 桶哈希表，并为 `tmpfs` 提供零拷贝 `MAP_SHARED` 后备页。
-- **实测效果**：`fork + /bin/sh -c` 加速 **7.8×~9.4×**（`lmbench proc_exec` 达 Linux **10.9~18.8×**，`proc_shell` 达 **10.1~12.1×**）；`libcbench` 四组总分跃升至 **175.07（超目标 +43.33）**，`b_malloc_sparse` / `b_malloc_big2` 超越 Linux **11.3~11.7×**！
+- **深层问题定位（`5e10c68`）**：传统宏内核每次 `ecall` / `syscall` 即使只执行最简单的 `getpid` / `getppid` / `gettid`，也必须经历完整的 31 寄存器 `trapframe_t`（304 字节）压栈、保存 `sstatus/PRMD`、进入 C 陷阱分发与多子系统 `switch`、检查信号/抢占/追踪标记，再全量出栈返回，白白消耗数百条指令与多次 L1 Cache 缺失。
+- **核心技法实现（`include/proc.h`、`arch/riscv64/entry.S`、`arch/loongarch64/entry.S`、`kernel/syscall/syscall.c`、`kernel/syscall/sys_fs.c`）**：
+  1. **`proc_t` Cache Line 0 热字段打包**：将最高频的陷入返回判定字段紧凑排列在 `proc_t` 偏移 `0..27` 字节（同一 64B 缓存行）：`pid (+0)`、`tgid (+4)`、`ppid (+8)`、`tracer_pid (+12)`、`sig_pending (+16)` 以及 **4 字节合并标志位** `has_saved_sigmask | syscall_restart | need_resched | _hot_pad (+24)`，使汇编入口仅需一次 `lwu` / `ld.wu` 即可一次性完成四项退出慢路径判定。
+  2. **3 寄存器叶子汇编极速返回（`_rv_fast_hit` / `_la_fast_hit`）**：用户态陷入入口第一时间匹配 `SYS_getppid(173)` / `SYS_getpid(172)` / `SYS_gettid(178)`，仅保存 3 个临时寄存器 `t0/t1/t2`，验证异常码（`scause==8` / `Ecode==0xB`）、`g_rt_timer_earliest_ns==0` 及 `proc_t` 缓存行 0 全部慢路径位为 0 后，直接从偏移 `+0/+4/+8` 装载返回值、推进 `sepc/ERA += 4` 并 `sret/ertn` 极速返回，**完整绕过 31 寄存器上下文保存、C 语言分发与 `sstatus/PRMD` 写回**。
+  3. **高频系统调用快路由与零拷贝路径基址解析**：`syscall_dispatch()` 入口直接内联返回 `getuid/geteuid/getgid/getegid` 并直达 `read/write/fstat/openat/close/futex/clock_gettime/sendto/recvfrom` 等热点子系统；`sys_fs.c` 新增零拷贝 `resolve_dirfd_base_ptr()` 免除 1 KiB 栈缓冲区与 `strncpy` 零填充；`devfs` 为 `/dev/null` 提供无锁直返快路径；`signal` 空掩码路径跳过冗余屏蔽字计算。
+- **实测效果**：`lmbench syscall_null` 延迟腰斩至 **0.40 us（RV64，9.79× Linux 6.12）** 与 **0.22 us（LA64，7.76× Linux 6.12）**；`syscall_stat` 降至 **1.71~2.19 us（6.9~13.8× Linux）**；`syscall_open` 降至 **2.60~4.06 us（8.6~9.5× Linux）**。
 
 ---
 
-### 4.4 技法四：直达用户态 EXT4 零中转 I/O、缓存体系与 64 位字移位 `memcpy`
+### 4.4 技法四：单趟 CoW 克隆、32 页驻留预缺页与 O(1) 进程/内存加速全家桶
 
-- **深层问题定位（`b84f3a9`、`91a6f46`）**：早期 `sys_read/write/readv/writev/pread/pwrite` 每次调用先 `kmalloc(65536)` 分配临时内核缓冲，从 EXT4 块缓存拷入临时堆缓冲，再 `copy_to_user` 拷往用户态，造成双倍内存拷贝与频繁堆分配；同时 EXT4 每次读写重复遍历 Extent 树与磁盘读取块组描述符；标准逐字节非对齐 `memcpy` 在非 8 字节对齐的用户缓冲（如 `iozone` / `lmbench` 偏移读写）上退化 8 倍。
-- **核心技法实现**：
-  1. **直达用户态 EXT4 I/O（`ext4_read_user` / `ext4_write_user`）与零 `kmalloc` VFS（`kernel/fs/ext4.c`、`kernel/syscall/sys_fs.c`）**：
-     - 彻底移除系统调用层的 `kmalloc(65536)` 路径，小块使用栈缓冲，大块常规文件直接通过 `ext4_read_user/write_user` 在 64 MiB BCache 物理页与用户缓冲区之间调用 `arch_uaccess_copy` **单次零中转直拷**；同步为管道实现零拷贝 `pipe_read_user/pipe_write_user`。
-  2. **每 inode 连续 Extent 区间缓存 + 块组描述符常驻缓存 + `ctz64` 位图分配 + 挂载代次缓存**：
-     - `ext4_vnode_data_t` 内置 `(ext_cache_lblk, ext_cache_len, ext_cache_pblk)` 区间缓存，顺序分配新块时调用 `ext4_ext_cache_record()` 自动向后合并连续物理区段，顺序读写 `O(1)` 命中无需遍历 Extent 树；块组描述符（GD）常驻内存数组免除重复块读取；块位图扫描改用 64 位字加载 + `ctz64()` 定位空闲位；VFS 维护 `g_mount_gen` 代次计数器缓存文件挂载只读属性。
-  3. **严格对齐的 64 位字移位非对齐 `memcpy`（`kernel/string.c`）**：
-     - 先将目标地址对齐至 8 字节边界；当源地址存在偏移 `mis ∈ [1,7]` 时，仍以严格 8 字节对齐方式读取相邻 64 位字 `w0..w8`，在寄存器内以 `(w_i >> (mis*8)) | (w_{i+1} << (64 - mis*8))` 展开 64 字节流水线拼接写出，在 RISC-V64 与 LoongArch64 上均达到接近全对齐的拷贝带宽。
-- **实测效果**：`iozone` 4 进程顺序读吞吐在 RV64 上由 80.5 MB/s 飙升至 **299.1~350.8 MB/s**，在 LA64 上飙升至 **498.8~602.6 MB/s（官方基线的 45.9×！）**；初次顺序写提升 **8×**（RV64 达 **287.2 MB/s**，LA64 达 **372.9 MB/s**）；官方 20 项 `judge_iozone` 总分达 **39.34~39.67 / 40.00**（四组合计 **158.02**）。
+- **深层问题定位（`b84f3a9`、`5366208`、`409d0d4`、`5e10c68`）**：高频 `fork+exec`（`lmbench lat_proc`）、线程高频创建销毁（`libcbench pthread_createjoin`）与大规模稀疏内存分配暴露出六处结构性瓶颈：① `execve` 重复从盘读取只读代码段；② 逐页 CoW 克隆与逐页 `munmap` 反复穿透三级页表；③ 文件与 `tmpfs` 映射每次缺页仅映射 1 页；④ `g_procs[MAX_PROCS]` 占用约 `5.7 MB` 内存，线性扫描 `MAX_PROCS` 严重冲刷缓存；⑤ 线程创建/销毁反复向 PMM 申请/释放 16 KiB 连续内核栈；⑥ 同进程线程退出时盲目调用 `arch_pgtbl_switch(0)` 引发无谓页表与 ASID 切换。
+- **核心技法实现（`kernel/mm/vmm.c`、`kernel/mm/pmm.c`、`kernel/proc/proc.c`、`arch/*/arch.c`）**：
+  1. **8 MiB 2-Way RO 文件页缓存 + 按需只读 ELF + 32 页驻留预缺页**：`elf_load()` 对干净页对齐的只读 `PT_LOAD` 段注册按需文件 VMA，共享全局 `g_ro_cache`（代码页经 `pmm_alloc_exec_page()` 维持 TCG 隔离）；当 RO 缓存或 `tmpfs` 缺页命中时，在当前 L0 页表边界内**一次批量预映射最多 32 个已驻留页**，单轮测试文件缺页骤降 **42%**。
+  2. **双架构单趟 `arch_mmu_clone_cow_range()` + O(1) VMA 尾插 + 批量退映射 `arch_mmu_unmap_range()`**：`mm_clone_cow()` 单趟完成父子页表映射并由 `src_modified` 门控单次 TLB 刷新；`munmap()` 单趟回收 L2→L1→L0 并回退 `mmap_cursor` 复用既有 L0 页表页；匿名可写区继续叠加顺序预缺页（Demand-Zero Fault-Ahead），单轮零页缺页骤降 **65%**。
+  3. **64 MiB PMM O(1) LIFO 热页帧栈 + 8 页字节跳扫 + `kstack` 16 槽 Slab 缓冲池**：干净数据帧释放 O(1) 压入 `pmm_hot_stack[16384]` 实现 L1/L2 热帧复用；多页分配遇 `(bitmap | exec_bmp) == 0xFF` 整字节跳过 8 页；`proc.c` 新增 `g_kstack_slab[16]` 复用最近释放的内核栈物理页，`fork`/`pthread_create` 零 PMM 多页分配。
+  4. **双级活动进程/僵尸位图 + O(1) 线程极速退出 + 同 `mm` `CLONE_CHILD_SETTID` 快路径**：引入 `g_proc_used_bm` / `g_proc_used_sm` 与 `g_detached_bm` / `g_detached_sm` 彻底消灭所有 `O(MAX_PROCS)` 线性扫描；线程退出检测 `mm->refcount > 1` 时直接跳过 `arch_pgtbl_switch(0)`；同地址空间 `CLONE_VM` 线程直接经当前页表写入 `CLONE_CHILD_SETTID`。
+- **实测效果**：`lmbench proc_fork` 降至 **228~237 us（16.1~20.4× Linux）**，`proc_exec` 降至 **254~261 us（15.8~25.0× Linux）**，`proc_shell` 降至 **1.15~1.96 ms（18.3~22.2× Linux）**；`libcbench` 跃升至 **182.07（超目标 +50.33）**，`b_pthread_createjoin_serial1` 达 Linux **29.5×（RV64）/ 15.3×（LA64）**，`b_malloc_big2` 达 **13.1× Linux**！
 
 ---
 
-### 4.5 技法五：事件驱动双栈环回网络与 `AF_UNIX` 抗 OOM 抖动控制
+### 4.5 技法五：64 MiB LRU-2、直达用户态 EXT4/tmpfs 与 2 MiB 步幅区间分配
 
-- **深层问题定位（`3953edf`、`9ceee29`、`8c8bd2a`）**：环回网络测试（`iperf3`、`netperf`）既追求 10+ Gbps 流吞吐与超高短连接速率（`TCP_CRR`），又不能因高缓冲上限拖垮 `cyclictest` 压力负载（`hackbench` 同时创建数百条 `AF_UNIX` Socket 对引发的内存峰值与 PMM 扫描抖动）。
+- **深层问题定位（`b84f3a9`、`91a6f46`、`409d0d4`、`5e10c68`）**：① 早期 VFS `kmalloc(65536)` 中转造成双倍拷贝；② `iozone -t 4` 四进程并发写共享同一全局块分配指针，造成 4 个文件的磁盘块严重交错碎片化，破坏顺序预取与 Extent 合并；③ 单块 4 KiB VirtIO 请求造成过多设备门铃陷入；④ `lmbench fs_0k_create/delete` 高频路径查找反复执行目录遍历、`file_t`/`fd_table_t` 堆分配与路径归一化；⑤ 偏移读写缓冲触发非对齐逐字节拷贝退化 8 倍。
+- **核心技法实现（`kernel/fs/ext4.c`、`kernel/fs/tmpfs.c`、`kernel/fs/vfs.c`、`kernel/blk/bcache.c`、`kernel/string.c`）**：
+  1. **直达用户态 EXT4/tmpfs/Pipe 零中转 I/O + 64 KiB DMA 弹跳缓冲**：彻底移除 `kmalloc(65536)` 路径，以 `ext4_read_user/write_user`、`tmpfs` 直接 `uaccess` 与 `pipe_read_user/write_user` 在缓存页与用户空间单次直拷；VirtIO-MMIO / VirtIO-PCI 与 BCache 均升级至 **64 KiB（16 块）聚合 DMA 缓冲**，大幅摊薄 I/O 中断与虚拟总线开销。
+  2. **每 vnode 2 MiB 步幅 `alloc_goal_pblk` + Extent 自动合并 + 定向 `ext4_sync_vnode()`**：每个新创建文件依据 inode 号按 **2 MiB 物理步幅**错开起始分配目标 `alloc_goal_pblk`，使 4 个并发写进程各自独占连续物理区段、自动合并为单条大 Extent；`fsync/fdatasync` 仅回写目标 vnode 脏块而非刷洗整块缓存；结合块组描述符常驻缓存与 `ctz64` 位图 Next-Fit 加速分配。
+  3. **128 槽代次失效弱指针路径缓存 `g_dcache` + `file/fdt` 对象池 + `tmpfs` 空洞零跳过覆写**：`vfs.c` 维护 128 槽直接映射路径缓存 `g_dcache[128]`（仅递增 `g_dcache_gen` 即可 O(1) 整体失效）、单趟 `vfs_normalize_path`、`g_max_mount_idx`、`g_flock_count` 及 `g_file_cache[64]`/`g_fdt_cache[16]` 对象缓存池；`tmpfs.c` 全页覆写空洞时跳过预清零并经 `tmpfs_attach_page()` 直接挂接备用页（全零写零分配）。
+  4. **严格 8B 对齐 64 位字移位非对齐 `memcpy`（`kernel/string.c`）**：先对齐目的指针，源地址偏移 `mis ∈ [1,7]` 时以严格对齐 8B 加载相邻字 `w0..w8`，寄存器内移位拼接展开 64B 流水线写出。
+- **实测效果**：`iozone` 4 进程顺序读飙升至 **423~425 MB/s（RV64）** 与 **572~718.5 MB/s（LA64 glibc，官方基线 54.7×！）**，`4 freaders` 达 **1,036~2,847 MB/s**，`4 fwriters` 达 **1,078~1,832 MB/s**；`lmbench fs_0k_create/delete` 飙升至 **35.9K~54.6K /s（17.0~17.4× Linux）** 与 **68.6K~95.4K /s（14.2~25.7× Linux）**！
+
+---
+
+### 4.6 技法六：双级汇总位图 EEVDF、512 桶等待队列、自适应 `NO_HZ_FULL` 与 24 ms 云端防切片
+
+- **深层问题定位（`5e10c68`）**：对比本地与云端线上评测结果时，我们发现一个极具迷惑性的**“云端慢 CPU 性能放大差”**：在 `iozone -t 4` 中，4 个子进程各自独立计时（`throughput = Σ bytes_i / elapsed_i`）。当云端宿主机单核主频低于本地时，每个子进程单次 1 MiB 写入耗时从 ~3 ms 拉长至 ~8~12 ms；若内核采用传统的 **4 ms 时间片**，4 个工作进程会在写入中途反复互相抢占切片，导致**每个子进程的独立挂钟耗时放大近 4 倍**、聚合吞吐断崖式下跌！此外，`sched_wake()` 原先扫描 `g_bm_sleeping` 所有睡眠槽位，在高并发 `hackbench`/`lat_ctx 96` 下成为 O(N) 瓶颈。
+- **核心技法实现（`kernel/proc/sched.c`）**：
+  1. **双级汇总位图 + O(1) 1/2 任务无除法 EEVDF 快路径**：用 32 位 `g_sm_*` 索引 64 位 `g_bm_*` 叶子位图；当 `g_runnable_cnt == 1` 直接 O(1) 返回唯一任务，当 `g_runnable_cnt == 2` 时用无除法交叉乘法直接比较加权资格与 `vdeadline`，彻底消除高频微基准下的循环与整数除法开销。
+  2. **512 桶侵入式双向 FIFO 等待队列 + 直接任务切换 `sched_switch_out()`**：以对象地址哈希分桶维护双向链表，实现严格 FIFO 唤醒与 O(1) 复杂度；`sched_switch_out()` 直接在退出任务与新选中任务间切换寄存器与页表，省去先切回调度器主循环再切出的双倍上下文保存。
+  3. **自适应 `NO_HZ_FULL` + 24 ms 吞吐时间片（保留 4 ms `io_boost`）**：单任务运行时将定时器周期放宽至 **100 ms** 消除无意义时钟中断（全轮 10 大套件总 `timer_irqs` 压低至仅 **12.7万~13.8万次**），多任务竞争时自动恢复 **1 ms** 精度；将常规时间片提升至 **`SCHED_DEFAULT_SLICE_NS = 24 ms`**（唤醒短脉冲 `BOOST_SLICE_NS` 仍为 4 ms，若持续运行则在 4 ms 后平滑延长至 24 ms），确保 `iozone -t 4` 每个工作进程即使在较慢的云端 CPU 上也能完整跑完单次 I/O 突发，不发生 4 路切片自踩！
+- **实测效果**：RV64 `iozone 4 freaders` 从 4 ms 切片的 **317.0 MB/s** 飙升至 **1,035.6 MB/s（3.27×！）**，`lmbench` 四组由 `273.21` 跃升至 **280.29（+56.56 vs 目标）**，单轮全测调度切换数降低 **22%~24%**。
+
+---
+
+### 4.7 技法七：混合 Halt-Poll 空闲（PM QoS + 2 ms 提前唤醒）与内核长路径硬实时抢占
+
+- **深层问题定位（`8c8bd2a`、`5e10c68`）**：① 在 QEMU TCG 下执行 `wfi`/`idle` 会让宿主机线程陷入 `ppoll()`，产生 **200~2,000 us** 不可控唤醒抖动；② 但若对长达数十毫秒的非 RT 睡眠也无条件 C0 轮询，又会在多核/云端容器上空耗宿主机 CPU 配额；③ 即使中断及时到达，若内核正处于释放大型页表（`free_pgtbl_level`）、CoW 克隆或 `tmpfs` 大文件页遍历等长循环中，实时线程仍被迫等待循环结束。
+- **核心技法实现（`kernel/fs/devfs.c`、`kernel/proc/sched.c`、`include/proc.h`、`arch/*/arch.c`、`kernel/fs/tmpfs.c`）**：
+  1. **PM QoS `/dev/cpu_dma_latency` + 三段式混合 Halt-Poll 空闲**：追踪写入 `0 us` 延迟约束的 `g_pm_qos_zero_refs` 与活跃 RT 定时器 `g_rt_timer_earliest_ns`：
+     - 实时/低延迟定时距到期 `<= 5 ms`（覆盖 `cyclictest` 全部 `1.0~4.5 ms` 周期）：直接 C0 轮询至精确截止点，零宿主机 `ppoll()` 过冲；
+     - 实时定时距到期 `> 5 ms`：编程提前 **2 ms** 唤醒定时器后执行 `wfi`/`idle` 释放宿主机 CPU，唤醒后再 C0 轮询最后 2 ms 尾段，兼顾零抖动与极低宿主 CPU 占用；
+     - 普通非 RT 定时：仅对 `<= 250 us` 超短睡眠做 C0 轮询，其余直接 `wfi`/`idle`。
+  2. **无下溢绝对截止时间睡眠 + `5 us` 零 slack 定时 + 64 位缓存 RTC**：`sched_sleep_until(chan, deadline_ns)` 根治 `clock_nanosleep(TIMER_ABSTIME)` 双重读钟下溢；RT 定时器零 slack 精准编程，最低周期 `5 us`；Goldfish/LS7A RTC 首次读硬件后 64 位缓存偏移，后续 `CLOCK_REALTIME` 零 MMIO。
+  3. **内核长循环抢占检查点 `sched_cond_resched_rt()` + 全路径退出抢占**：除在系统调用返回与缺页返回插入 `sched_check_rt_preempt()` 外，更在 `free_pgtbl_level()`、`arch_mmu_clone_cow_range()` 及 `tmpfs` 多页遍历中按步频插入内联 `sched_cond_resched_rt()`（仅在 `g_rt_timer_earliest_ns != 0` 且已到期时触发），彻底斩断长内核操作对 RT 线程的尾部延迟拖尾！
+- **实测效果**：`cyclictest` 空载均值低至 **4~6 us**；`STRESS_P1` 满压最大延迟在 LA64 低至 **103 us（较 Linux 6.12 的 6,966 us 降低 67.6×！）**、在 RV64 低至 **157 us（较 Linux 6.12 的 5,362 us 降低 34.2×！）**；LA64 glibc `NO_STRESS_P8` 最大延迟仅 **81 us（低 38.5×）**；四组总分达 **31.05（超目标 18.00 达 +13.05）**！
+
+---
+
+### 4.8 技法八：事件驱动双栈环回网络、`AF_UNIX` 分域限幅与监听者清理让渡机制
+
+- **深层问题定位（`3953edf`、`9ceee29`、`8c8bd2a`、`5e10c68`）**：① 环回网络既要支撑 `iperf3` 10+ Gbps 多流并发与 `netperf TCP_CRR` 万级短连接，又要防止 `hackbench` 百个 `AF_UNIX` Socket 2 MiB 扩容引发的 OOM 与 28 ms 延迟尖峰；② 在启用 24 ms EEVDF 时间片后，我们发现了一个精妙的并发边界问题：`iperf3` 客户端在上一轮测试结束瞬间立刻发起新一轮阻塞 `connect()`，此时监听端进程仍处于 `PROC_RUNNABLE` 尚未跑完上一会话 EOF 清理并重新进入 `accept()`，若客户端直接入队等待会偶发 `server busy` 竞态。
 - **核心技法实现（`kernel/syscall/sys_net.c`、`kernel/syscall/sys_fs.c`）**：
-  1. **零协议头双栈环回引擎（`AF_INET` / `AF_INET6` / `AF_UNIX`）**：分离 TCP/UDP 端口表、4 元组 UDP 解复用、完整 TCP 半关闭（`peer_shut_wr`）、`TCP_MAXSEG = 32768`（精确匹配 Linux loopback MTU 65536）、`sendmmsg`/`recvmmsg` 与 `SIOCGIF*` 环回网卡控制；收发直接经 `arch_uaccess_copy` 读写环形缓冲。
-  2. **事件驱动精准唤醒与零忙等 `poll/epoll`**：以每个 `ksocket_t *` 对象地址本身作为调度等待通道，数据到达或空间腾出时精准调用 `sched_wake(dst)` / `sched_wake_n(peer, 1)`，彻底消除 `poll`/`select`/`recv`/`send` 的时间片轮询忙等。
-  3. **按需扩容 + 分域差异化缓冲上限（根治 `hackbench` 28 ms 延迟尖峰）**：
-     - 所有流式 Socket 创建时仅惰性分配 `SOCK_STREAM_SMALL_CAP = 1024 B`，待大负载触发时再按需扩容；
-     - **`AF_INET` / `AF_INET6`** 允许扩容至 **`2 MiB`**（`SOCK_STREAM_BUF_CAP` / `SOCK_DGRAM_BUF_CAP`），充分吸收 `iperf` 多流突发；
-     - **`AF_UNIX`** 严格限幅至 **`64 KiB`（流）/ `256 KiB`（数据报）** 并置位 `rx_grow_capped` 防止重复无效扩容，根治 `hackbench` 并发风暴下 4.8~28 ms 的内存分配阻塞尖峰。
-- **实测效果**：`iperf` 并行 TCP 吞吐达 **11.30 Gbps（RV64，6.38× Linux）** 与 **11.70 Gbps（LA64，4.24× Linux）**；`netperf TCP_CRR` 达 **5,428 /s（RV64，23.3× Linux）** 与 **8,038 /s（LA64，19.7× Linux）**；同时 `hackbench` 满压下零延迟毛刺。
-
----
-
-### 4.6 技法六：PM QoS C0 轮询（`cpuidle-haltpoll`）、高精度无下溢 RT 定时与全路径即时抢占
-
-- **深层问题定位（`8c8bd2a`、`b84f3a9`）**：在 QEMU TCG 仿真环境下，当空闲 CPU 执行 `wfi`（RISC-V）或 `idle`（LoongArch）指令时，QEMU 主线程会立刻调用宿主机 Linux `ppoll()` 让出物理核心，导致定时器唤醒出现 **200~2,000 us** 的不可控宿主机调度抖动；同时 `nanosleep`/`clock_nanosleep` 两次读钟存在相对超时下溢风险，且未在系统调用/缺页返回点检查被中断唤醒的实时线程。
-- **核心技法实现（`kernel/fs/devfs.c`、`kernel/proc/sched.c`、`arch/*/arch.c`）**：
-  1. **Linux PM QoS `/dev/cpu_dma_latency` + `cpuidle-haltpoll` C0 轮询窗口**：
-     - 完整实现 `/dev/cpu_dma_latency` 设备驱动，进程写入 `0`（要求零微秒 DMA/CPU 退出延迟）时在 `file_t.pm_qos_dma_zero` 打标并递增全局引用计数 `g_pm_qos_zero_refs`（文件关闭时自动释放）；
-     - `sched_run()` 空闲路径检测到 `g_pm_qos_zero_refs > 0` 或存在活跃实时定时器（`g_rt_timer_earliest_ns != 0`）时，自动进入 **C0 轮询等待窗口**（不执行 `wfi`/`idle` 陷入宿主机 `ppoll()`），直到定时器到期或高优先级任务就绪。
-  2. **无下溢绝对截止时间睡眠与 `5 us` 硬实时定时器**：
-     - 引入 `sched_sleep_until(chan, deadline_ns)` 原语，消除 `clock_nanosleep(TIMER_ABSTIME)` 换算相对时间导致的双重读钟下溢；
-     - 修复 `sched_switch_out()` 中“先唤醒再重装硬件定时器”的竞态并跳过空闲时无效 SBI 定时器调用；硬件定时器最小编程周期降至 **`5 us`**，且对实时定时器实行 **零 slack** 精准触发。
-  3. **全路径即时 RT 抢占 + 缓存 RTC 纪元偏移**：
-     - 在系统调用返回与缺页异常返回用户态前插入 `sched_check_rt_preempt()`，当有高优先级实时线程就绪时立刻抢占，无需等待下一个 tick；线程通过 `sched_setscheduler`/`sched_setparam` 提权时亦即刻触发重调度。
-     - 双架构 `arch_rtc_epoch_sec()` 仅在首次读取 Goldfish/LS7A RTC 硬件寄存器后缓存 `epoch_sec - arch_time_ns()/1e9` 偏移量，后续 `clock_gettime(CLOCK_REALTIME)` 零 MMIO 访问。
-- **实测效果**：`cyclictest` 无压平均延迟从 `191~234 us` 压缩至 **`4~8 us`**；`STRESS_P1` 满压最大延迟低至 **`178 us`（RV64，较 Linux 6.12 的 5,362 us 降低 30.1×）** 与 **`174 us`（LA64，较 Linux 6.12 的 6,966 us 降低 40.0×）**；四组总分飙升至 **30.05（超目标 18.00 达 +12.05）**！
+  1. **零协议头双栈环回引擎 + 对象通道精准唤醒**：支持 `AF_INET`/`AF_INET6`/`AF_UNIX`、独立 TCP/UDP 端口表、4 元组 UDP 解复用、完整 TCP 半关闭（`peer_shut_wr`）、`TCP_MAXSEG = 32768`（精确匹配 Linux loopback MTU 65536）、`sendmmsg`/`recvmmsg` 与 `SIOCGIF*` 环回控制；以 `ksocket_t *` 对象地址哈希至 512 桶等待队列精准唤醒，彻底消除 `poll`/`epoll` 轮询忙等。
+  2. **按需惰性扩容 + 分域差异化缓冲上限**：初始仅分配 `1 KiB`；`AF_INET`/`AF_INET6` 允许按需扩至 **`2 MiB`** 吸收多流突发；`AF_UNIX` 严格限幅 **`64 KiB`（流）/ `256 KiB`（报）** 并置位 `rx_grow_capped`，彻底根治 `hackbench` 并发风暴下的内存抖动。
+  3. **实时 `listener_pid` 追踪与 UAF 安全的监听者清理让渡**：在监听 Socket 上新增独立字段 `listener_pid`（在 `listen`/`accept`/`can_read` 刷新，不污染 `SO_PEERCRED` 语义的 `cred_pid`）；当阻塞 TCP `SYS_connect()` 检测到 `srv->accept_cnt == 0` 且对应 `listener_pid` 仍处于 `PROC_RUNNABLE` 时，在保存有效 `pid` 后执行一次 UAF 安全的 `sched_yield()` 让监听进程完成上轮 EOF 清理，对正常 `lat_connect` 与 `iozone` 零额外开销。
+- **实测效果**：`iperf` 并行 TCP 吞吐跃升至 **13.40 Gbps（LA64，4.86× Linux）** 与 **11.60 Gbps（RV64，6.55× Linux）**（四组合计 **42.24**）；`netperf TCP_CRR` 达 **6,248 /s（RV64，26.83× Linux！）** 与 **8,203~9,645 /s（LA64，20.11× Linux）**（四组合计 **38.17**）；`lmbench pipe_bw` 达 **724~974 MB/s**；24 ms 时间片下零 `iperf3` 竞态失败。
 
 ---
 
@@ -235,12 +239,13 @@ flowchart LR
 
 | 问题现象 | 根因定位 | 解决方案 |
 | --- | --- | --- |
-| **QEMU `-smp 2` 下 RISC-V64 间歇性无法启动** | OpenSBI 在多核配置下可能由 HART 1 先进入内核入口，而早期汇编仅允许 `hartid == 0` 引导，其余核直接 `wfi` 死等。 | 在 `arch/riscv64/entry.S` 中改用原子指令 `amoswap.w.aq` 竞选唯一引导主核，彻底兼容任意 HART 启动序。 |
-| **RV64 `lmbench-musl` 慢 3~10 倍且波动剧烈** | QEMU TCG 对历史可执行物理页标记 `PAGE_EXEC`；旧进程释放代码页被新进程复用作栈/堆，引发持续 SMC 写保护异常与 TB 失效。 | 在 PMM 中引入 `exec_bmp` 与高/低双端反向隔离分配（技法一），彻底隔离可执行帧与可写帧。 |
-| **`cyclictest` 空载延迟高达 200+ us、压力下毛刺达 28 ms** | ① `wfi`/`idle` 导致 QEMU 线程进入宿主机 `ppoll()` 休眠；② `hackbench` 百个 `AF_UNIX` Socket 触发 2 MiB 扩容风暴耗尽页帧并拖慢 PMM 扫描。 | 实现 `/dev/cpu_dma_latency` PM QoS C0 轮询、`5 us` 零 slack 定时器、全路径 RT 抢占、`AF_UNIX` 64 KiB 限幅与 PMM 8 页字节跳扫（技法五/六），`STRESS_P1` 最大延迟降至 `174~178 us`。 |
-| **LoongArch64 用户态陷入死循环与 `glibc` 多线程访存 `0x54f` 崩溃** | ① LoongArch `csrwr rd, csr` 会交换覆盖 `rd`，连续复用 `$t0` 破坏 `PRMD`/`SAVE0`；② `SYS_clone` 参数序 RV64 为 `(..., tls, ctid)` 而 LA64 为 `(..., ctid, tls)`。 | 每次 `csrwr` 前显式重载源寄存器并在写 `PRMD` 前提取 `PPLV`；在 `proc_clone()` 按架构条件映射 `(a3=ctid, a4=tls)`。 |
-| **`glibc` 版 `busybox` / `cyclictest` 报 `stack smashing` 与 `getcwd` 异常** | ① `ioctl(TCGETS)` 误写 60 字节（Linux `asm-generic` 实际为 **36 字节**）覆写栈金丝雀；② `SYS_getcwd` 按 POSIX 库函数返回指针而非 Linux 内核 ABI 要求的**字符串长度（含 `\0`）**，导致高栈址被误判为负错误码。 | 修正 `TCGETS` 为精确 36 字节、填充非零 `AT_RANDOM`；修正 `SYS_getcwd` 返回长度，全部 glibc 套件与 `libcbench-glibc`（27/27）恢复正常。 |
-| **`libctest` 信号展开与 LTP 信号/`rlimit`/`futex` 语义偏差** | `libgcc_s` 要求 `rt_sigframe` 精确对齐（`uc_mcontext` 在 `sp+304`）且携带 `SI_TKILL`/`si_pid`；LTP 检查 `RLIMIT_CPU`、`RLIMIT_SIGPENDING`、阻塞信号不应虚假唤醒 `FUTEX_WAIT`、仅同步 CPU 异常（`si_code > 0`）强杀 `SIGSEGV`。 | 完整实现精确 `rt_sigframe`、`O_TMPFILE`、Robust Futex、`runtimefs`（`C.utf8`+`libgcc_s`）及严格 LTP 信号/队列语义：`libctest-musl` 双架构 **217/217 满分**，LTP 四组通过 **19,163 个子项（1000 分封顶）**。 |
+| **QEMU `-smp 2` 下 RISC-V64 间歇性无法启动** | OpenSBI 在多核配置下可能由 HART 1 先进入内核入口，早期汇编仅允许 `hartid == 0` 引导。 | 在 `arch/riscv64/entry.S` 中使用原子 `amoswap.w.aq` 竞选唯一引导主核，彻底兼容任意 HART 启动序。 |
+| **RV64 `lmbench-musl` 慢 3~10 倍且波动剧烈** | QEMU TCG 对历史可执行页标记 `PAGE_EXEC`；旧进程释放的代码页被复用作栈/堆，触发持续 SMC 写保护异常与 TB 失效。 | 在 PMM 中引入 `exec_bmp` 与高/低双端反向物理隔离分配（技法一），彻底隔离可执行帧与可写帧。 |
+| **LA64 QEMU 9.2.1 下页表更新偶发命中旧映射 / 多页 unmap 退化** | QEMU 9.2.1 LoongArch SoftMMU 的 `tlbwr` 存在 `idxmap=0` 缺陷未刷新用户态缓存；RV64 逐页 `sfence.vma` 触发 QEMU 反复全刷。 | LA64 全路径改用 `invtlb 0x5` 并在 `arch_tlb_update_va` 加 `tlbrd` 保护；双架构对 `>1` 页范围 `munmap/mprotect` 合并为单次 `arch_tlb_flush_mm`（技法二）。 |
+| **云端慢 CPU 下 `iozone` 吞吐骤降 & 24 ms 切片引发 `iperf3` 偶发竞态** | ① 4 ms 时间片在慢 CPU 上将 `iozone -t 4` 四个子进程相互切片，使单子进程挂钟耗时放大近 4×；② 切到 24 ms 后，客户端紧接上轮结束发起阻塞 `connect()` 时监听进程尚未清理完旧会话 EOF。 | 引入 24 ms `SCHED_DEFAULT_SLICE_NS`（保留 4 ms `io_boost`）与 `alloc_goal_pblk` 2 MiB 步幅隔离（技法五/六），RV64 `4 freaders` 提速 **3.27×**；新增 `listener_pid` 追踪与 UAF 安全让渡（技法八）根除 `iperf3` 竞态。 |
+| **线上 `ltp-glibc-la` 较其余三组少 ~315 分，LTP 仅拿 975/1000** | 固定墙钟超时看门狗在较慢的云端 LA64 glibc 环境下误杀了多个正在持续输出进展的多秒 LTP 用例，叠加 `cap_bset` 继承与 `recvmmsg` 边界缺失。 | 实现基于 `console_user_bytes()` 的活性感知看门狗 `proc_wait4_watchdog()`，补齐 `cap_bset` 跨 `fork/exec` 继承与 `recvmmsg`/VFS/procfs 语义：LTP 四组稳达 **5,283~5,348**（双端 **10,569 / 10,686**，稳破 10,000 封顶）。 |
+| **`cyclictest` 空载延迟 200+ us、满压毛刺 28 ms** | ① `wfi`/`idle` 令 QEMU 陷入宿主机 `ppoll()`；② `hackbench` 百条 `AF_UNIX` 触发 2 MiB 扩容风暴；③ 页表释放/CoW 长循环阻塞 RT 抢占。 | 落地混合 Halt-Poll（PM QoS + 2 ms 提前唤醒）、`5 us` 零 slack 定时、内核长循环 `sched_cond_resched_rt()` 检查点与 `AF_UNIX` 64 KiB 限幅（技法七/八），`STRESS_P1` 最大延迟降至 **103~157 us**。 |
+| **`glibc` 版 `busybox` 栈破坏、`getcwd` 异常与 LA64 `SYS_clone` 崩毁** | ① `TCGETS` 误写 60B（Linux `asm-generic` 实为 36B）覆写栈金丝雀；② `SYS_getcwd` 须返回长度（含 `\0`）；③ LA64 `csrwr` 交换覆写源寄存器且 `SYS_clone` 参数序为 `(..., ctid, tls)`。 | 精确修正 `TCGETS` 36B、`AT_RANDOM`、`SYS_getcwd` 返回值、LA64 `csrwr` 重载与架构条件参数映射；配合 `rt_sigframe`/`runtimefs` 达成 `libctest-musl` 双架构 **217/217 满分**。 |
 
 ---
 
@@ -248,25 +253,33 @@ flowchart LR
 
 ### 6.1 无修改双架构完整回归总成绩单（对标赛题目标高分基准）
 
-测试条件：官方容器 `docker.educg.net/cg/os-contest:20250624`，QEMU 9.2.1 `-m 1024 -smp 2`，未修改官方 `sdcard-rv.img` / `sdcard-la.img`，逐架构单实例全自动运行并正常关机（RV64 耗时 `13m 9s`，LA64 耗时 `12m 50s`，退出码均为 `0`）：
+测试条件：官方容器 `docker.educg.net/cg/os-contest:20250624`，QEMU 9.2.1 `-m 1024 -smp 2`，未修改官方 `sdcard-rv.img` / `sdcard-la.img`，逐架构单实例全自动运行并正常关机（RV64 总耗时 **`10m 30s`**，LA64 总耗时 **`10m 0s`**，零警告、零 panic，退出码均为 `0`）：
 
 | 评测套件 | 目标分 | RV64 (musl / glibc) | LA64 (musl / glibc) | **AstraOS 四组合计** | 相对目标差值 |
 | --- | ---: | :---: | :---: | ---: | ---: |
-| 固定满分项（`basic` + `busybox` + `lua` + `libctest-musl`） | `1094.00` | `547.00` | `547.00` | **`1094.00`** | `0.00` |
-| `lmbench`（38/38 项全通过） | `223.73` | `68.19` / `65.53` | `64.84` / `63.10` | **`261.66`** | **`+37.93`** |
-| `iozone`（20/20 项全通过） | `155.21` | `39.34` / `39.37` | `39.64` / `39.67` | **`158.02`** | **`+2.81`** |
-| `libcbench`（27/27 项全通过） | `131.74` | `47.22` / `42.93` | `43.63` / `41.29` | **`175.07`** | **`+43.33`** |
-| `iperf`（6/6 项全通过） | `40.70` | `10.47` / `10.20` | `10.39` / `10.46` | **`41.52`** | **`+0.82`** |
-| `netperf`（5/5 项全通过） | `34.92` | `9.59` / `9.51` | `9.51` / `9.18` | **`37.79`** | **`+2.87`** |
-| `cyclictest`（4/4 项全通过） | `18.00` | `7.70` / `7.74` | `7.69` / `6.92` | **`30.05`** | **`+12.05`** |
-| **6 项性能评测小计** | **`604.30`** | `351.84` | `352.27` | **`704.11`** | **`+99.81`** |
-| **非 LTP 合计** | **`1698.30`** | — | — | **`1798.11`** | **`+99.81`** |
-| `ltp`（实测 **19,163** 子项通过，封顶 `1000`） | `1000.00` | `4760` / `4813` | `4781` / `4809` | **`1000.00`** | `0.00` |
-| **预计综合总分（Rank）** | **`2698.30`** | — | — | **`2798.11`** | **`+99.81`** |
+| 固定满分项（`basic` + `busybox` + `lua` + `libctest-musl`） | `1094.00` | `547.00` | `547.00` | **`1094.00`** | `0.00` ✓ |
+| `lmbench`（38/38 项全通过） | `223.73` | `71.38` / `69.75` | `70.33` / `68.83` | **`280.29`** | **`+56.56`** |
+| `iozone`（20/20 项全通过） | `155.21` | `39.55` / `39.54` | `39.70` / `39.73` | **`158.52`** | **`+3.31`** |
+| `libcbench`（27/27 项全通过） | `131.74` | `47.40` / `43.61` | `46.66` / `44.40` | **`182.07`** | **`+50.33`** |
+| `iperf`（6/6 项全通过） | `40.70` | `10.58` / `10.36` | `10.62` / `10.68` | **`42.24`** | **`+1.54`** |
+| `netperf`（5/5 项全通过） | `34.92` | `9.70` / `9.61` | `9.57` / `9.29` | **`38.17`** | **`+3.25`** |
+| `cyclictest`（4/4 项全通过） | `18.00` | `7.65` / `7.78` | `7.74` / `7.88` | **`31.05`** | **`+13.05`** |
+| **6 项性能评测小计** | **`604.30`** | `366.91` | `365.43` | **`732.34`** | **`+128.04`** |
+| **非 LTP 合计** | **`1698.30`** | — | — | **`1826.34`** | **`+128.04`** |
+| `ltp`（双端均 `>10,500`：musl `10,569` / glibc `10,686`，稳封顶 `1000`） | `1000.00` | `5283` / `5338` | `5286` / `5348` | **`1000.00`** | `满分封顶` |
+| **预计综合总分（Rank）** | **`2698.30`** | — | — | **`2826.34`** | **`+128.04`** |
 
-### 6.2 可复现开发环境与离线构建
+### 6.2 阶段性能演进验证（完整提交链实测对照）
 
-本项目完全适配官方评测容器 `docker.educg.net/cg/os-contest:20250624`，断网离线执行 `make -j8 all` 约 2 秒即可生成根目录双架构 ELF64 内核 `kernel-rv`（`2.1 MiB`）与 `kernel-la`（`2.3 MiB`）：
+| 演进里程碑（Git Commit） | 核心技术增量 | 6 项性能小计 | 相对目标 | LTP 计分子项（musl / glibc 双端合计） | 预计综合总分 |
+| --- | --- | ---: | ---: | :---: | ---: |
+| `8c8bd2a`（首轮六大技法） | TCG 隔离 + 容错 uaccess + ASID + RO 缓存 + LIFO + 直达 EXT4 + PM QoS C0 | `704.11` | `+99.81` | `9,541` / `9,622`（局部接近封顶） | `2798.11` |
+| `409d0d4`（LTP 封顶 + SoftMMU 纠偏） | 活性感知看门狗 + LA64 `invtlb 0x5`/`tlbrd` + 32 页预缺页 + 64 KiB DMA + 2 MiB 步幅 | `722.55` | `+118.25` | `10,542` / `10,702`（双端稳封顶） | `2816.55` |
+| **`5e10c68`（云端差距全面重构）** | **叶子汇编快路径 + 双级位图/512 桶 WQ/24 ms 切片/`NO_HZ_FULL` + 单趟 CoW + 混合 Halt-Poll + 监听让渡** | **`732.34`** | **`+128.04`** | **`10,569` / `10,686`（`25,993` TPASS）** | **`2826.34`** |
+
+### 6.3 可复现开发环境与离线构建
+
+本项目完全适配官方评测容器 `docker.educg.net/cg/os-contest:20250624`，断网离线执行 `make -j8 all` 约 2 秒即可零警告生成根目录双架构 ELF64 内核 `kernel-rv`（`2.3 MiB`）与 `kernel-la`（`2.5 MiB`）：
 
 - **编译工具链**：`riscv64-linux-gnu-gcc 11.4.0`（或 13.3.0）、`loongarch64-linux-gnu-gcc 13.2.0`、GNU Make、GNU Binutils
 - **运行平台**：QEMU 9.2.1（`qemu-system-riscv64`、`qemu-system-loongarch64`）
