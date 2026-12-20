@@ -255,11 +255,10 @@ bool arch_irq_enabled(void) {
 }
 
 void arch_user_access_begin(void) {
-    asm volatile("csrs sstatus, %0" :: "r"(1ULL << 18)); /* SUM = 1 */
+    /* Persistent sstatus.SUM=1 is enabled at boot and preserved across traps */
 }
 
 void arch_user_access_end(void) {
-    asm volatile("csrc sstatus, %0" :: "r"(1ULL << 18)); /* SUM = 0 */
 }
 
 void arch_shutdown(void) {
@@ -313,6 +312,12 @@ void arch_tlb_flush_mm_va(paddr_t root_pa, vaddr_t va) {
             asm volatile("sfence.vma %0, %1" :: "r"(va), "r"((uint64_t)a) : "memory");
         }
     }
+}
+
+void arch_tlb_update_va(paddr_t root_pa, vaddr_t va, pte_t even_pte, pte_t odd_pte) {
+    (void)even_pte;
+    (void)odd_pte;
+    arch_tlb_flush_mm_va(root_pa, va);
 }
 
 void arch_icache_flush(void) {
@@ -518,7 +523,7 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
     if (end <= va) return;
 
     uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
-    vaddr_t flush_vas[32];
+    vaddr_t only_va = 0;
     size_t unmapped = 0;
 
     while (va < end) {
@@ -547,9 +552,7 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
                 paddr_t pa = ((e0 >> 10) & 0xFFFFFFFFFFFULL) << 12;
                 pt0[i0] = 0;
                 pmm_ref_dec(pa);
-                if (unmapped < 32) {
-                    flush_vas[unmapped] = va;
-                }
+                if (unmapped == 0) only_va = va;
                 unmapped++;
             }
             i0++;
@@ -558,12 +561,12 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
     }
 
     if (unmapped == 0) return;
-    if (unmapped > 32) {
-        arch_tlb_flush_mm(root_pa);
+    if (unmapped == 1) {
+        arch_tlb_flush_mm_va(root_pa, only_va);
     } else {
-        for (size_t i = 0; i < unmapped; i++) {
-            arch_tlb_flush_mm_va(root_pa, flush_vas[i]);
-        }
+        /* QEMU RISC-V executes full SoftMMU tlb_flush on every sfence.vma;
+         * batching multi-page unmaps into one flush avoids N full TLB flushes. */
+        arch_tlb_flush_mm(root_pa);
     }
 }
 
@@ -602,8 +605,8 @@ void arch_init_user_tf(trapframe_t *tf, vaddr_t entry, vaddr_t user_sp, vaddr_t 
     tf->sepc = entry;
     tf->regs[2] = user_sp;
     tf->kernel_sp = kernel_sp;
-    /* SPP=0 (U-mode), SPIE=1 (bit 5), FS=Off (lazy FPU restore on first FP op) */
-    tf->sstatus = (1ULL << 5);
+    /* SPP=0 (U-mode), SPIE=1 (bit 5), SUM=1 (bit 18), FS=Off (lazy FPU restore) */
+    tf->sstatus = (1ULL << 5) | (1ULL << 18);
 }
 
 /* ==================== Trap Dispatch ==================== */
@@ -669,7 +672,6 @@ void rv_trap_handler(trapframe_t *tf) {
         }
         if (!from_user && saved_fixup != 0 && tf->stval < USER_VA_MAX) {
             tf->sepc = saved_fixup;
-            tf->sstatus &= ~(1ULL << 18); /* Clear SUM */
             return;
         }
         if (from_user && g_current) {
@@ -687,7 +689,6 @@ void rv_trap_handler(trapframe_t *tf) {
     if (!from_user && (code == 5 || code == 7) && g_uaccess_fixup_pc != 0 && tf->stval < USER_VA_MAX) {
         tf->sepc = g_uaccess_fixup_pc;
         g_uaccess_fixup_pc = 0;
-        tf->sstatus &= ~(1ULL << 18);
         return;
     }
 

@@ -149,6 +149,7 @@ void     arch_tlb_flush_all(void);
 void     arch_tlb_flush_va(vaddr_t va);
 void     arch_tlb_flush_mm(paddr_t root_pa);
 void     arch_tlb_flush_mm_va(paddr_t root_pa, vaddr_t va);
+void     arch_tlb_update_va(paddr_t root_pa, vaddr_t va, pte_t even_pte, pte_t odd_pte);
 void     arch_icache_flush(void);
 
 int      arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags);

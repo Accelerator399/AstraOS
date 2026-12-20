@@ -23,6 +23,7 @@ typedef struct vfs_mount {
     int      mount_id;
     int      loop_idx;
     uint64_t flags;
+    size_t   target_len;
     char     source[MAX_PATH];
     char     target[MAX_PATH];
     char     fstype[32];
@@ -31,14 +32,62 @@ typedef struct vfs_mount {
 
 static vfs_mount_t mounts[MAX_MOUNTS];
 static int g_next_mount_id = 1;
+static int g_max_mount_idx = -1;
 static uint32_t g_mount_gen = 1;
+
+/* Direct-mapped weak-pointer positive dcache for canonical EXT4/tmpfs paths */
+#define VFS_DCACHE_SIZE     128
+#define VFS_DCACHE_PATH_MAX 128
+
+typedef struct vfs_dcache_entry {
+    uint32_t gen;
+    uint32_t hash;
+    uint16_t path_len;
+    uint64_t mflags;
+    vnode_t *vn;
+    char     path[VFS_DCACHE_PATH_MAX];
+} vfs_dcache_entry_t;
+
+static vfs_dcache_entry_t g_dcache[VFS_DCACHE_SIZE];
+static uint32_t g_dcache_gen = 1;
+
+void vfs_dcache_invalidate(void) {
+    if (++g_dcache_gen == 0) {
+        memset(g_dcache, 0, sizeof(g_dcache));
+        g_dcache_gen = 1;
+    }
+}
+
+static inline uint32_t vfs_dcache_hash(const char *s, size_t len) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+static void vfs_recalc_max_mount(void) {
+    int mx = -1;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (mounts[i].used) mx = i;
+    }
+    g_max_mount_idx = mx;
+}
 
 static inline void vfs_bump_mount_gen(void) {
     if (++g_mount_gen == 0) g_mount_gen = 1;
+    vfs_dcache_invalidate();
+}
+
+uint32_t vfs_mount_gen(void) {
+    return g_mount_gen;
 }
 
 void vfs_init(void) {
     memset(mounts, 0, sizeof(mounts));
+    g_max_mount_idx = -1;
+    vfs_dcache_invalidate();
 }
 
 void vnode_ref(vnode_t *vn) {
@@ -48,16 +97,17 @@ void vnode_ref(vnode_t *vn) {
 void vnode_unref(vnode_t *vn) {
     if (!vn) return;
     if (vn->refcount > 0 && --vn->refcount == 0) {
+        if (vnode_is_ext4(vn) || vnode_is_tmpfs(vn)) {
+            vfs_dcache_invalidate();
+        }
         if (vn->ops && vn->ops->release) {
             vn->ops->release(vn);
         }
     }
 }
 
-int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz) {
-    if (!path || !out || out_sz < 2) return -EINVAL;
-    if (path[0] == '\0') return -ENOENT;
-
+static __attribute__((noinline)) int vfs_normalize_path_slow(const char *cwd, const char *path,
+                                                             char *out, size_t out_sz) {
     char combined[MAX_PATH * 2];
     if (path[0] == '/') {
         strncpy(combined, path, sizeof(combined) - 1);
@@ -113,6 +163,89 @@ int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_
     return 0;
 }
 
+static inline bool vfs_is_dot_seg(const char *s) {
+    if (s[0] != '.') return false;
+    if (s[1] == '\0' || s[1] == '/') return true;
+    return (s[1] == '.' && (s[2] == '\0' || s[2] == '/'));
+}
+
+static inline bool vfs_scan_clean_abs(const char *s, size_t max_len, size_t *out_len, int *out_segs) {
+    if (s[0] != '/') return false;
+    if (s[1] == '\0') {
+        *out_len = 1;
+        *out_segs = 0;
+        return true;
+    }
+    int segs = 0;
+    size_t i = 0;
+    while (s[i] != '\0') {
+        if (i >= max_len) return false;
+        if (s[i] == '/') {
+            char nx = s[i + 1];
+            if (nx == '\0' || nx == '/' || vfs_is_dot_seg(s + i + 1)) return false;
+            if (++segs >= 128) return false;
+        }
+        i++;
+    }
+    *out_len = i;
+    *out_segs = segs;
+    return true;
+}
+
+static inline bool vfs_scan_clean_rel(const char *s, size_t max_len, size_t *out_len, int *out_segs) {
+    if (s[0] == '\0' || s[0] == '/' || vfs_is_dot_seg(s)) return false;
+    int segs = 1;
+    size_t i = 0;
+    while (s[i] != '\0') {
+        if (i >= max_len) return false;
+        if (s[i] == '/') {
+            char nx = s[i + 1];
+            if (nx == '\0' || nx == '/' || vfs_is_dot_seg(s + i + 1)) return false;
+            if (++segs >= 128) return false;
+        }
+        i++;
+    }
+    *out_len = i;
+    *out_segs = segs;
+    return true;
+}
+
+int vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz) {
+    if (!path || !out || out_sz < 2) return -EINVAL;
+    if (path[0] == '\0') return -ENOENT;
+
+    if (path[0] == '/') {
+        size_t plen = 0;
+        int psegs = 0;
+        if (vfs_scan_clean_abs(path, out_sz - 1, &plen, &psegs)) {
+            memcpy(out, path, plen + 1);
+            return 0;
+        }
+        return vfs_normalize_path_slow(cwd, path, out, out_sz);
+    }
+
+    const char *base = (cwd && cwd[0]) ? cwd : "/";
+    size_t blen = 0, plen = 0;
+    int bsegs = 0, psegs = 0;
+    if (vfs_scan_clean_abs(base, out_sz - 1, &blen, &bsegs) &&
+        vfs_scan_clean_rel(path, out_sz - 1, &plen, &psegs) &&
+        bsegs + psegs < 128) {
+        if (blen == 1) {
+            if (1 + plen < out_sz) {
+                out[0] = '/';
+                memcpy(out + 1, path, plen + 1);
+                return 0;
+            }
+        } else if (blen + 1 + plen < out_sz) {
+            memcpy(out, base, blen);
+            out[blen] = '/';
+            memcpy(out + blen + 1, path, plen + 1);
+            return 0;
+        }
+    }
+    return vfs_normalize_path_slow(cwd, path, out, out_sz);
+}
+
 int vfs_mount_ex(const char *source, const char *target, const char *fstype,
                  uint64_t flags, int loop_idx, vnode_t *root_vn) {
     if (!target || !root_vn) return -EINVAL;
@@ -154,10 +287,12 @@ int vfs_mount_ex(const char *source, const char *target, const char *fstype,
             strncpy(mounts[i].source, (source && source[0]) ? source : (fstype ? fstype : "none"),
                     sizeof(mounts[i].source) - 1);
             strncpy(mounts[i].target, norm, sizeof(mounts[i].target) - 1);
+            mounts[i].target_len = strlen(mounts[i].target);
             strncpy(mounts[i].fstype, fstype ? fstype : "unknown", sizeof(mounts[i].fstype) - 1);
             mounts[i].root = root_vn;
             vnode_ref(root_vn);
             if (loop_idx >= 0) loop_set_mounted(loop_idx, true);
+            if (i > g_max_mount_idx) g_max_mount_idx = i;
             vfs_bump_mount_gen();
             return 0;
         }
@@ -237,10 +372,12 @@ int vfs_move_mount(const char *src_target, const char *dst_target) {
             memcpy(updated, dnorm, dlen);
             memcpy(updated + dlen, mounts[i].target + slen, tail_len + 1);
             strcpy(mounts[i].target, updated);
+            mounts[i].target_len = dlen + tail_len;
         }
     }
     strncpy(mounts[src_idx].target, dnorm, sizeof(mounts[src_idx].target) - 1);
     mounts[src_idx].target[sizeof(mounts[src_idx].target) - 1] = '\0';
+    mounts[src_idx].target_len = strlen(mounts[src_idx].target);
     mounts[src_idx].expire_mark = false;
     vfs_bump_mount_gen();
     return 0;
@@ -293,6 +430,7 @@ int vfs_umount_ex(const char *target, int flags) {
             if (flags & MNT_EXPIRE) {
                 if (!mounts[i].expire_mark) {
                     mounts[i].expire_mark = true;
+                    vfs_dcache_invalidate();
                     return -EAGAIN;
                 }
             }
@@ -303,8 +441,10 @@ int vfs_umount_ex(const char *target, int flags) {
             vnode_unref(mounts[i].root);
             mounts[i].root = NULL;
             mounts[i].used = false;
+            mounts[i].target_len = 0;
             mounts[i].expire_mark = false;
             mounts[i].loop_idx = -1;
+            vfs_recalc_max_mount();
             if (lidx >= 0) loop_on_umount(lidx);
             vfs_bump_mount_gen();
             return 0;
@@ -330,10 +470,12 @@ void vfs_umount_dynamic_all(void) {
             vnode_unref(mounts[i].root);
             mounts[i].root = NULL;
             mounts[i].used = false;
+            mounts[i].target_len = 0;
             mounts[i].loop_idx = -1;
             if (lidx >= 0) loop_on_umount(lidx);
         }
     }
+    vfs_recalc_max_mount();
     vfs_bump_mount_gen();
 }
 
@@ -396,24 +538,74 @@ bool vfs_is_mounted_path(const char *path) {
     return false;
 }
 
+int vfs_path_mount_info(const char *path, char *target_out, size_t target_sz,
+                        char *fstype_out, size_t fstype_sz, uint64_t *flags_out) {
+    if (!path || !path[0]) return -EINVAL;
+    char norm[MAX_PATH];
+    if (vfs_normalize_path("/", path, norm, sizeof(norm)) < 0) return -EINVAL;
+    const char *rel = NULL;
+    vfs_mount_t *m = find_best_mount(norm, &rel);
+    if (!m) return -EINVAL;
+    if (target_out && target_sz > 0) {
+        strncpy(target_out, m->target, target_sz - 1);
+        target_out[target_sz - 1] = '\0';
+    }
+    if (fstype_out && fstype_sz > 0) {
+        strncpy(fstype_out, m->fstype, fstype_sz - 1);
+        fstype_out[fstype_sz - 1] = '\0';
+    }
+    if (flags_out) *flags_out = m->flags;
+    return 0;
+}
+
+int vfs_mount_setattr(const char *target, uint64_t clr_ms, uint64_t set_ms, bool recursive) {
+    if (!target || !target[0]) return -EINVAL;
+    char norm[MAX_PATH];
+    if (vfs_normalize_path("/", target, norm, sizeof(norm)) < 0) return -EINVAL;
+    const char *rel = NULL;
+    vfs_mount_t *base = find_best_mount(norm, &rel);
+    if (!base) return -EINVAL;
+    char mtarget[MAX_PATH];
+    strncpy(mtarget, base->target, sizeof(mtarget) - 1);
+    mtarget[sizeof(mtarget) - 1] = '\0';
+
+    size_t ml = strlen(mtarget);
+    bool updated = false;
+    for (int i = 0; i < MAX_MOUNTS; i++) {
+        if (!mounts[i].used) continue;
+        bool match = (strcmp(mounts[i].target, mtarget) == 0);
+        if (!match && recursive) {
+            if (ml == 1 && mtarget[0] == '/') match = true;
+            else if (strncmp(mounts[i].target, mtarget, ml) == 0 && mounts[i].target[ml] == '/') match = true;
+        }
+        if (match) {
+            uint64_t nf = (mounts[i].flags & ~clr_ms) | set_ms;
+            mounts[i].flags = nf;
+            updated = true;
+        }
+    }
+    if (!updated) return -EINVAL;
+    vfs_bump_mount_gen();
+    return 0;
+}
+
 static vfs_mount_t *find_best_mount(const char *norm_path, const char **rel_out) {
     vfs_mount_t *best = NULL;
     size_t best_len = 0;
 
-    for (int i = 0; i < MAX_MOUNTS; i++) {
+    for (int i = 0; i <= g_max_mount_idx; i++) {
         if (!mounts[i].used) continue;
-        size_t mlen = strlen(mounts[i].target);
+        size_t mlen = mounts[i].target_len;
         if (mlen == 1 && mounts[i].target[0] == '/') {
             if (!best || best_len < 1) {
                 best = &mounts[i];
                 best_len = 1;
             }
-        } else if (strncmp(norm_path, mounts[i].target, mlen) == 0 &&
+        } else if (mlen > best_len &&
+                   strncmp(norm_path, mounts[i].target, mlen) == 0 &&
                    (norm_path[mlen] == '\0' || norm_path[mlen] == '/')) {
-            if (mlen > best_len) {
-                best = &mounts[i];
-                best_len = mlen;
-            }
+            best = &mounts[i];
+            best_len = mlen;
         }
     }
     if (!best) return NULL;
@@ -451,29 +643,54 @@ int vfs_check_perm(vnode_t *vn, int want_rwx, bool use_real_id) {
 
 static int vfs_lookup_path_internal(const char *cwd, const char *path, bool follow_last,
                                     bool touch_expire, bool use_real_id,
-                                    vnode_t **out_vn, char *resolved_path) {
+                                    vnode_t **out_vn, char *resolved_path, uint64_t *out_mflags) {
     if (!path || path[0] == '\0') return -ENOENT;
 
     char work_cwd[MAX_PATH];
     char work_path[MAX_PATH * 2];
     strncpy(work_cwd, (cwd && cwd[0]) ? cwd : "/", sizeof(work_cwd) - 1);
     work_cwd[sizeof(work_cwd) - 1] = '\0';
-    if (strlen(path) >= sizeof(work_path)) return -ENAMETOOLONG;
-    strcpy(work_path, path);
+    size_t init_plen = strlen(path);
+    if (init_plen >= sizeof(work_path)) return -ENAMETOOLONG;
+    memcpy(work_path, path, init_plen + 1);
 
     char norm[MAX_PATH];
     char cur_path[MAX_PATH];
     char name[MAX_NAME + 1];
     char linkbuf[MAX_PATH];
 
+    proc_t *curp = proc_current();
+    bool is_root_uid = (!curp || (use_real_id ? curp->uid : curp->fsuid) == 0);
+
     int symlinks = 0;
     for (;;) {
-        size_t wlen = strlen(work_path);
+        size_t wlen = (symlinks == 0) ? init_plen : strlen(work_path);
         bool trailing_slash = (wlen > 0 && work_path[wlen - 1] == '/');
         bool eff_follow = follow_last || trailing_slash;
 
         int rc = vfs_normalize_path(work_cwd, work_path, norm, sizeof(norm));
         if (rc < 0) return rc;
+
+        size_t nlen = 0;
+        uint32_t dhash = 0;
+        if (symlinks == 0 && !trailing_slash) {
+            nlen = strlen(norm);
+            if (nlen < VFS_DCACHE_PATH_MAX) {
+                dhash = vfs_dcache_hash(norm, nlen);
+                if (is_root_uid) {
+                    vfs_dcache_entry_t *de = &g_dcache[dhash & (VFS_DCACHE_SIZE - 1)];
+                    if (de->gen == g_dcache_gen && de->hash == dhash &&
+                        de->path_len == (uint16_t)nlen &&
+                        memcmp(de->path, norm, nlen) == 0) {
+                        vnode_ref(de->vn);
+                        if (resolved_path) memcpy(resolved_path, norm, nlen + 1);
+                        if (out_mflags) *out_mflags = de->mflags;
+                        *out_vn = de->vn;
+                        return 0;
+                    }
+                }
+            }
+        }
 
         const char *rel = NULL;
         vfs_mount_t *mnt = find_best_mount(norm, &rel);
@@ -484,7 +701,7 @@ static int vfs_lookup_path_internal(const char *cwd, const char *path, bool foll
 
         vnode_t *cur = mnt->root;
         vnode_ref(cur);
-        strcpy(cur_path, mnt->target);
+        memcpy(cur_path, mnt->target, mnt->target_len + 1);
 
         bool followed = false;
         const char *p = rel;
@@ -577,7 +794,20 @@ static int vfs_lookup_path_internal(const char *cwd, const char *path, bool foll
             vnode_unref(cur);
             return -ENOTDIR;
         }
+        if (symlinks == 0 && !trailing_slash && !S_ISLNK(cur->mode) &&
+            !mnt->expire_mark && nlen > 0 && nlen < VFS_DCACHE_PATH_MAX &&
+            (vnode_is_ext4(cur) || vnode_is_tmpfs(cur)) &&
+            strcmp(cur_path, norm) == 0) {
+            vfs_dcache_entry_t *de = &g_dcache[dhash & (VFS_DCACHE_SIZE - 1)];
+            de->gen      = g_dcache_gen;
+            de->hash     = dhash;
+            de->path_len = (uint16_t)nlen;
+            de->mflags   = mnt->flags;
+            de->vn       = cur;
+            memcpy(de->path, norm, nlen + 1);
+        }
         if (resolved_path) strcpy(resolved_path, cur_path);
+        if (out_mflags) *out_mflags = mnt->flags;
         *out_vn = cur;
         return 0;
     }
@@ -585,17 +815,22 @@ static int vfs_lookup_path_internal(const char *cwd, const char *path, bool foll
 
 int vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
                     vnode_t **out_vn, char *resolved_path) {
-    return vfs_lookup_path_internal(cwd, path, follow_last, true, false, out_vn, resolved_path);
+    return vfs_lookup_path_internal(cwd, path, follow_last, true, false, out_vn, resolved_path, NULL);
+}
+
+int vfs_lookup_path_mflags(const char *cwd, const char *path, bool follow_last,
+                           vnode_t **out_vn, char *resolved_path, uint64_t *out_mflags) {
+    return vfs_lookup_path_internal(cwd, path, follow_last, true, false, out_vn, resolved_path, out_mflags);
 }
 
 int vfs_lookup_path_ex(const char *cwd, const char *path, bool follow_last,
                        bool use_real_id, vnode_t **out_vn, char *resolved_path) {
-    return vfs_lookup_path_internal(cwd, path, follow_last, true, use_real_id, out_vn, resolved_path);
+    return vfs_lookup_path_internal(cwd, path, follow_last, true, use_real_id, out_vn, resolved_path, NULL);
 }
 
 int vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last,
                              vnode_t **out_vn, char *resolved_path) {
-    return vfs_lookup_path_internal(cwd, path, follow_last, false, false, out_vn, resolved_path);
+    return vfs_lookup_path_internal(cwd, path, follow_last, false, false, out_vn, resolved_path, NULL);
 }
 
 int vfs_lookup_parent(const char *cwd, const char *path,
@@ -723,7 +958,7 @@ uint32_t pipe_poll_mask(file_t *f) {
         if (p->writers == 0) m |= 0x0010U; /* POLLHUP */
     } else {
         if (p->readers == 0) m |= 0x0008U | 0x0004U; /* POLLERR | POLLOUT */
-        else if (p->count < p->cap) m |= 0x0004U; /* POLLOUT */
+        else if (p->cap - p->count >= PAGE_SIZE || p->count == 0) m |= 0x0004U; /* POLLOUT */
     }
     return m;
 }
@@ -771,17 +1006,11 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
     }
 
     size_t n = MIN(len, p->count);
-    proc_t *cur = proc_current();
-    if (!cur || !cur->mm) return -EFAULT;
-    if (mm_ensure_user_writable(cur->mm, ubuf, n) < 0) return -EFAULT;
-
     size_t first = MIN(n, p->cap - p->head);
-    arch_user_access_begin();
-    memcpy((void *)ubuf, p->data + p->head, first);
+    if (copy_to_user(ubuf, p->data + p->head, first) < 0) return -EFAULT;
     if (n > first) {
-        memcpy((void *)(ubuf + first), p->data, n - first);
+        if (copy_to_user(ubuf + first, p->data, n - first) < 0) return -EFAULT;
     }
-    arch_user_access_end();
 
     p->count -= n;
     if (p->count == 0) {
@@ -887,16 +1116,15 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
         }
         size_t space = p->cap - p->count;
         size_t chunk = MIN(len - written, space);
-        if (mm_ensure_user_readable(cur->mm, ubuf + written, chunk) < 0) {
+        size_t first = MIN(chunk, p->cap - p->tail);
+        if (copy_from_user(p->data + p->tail, ubuf + written, first) < 0) {
             return written > 0 ? (ssize_t)written : -EFAULT;
         }
-        size_t first = MIN(chunk, p->cap - p->tail);
-        arch_user_access_begin();
-        memcpy(p->data + p->tail, (const void *)(ubuf + written), first);
         if (chunk > first) {
-            memcpy(p->data, (const void *)(ubuf + written + first), chunk - first);
+            if (copy_from_user(p->data, ubuf + written + first, chunk - first) < 0) {
+                return written > 0 ? (ssize_t)written : -EFAULT;
+            }
         }
-        arch_user_access_end();
         p->tail = (p->tail + chunk) % p->cap;
         p->count += chunk;
         written += chunk;
@@ -953,6 +1181,10 @@ void file_unref(file_t *f) {
             if (f->inotify) { inotify_close(f->inotify); f->inotify = NULL; }
         } else if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
             if (f->pty) pty_close(f);
+        } else if (f->type == FILE_TYPE_FSCTX) {
+            if (f->fsctx) { fsctx_close(f->fsctx); f->fsctx = NULL; }
+        } else if (f->type == FILE_TYPE_MOUNTFD) {
+            if (f->mountfd) { mountfd_close(f->mountfd); f->mountfd = NULL; }
         } else if (f->type == FILE_TYPE_PIDFD) {
             /* nothing extra to free */
         } else if (f->vn) {
@@ -998,7 +1230,8 @@ ssize_t file_read(file_t *f, void *buf, size_t len) {
     if (f->type == FILE_TYPE_PTY_MASTER || f->type == FILE_TYPE_PTY_SLAVE) {
         return pty_read(f, buf, len);
     }
-    if (f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD) {
+    if (f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD ||
+        f->type == FILE_TYPE_FSCTX || f->type == FILE_TYPE_MOUNTFD) {
         return -EINVAL;
     }
     if (!f->vn || !f->vn->ops || !f->vn->ops->read) return -EINVAL;
@@ -1016,7 +1249,7 @@ ssize_t file_read(file_t *f, void *buf, size_t len) {
         }
         if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
             if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
-                f->vn->atime = (int64_t)arch_rtc_epoch_sec();
+                f->vn->atime = clock_realtime_sec();
             }
         }
     }
@@ -1044,7 +1277,8 @@ ssize_t file_write(file_t *f, const void *buf, size_t len) {
     }
     if (f->type == FILE_TYPE_TIMERFD || f->type == FILE_TYPE_SIGNALFD ||
         f->type == FILE_TYPE_EPOLL || f->type == FILE_TYPE_PIDFD ||
-        f->type == FILE_TYPE_MQUEUE || f->type == FILE_TYPE_INOTIFY) {
+        f->type == FILE_TYPE_MQUEUE || f->type == FILE_TYPE_INOTIFY ||
+        f->type == FILE_TYPE_FSCTX || f->type == FILE_TYPE_MOUNTFD) {
         return -EINVAL;
     }
     if (!f->vn || !f->vn->ops || !f->vn->ops->write) return -EINVAL;
@@ -1094,7 +1328,7 @@ ssize_t file_ext4_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         }
         if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
             if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
-                f->vn->atime = (int64_t)arch_rtc_epoch_sec();
+                f->vn->atime = clock_realtime_sec();
             }
         }
     }
@@ -1115,6 +1349,52 @@ ssize_t file_ext4_write_user(file_t *f, vaddr_t ubuf, size_t len) {
     }
     off_t woff = f->offset;
     ssize_t n = ext4_write_user(f->vn, ubuf, len, woff);
+    if (n > 0) {
+        f->offset += n;
+        if (__builtin_expect(g_inotify_active > 0, 0)) {
+            inotify_emit_path(f->path, f->vn, IN_MODIFY);
+        }
+    }
+    return n;
+}
+
+ssize_t file_tmpfs_read_user(file_t *f, vaddr_t ubuf, size_t len) {
+    if (!f || !f->vn) return -EBADF;
+    if (S_ISDIR(f->vn->mode)) return -EISDIR;
+    if (__builtin_expect(f->vn->shared_map_pages > 0, 0)) mm_sync_vnode(f->vn);
+    ssize_t n = tmpfs_read_user(f->vn, ubuf, len, f->offset);
+    if (n >= 0 && len > 0) {
+        uint64_t mf = 0;
+        if (f->path[0]) {
+            if (__builtin_expect(f->mount_gen != g_mount_gen, 0)) {
+                f->mount_flags = vfs_path_mount_flags(f->path);
+                f->mount_gen = g_mount_gen;
+            }
+            mf = f->mount_flags;
+        }
+        if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
+            if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
+                f->vn->atime = clock_realtime_sec();
+            }
+        }
+    }
+    if (n > 0) {
+        f->offset += n;
+        if (__builtin_expect(g_inotify_active > 0, 0)) {
+            inotify_emit_path(f->path, f->vn, IN_ACCESS);
+        }
+    }
+    return n;
+}
+
+ssize_t file_tmpfs_write_user(file_t *f, vaddr_t ubuf, size_t len) {
+    if (!f || !f->vn) return -EBADF;
+    if (S_ISDIR(f->vn->mode)) return -EISDIR;
+    if (f->flags & O_APPEND) {
+        f->offset = f->vn->size;
+    }
+    off_t woff = f->offset;
+    ssize_t n = tmpfs_write_user(f->vn, ubuf, len, woff);
     if (n > 0) {
         f->offset += n;
         if (__builtin_expect(g_inotify_active > 0, 0)) {

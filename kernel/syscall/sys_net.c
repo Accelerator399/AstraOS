@@ -2023,14 +2023,23 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             deadline = arch_time_ns() + dt;
         }
         if (vlen > 1024) vlen = 1024;
+        if (vlen > 0 && !a1) {
+            f->sock->rcvtimeo_ns = saved_to;
+            return -EFAULT;
+        }
         uint32_t recvd = 0;
         for (uint32_t i = 0; i < vlen; i++) {
             uint32_t cur_flags = flags;
             if (recvd > 0 && (flags & MSG_WAITFORONE)) cur_flags |= MSG_DONTWAIT;
             if (has_to) {
                 uint64_t now = arch_time_ns();
-                if (now >= deadline) break;
-                f->sock->rcvtimeo_ns = deadline - now;
+                if (now >= deadline) {
+                    if (i > 0) break;
+                    cur_flags |= MSG_DONTWAIT;
+                    f->sock->rcvtimeo_ns = 0;
+                } else {
+                    f->sock->rcvtimeo_ns = deadline - now;
+                }
             }
             vaddr_t entry = a1 + (vaddr_t)i * sizeof(struct linux_mmsghdr);
             ssize_t r = do_recvmsg_one(f->sock, entry, cur_flags);

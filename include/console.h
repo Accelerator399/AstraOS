@@ -3,9 +3,10 @@
 
 #include "types.h"
 
-void   console_init(void);
-void   console_putc(char c);
-void   console_write(const char *s, size_t len);
+void     console_init(void);
+void     console_putc(char c);
+void     console_write(const char *s, size_t len);
+uint64_t console_user_bytes(void);
 int    kprintf(const char *fmt, ...);
 int    ksnprintf(char *buf, size_t size, const char *fmt, ...);
 void   kpanic(const char *fmt, ...) __attribute__((noreturn));

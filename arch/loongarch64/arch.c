@@ -324,14 +324,23 @@ void arch_shutdown(void) {
 
 /* ==================== 3-Level PGDL Page Table HAL ==================== */
 
+static inline uint64_t la_pte_to_tlbelo(pte_t pte) {
+    /* LA64 TLBELO: [63:61]=RPLV/NX/NR, [47:12]=PPN (PA[47:12]), [6:0]=G/MAT/PLV/D/V */
+    return pte & 0xE000FFFFFFFFF07FULL;
+}
+
 void arch_tlb_flush_all(void) {
     asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
 }
 
 void arch_tlb_flush_va(vaddr_t va) {
-    /* invtlb op 0x5: invalidate matching current ASID and VA */
-    uint64_t a = la_cur_asid;
-    asm volatile("invtlb 0x5, %0, %1" :: "r"(a), "r"(va) : "memory");
+    /*
+     * QEMU 9.2.1 LoongArch64 invalidate_tlb() passes cpu_mmu_index() (0 in PLV0)
+     * as the idxmap bitmask to tlb_flush_range_by_mmuidx(), flushing zero
+     * SoftMMU mmuidxs on tlbwr. Always use invtlb 0x5 for invalidations of
+     * previously-valid mappings so QEMU SoftMMU is reliably flushed.
+     */
+    asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)la_cur_asid), "r"(va) : "memory");
 }
 
 void arch_tlb_flush_mm(paddr_t root_pa) {
@@ -355,6 +364,36 @@ void arch_tlb_flush_mm_va(paddr_t root_pa, vaddr_t va) {
     if (a != 0) {
         asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)a), "r"(va) : "memory");
     }
+}
+
+void arch_tlb_update_va(paddr_t root_pa, vaddr_t va, pte_t even_pte, pte_t odd_pte) {
+    if (root_pa != current_pgdl) {
+        arch_tlb_flush_mm_va(root_pa, va);
+        return;
+    }
+    CSR_WRITE(0x11, va & ~0x1FFFULL); /* CSR_TLBEHI */
+    asm volatile("tlbsrch" ::: "memory");
+    uint64_t idx = CSR_READ(0x10);    /* CSR_TLBIDX */
+    if (idx & (1ULL << 31)) return;   /* NE=1: not in TLB */
+    asm volatile("tlbrd" ::: "memory");
+    uint64_t old_lo = (va & 0x1000ULL) ? CSR_READ(0x13) : CSR_READ(0x12);
+    if (old_lo & LA_PTE_V) {
+        /*
+         * Previously valid entry (CoW / permission update): QEMU 9.2.1 tlbwr
+         * does not flush user SoftMMU (idxmap=0 bug), so fall back to invtlb 0x5.
+         */
+        asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)la_cur_asid), "r"(va) : "memory");
+        return;
+    }
+    /*
+     * Demand-load fault (old_lo.V == 0): SoftMMU has no cached translation for
+     * va (and buddy half is unchanged or also previously invalid), so O(1)
+     * in-place tlbwr safely updates STLB with zero SoftMMU flush!
+     */
+    CSR_WRITE(0x12, la_pte_to_tlbelo(even_pte)); /* CSR_TLBELO0 */
+    CSR_WRITE(0x13, la_pte_to_tlbelo(odd_pte));  /* CSR_TLBELO1 */
+    CSR_WRITE(0x10, (idx & 0xFFFFULL) | (12ULL << 24)); /* PS=12, NE=0 -> E=1 */
+    asm volatile("tlbwr" ::: "memory");
 }
 
 void arch_icache_flush(void) {
@@ -543,7 +582,7 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
     if (end <= va) return;
 
     uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
-    vaddr_t flush_vas[32];
+    vaddr_t only_va = 0;
     size_t unmapped = 0;
 
     while (va < end) {
@@ -572,9 +611,7 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
                 paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
                 pt0[i0] = 0;
                 pmm_ref_dec(pa);
-                if (unmapped < 32) {
-                    flush_vas[unmapped] = va;
-                }
+                if (unmapped == 0) only_va = va;
                 unmapped++;
             }
             i0++;
@@ -583,12 +620,11 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
     }
 
     if (unmapped == 0) return;
-    if (unmapped > 32) {
-        arch_tlb_flush_mm(root_pa);
+    if (unmapped == 1) {
+        arch_tlb_flush_mm_va(root_pa, only_va);
     } else {
-        for (size_t i = 0; i < unmapped; i++) {
-            arch_tlb_flush_mm_va(root_pa, flush_vas[i]);
-        }
+        /* Single ASID flush avoids repeated QEMU SoftMMU flushes on multi-page unmap */
+        arch_tlb_flush_mm(root_pa);
     }
 }
 

@@ -236,16 +236,25 @@
 #define SYS_statx           291
 #define SYS_rseq            293
 #define SYS_pidfd_send_signal 424
+#define SYS_open_tree       428
+#define SYS_move_mount      429
+#define SYS_fsopen          430
+#define SYS_fsconfig        431
+#define SYS_fsmount         432
+#define SYS_fspick          433
 #define SYS_pidfd_open      434
 #define SYS_clone3          435
 #define SYS_close_range     436
 #define SYS_pidfd_getfd     438
 #define SYS_faccessat2      439
 #define SYS_epoll_pwait2    441
+#define SYS_mount_setattr   442
 
 void syscall_dispatch(trapframe_t *tf);
 uint64_t clock_realtime_ns(void);
+int64_t  clock_realtime_sec(void);
 void     clock_realtime_adjust_ns(int64_t delta_ns);
+void     clock_reset_realtime(void);
 
 /* Subsystem syscall handlers */
 int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,

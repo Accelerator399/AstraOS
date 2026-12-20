@@ -160,6 +160,7 @@ typedef struct proc {
     uint64_t     cap_effective;
     uint64_t     cap_permitted;
     uint64_t     cap_inheritable;
+    uint64_t     cap_bset;
     uint64_t     proc_gen;
     bool         has_ctty;
     bool         has_execed;

@@ -32,6 +32,7 @@ bcache_buf_t *bcache_get_overwrite(blk_dev_t *dev, uint64_t block_no);
 void          bcache_discard(blk_dev_t *dev, uint64_t block_no);
 void          bcache_mark_dirty(bcache_buf_t *buf);
 void          bcache_put(bcache_buf_t *buf);
+void          bcache_flush_range(blk_dev_t *dev, uint64_t pblk0, uint32_t count);
 void          bcache_sync_all(void);
 void          bcache_set_prefetch(bool enable);
 

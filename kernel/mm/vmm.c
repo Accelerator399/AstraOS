@@ -685,7 +685,7 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
 
         v->prot = prot;
         uint32_t new_flags = prot_to_pte_flags(prot);
-        vaddr_t flush_vas[32];
+        vaddr_t only_va = 0;
         size_t flushed = 0;
         for (vaddr_t va = arch_mmu_next_mapped(mm->pgtbl_pa, v->start, v->end);
              va < v->end;
@@ -704,20 +704,21 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
                 if ((prot & VMA_PROT_WRITE) && v->vn && g_shared_file_pages_cnt > 0) {
                     off_t foff = v->file_off + (off_t)(va - v->start);
                     shared_file_page_t *ent = shared_file_page_find(v->vn->dev, v->vn->ino, foff);
-                    if (ent && ent->pa == pa) ent->writable = true;
+                    if (ent && ent->pa == pa) {
+                        ent->writable = true;
+                        mm_invalidate_vnode_range(v->vn, foff, PAGE_SIZE);
+                    }
                 }
             }
             if (f & PTE_FLAG_X) pmm_mark_exec(pa);
             *pte = arch_make_pte(pa, f);
-            if (flushed < 32) flush_vas[flushed] = va;
+            if (flushed == 0) only_va = va;
             flushed++;
         }
-        if (flushed > 32) {
+        if (flushed == 1) {
+            arch_tlb_flush_mm_va(mm->pgtbl_pa, only_va);
+        } else if (flushed > 1) {
             arch_tlb_flush_mm(mm->pgtbl_pa);
-        } else {
-            for (size_t i = 0; i < flushed; i++) {
-                arch_tlb_flush_mm_va(mm->pgtbl_pa, flush_vas[i]);
-            }
         }
     }
     return 0;
@@ -862,6 +863,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
     if (!pte) return -ENOMEM;
 
     if (arch_pte_is_valid(*pte)) {
+        pte_t *pair = (pte_t *)((uintptr_t)pte & ~15ULL);
         uint32_t flags = arch_pte_to_flags(*pte);
         if (is_write && (flags & PTE_FLAG_COW)) {
             g_stats.cow_faults++;
@@ -871,7 +873,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             if (pmm_ref_get(old_pa) == 1) {
                 /* Single-owner fast path: upgrade in place without copying! */
                 *pte = arch_make_pte(old_pa, new_flags);
-                arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
+                arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
                 g_stats.cow_fast_upgrades++;
                 return 0;
             }
@@ -881,21 +883,23 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             memcpy(pa_to_va(new_pa), pa_to_va(old_pa), PAGE_SIZE);
             *pte = arch_make_pte(new_pa, new_flags);
             pmm_ref_dec(old_pa);
-            arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
+            arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
             g_stats.cow_page_copies++;
             return 0;
         }
         /* Spurious TLB stale fault */
-        arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
+        arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
         return 0;
     }
 
     /* Demand paging: direct tmpfs MAP_SHARED / shared file cache / RO page cache / fresh frame */
     paddr_t pa = 0;
     bool used_ro_cache = false;
-    bool need_icache = (vma->prot & VMA_PROT_EXEC) != 0;
+    bool want_exec = (vma->prot & VMA_PROT_EXEC) != 0;
+    bool need_icache = want_exec;
     bool is_shared_file = ((vma->flags & VMA_MAP_SHARED) != 0 && vma->vn &&
                            S_ISREG(vma->vn->mode) && vma->vn->ino != 0);
+    bool shared_ext4_ro = false;
     off_t foff = vma->vn ? (vma->file_off + (off_t)(page_va - vma->start)) : 0;
 
     if (is_shared_file && vnode_is_tmpfs(vma->vn) &&
@@ -908,7 +912,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
         pa = tmpfs_get_backing_page(vma->vn, (uint64_t)foff >> PAGE_SHIFT, true);
         if (!pa) return -ENOMEM;
         pmm_ref_inc(pa);
-        if (vma->prot & VMA_PROT_EXEC) pmm_mark_exec(pa);
+        if (want_exec) pmm_mark_exec(pa);
         g_stats.file_mmap_faults++;
     } else if (is_shared_file) {
         shared_file_page_t *ent = shared_file_page_find(vma->vn->dev, vma->vn->ino, foff);
@@ -916,8 +920,11 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             pa = ent->pa;
             pmm_ref_inc(pa);
             ent->refs++;
-            if ((vma->prot & VMA_PROT_WRITE) || is_write) ent->writable = true;
-            if (vma->prot & VMA_PROT_EXEC) pmm_mark_exec(pa);
+            if ((vma->prot & VMA_PROT_WRITE) || is_write) {
+                ent->writable = true;
+                mm_invalidate_vnode_range(vma->vn, foff, PAGE_SIZE);
+            }
+            if (want_exec) pmm_mark_exec(pa);
             g_stats.file_mmap_faults++;
         }
     }
@@ -933,22 +940,37 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                     max_bytes = MIN(PAGE_SIZE, vma->file_size - vma_off);
                 }
             }
-            bool want_exec = (vma->prot & VMA_PROT_EXEC) != 0;
-            bool can_ro_cache = (!is_shared_file &&
-                                 !(vma->prot & VMA_PROT_WRITE) &&
+            bool can_ro_cache = (!(vma->prot & VMA_PROT_WRITE) && !is_write &&
                                  S_ISREG(vma->vn->mode) && vma->vn->ino != 0 &&
                                  max_bytes == PAGE_SIZE &&
                                  foff >= 0 && ((foff & (PAGE_SIZE - 1)) == 0) &&
                                  (vma->vn->dev == 1 ||
-                                  (vnode_is_tmpfs(vma->vn) && !vma->vn->tmpfs_shared_mapped)));
+                                  (!is_shared_file && vnode_is_tmpfs(vma->vn) &&
+                                   !vma->vn->tmpfs_shared_mapped)));
+            if (can_ro_cache && !is_shared_file && vma->vn->shared_map_pages > 0 &&
+                shared_file_page_find(vma->vn->dev, vma->vn->ino, foff) != NULL) {
+                can_ro_cache = false;
+            }
             if (can_ro_cache) {
                 bool was_exec = false;
-                pa = ro_cache_lookup(vma->vn, foff, want_exec, &was_exec);
-                if (pa) {
-                    pmm_ref_inc(pa);
-                    used_ro_cache = true;
-                    if (was_exec) need_icache = false;
-                    g_stats.file_mmap_faults++;
+                paddr_t cand = ro_cache_lookup(vma->vn, foff, want_exec, &was_exec);
+                if (cand) {
+                    if (!is_shared_file) {
+                        pa = cand;
+                        pmm_ref_inc(pa);
+                        used_ro_cache = true;
+                        if (was_exec) need_icache = false;
+                        g_stats.file_mmap_faults++;
+                    } else if (pmm_ref_get(cand) == 1) {
+                        /* Clean unaliased EXT4 page in RO cache: reuse zero-copy for MAP_SHARED|PROT_READ */
+                        pa = cand;
+                        pmm_ref_inc(pa);
+                        shared_file_page_add(vma->vn, foff, pa, false);
+                        used_ro_cache = true;
+                        shared_ext4_ro = true;
+                        if (was_exec) need_icache = false;
+                        g_stats.file_mmap_faults++;
+                    }
                 }
             }
             if (!pa) {
@@ -964,8 +986,16 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                     memset((uint8_t *)kva + (size_t)got, 0, PAGE_SIZE - (size_t)got);
                 }
                 if (is_shared_file) {
-                    shared_file_page_add(vma->vn, foff, pa,
-                                         ((vma->prot & VMA_PROT_WRITE) != 0) || is_write);
+                    bool wr = ((vma->prot & VMA_PROT_WRITE) != 0) || is_write;
+                    if (wr) {
+                        mm_invalidate_vnode_range(vma->vn, foff, PAGE_SIZE);
+                    }
+                    shared_file_page_add(vma->vn, foff, pa, wr);
+                    if (can_ro_cache && !wr) {
+                        ro_cache_insert(vma->vn, foff, pa, want_exec);
+                        used_ro_cache = true;
+                        shared_ext4_ro = true;
+                    }
                 } else if (can_ro_cache) {
                     ro_cache_insert(vma->vn, foff, pa, want_exec);
                     used_ro_cache = true;
@@ -973,7 +1003,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                 g_stats.file_mmap_faults++;
             }
         } else {
-            pa = (vma->prot & VMA_PROT_EXEC) ? pmm_alloc_exec_page() : pmm_alloc_page();
+            pa = want_exec ? pmm_alloc_exec_page() : pmm_alloc_page();
             if (!pa) return -ENOMEM;
             memset(pa_to_va(pa), 0, PAGE_SIZE);
             g_stats.demand_zero_faults++;
@@ -981,37 +1011,89 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
     }
 
     uint32_t flags = prot_to_pte_flags(vma->prot);
-    if (used_ro_cache) flags |= PTE_FLAG_COW;
+    if (used_ro_cache && !is_shared_file) flags |= PTE_FLAG_COW;
     if (vma->flags & VMA_MAP_SHARED) flags |= PTE_FLAG_SHARED;
     *pte = arch_make_pte(pa, flags);
-    if (arch_tlb_caches_invalid_pte()) {
-        arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
-    }
-    /* Sequential demand-zero fault-ahead for private writable non-exec anon VMAs */
-    if (!vma->vn && !(vma->flags & VMA_MAP_SHARED) &&
-        (vma->prot & VMA_PROT_WRITE) && !(vma->prot & VMA_PROT_EXEC)) {
-        size_t i0 = (size_t)((page_va >> PAGE_SHIFT) & 0x1FFULL);
-        if (i0 >= 2 && page_va >= vma->start + 2 * PAGE_SIZE &&
-            arch_pte_is_valid(pte[-1]) && arch_pte_is_valid(pte[-2]) &&
+
+    size_t i0 = (size_t)((page_va >> PAGE_SHIFT) & 0x1FFULL);
+    size_t filled = 0;
+    bool seq_trigger = (i0 >= 2 && page_va >= vma->start + 2 * PAGE_SIZE &&
+                        arch_pte_is_valid(pte[-1]) && arch_pte_is_valid(pte[-2]));
+    if (seq_trigger) {
+        size_t max_extra = 15;
+        if (i0 >= 16 && page_va >= vma->start + 16 * PAGE_SIZE &&
+            arch_pte_is_valid(pte[-8]) && arch_pte_is_valid(pte[-16])) {
+            max_extra = 31;
+        }
+        size_t l0_rem = 511 - i0;
+        size_t vma_rem = (size_t)((vma->end - page_va) >> PAGE_SHIFT);
+        if (vma_rem > 0) vma_rem--;
+        size_t extra = max_extra;
+        if (extra > l0_rem) extra = l0_rem;
+        if (extra > vma_rem) extra = vma_rem;
+
+        if (!vma->vn && !(vma->flags & VMA_MAP_SHARED) &&
+            (vma->prot & VMA_PROT_WRITE) && !want_exec &&
             pmm_free_pages_count() > 8192) {
-            size_t max_extra = 15;
-            if (i0 >= 16 && page_va >= vma->start + 16 * PAGE_SIZE &&
-                arch_pte_is_valid(pte[-8]) && arch_pte_is_valid(pte[-16])) {
-                max_extra = 31;
-            }
-            size_t l0_rem = 511 - i0;
-            size_t vma_rem = (size_t)((vma->end - page_va) >> PAGE_SHIFT);
-            if (vma_rem > 0) vma_rem--;
-            size_t extra = max_extra;
-            if (extra > l0_rem) extra = l0_rem;
-            if (extra > vma_rem) extra = vma_rem;
+            /* Sequential demand-zero fault-ahead for private writable non-exec anon VMAs */
             for (size_t k = 1; k <= extra; k++) {
                 if (arch_pte_is_valid(pte[k])) break;
                 paddr_t pa_k = pmm_alloc_page();
                 if (!pa_k) break;
                 memset(pa_to_va(pa_k), 0, PAGE_SIZE);
                 pte[k] = arch_make_pte(pa_k, flags);
+                filled = k;
             }
+        } else if (is_shared_file && vma->vn && vnode_is_tmpfs(vma->vn)) {
+            /* Resident fault-ahead for tmpfs MAP_SHARED */
+            for (size_t k = 1; k <= extra; k++) {
+                if (arch_pte_is_valid(pte[k])) break;
+                off_t foff_k = foff + (off_t)(k << PAGE_SHIFT);
+                if (foff_k < 0 || foff_k >= vma->vn->size) break;
+                paddr_t pa_k = tmpfs_get_backing_page(vma->vn, (uint64_t)foff_k >> PAGE_SHIFT, false);
+                if (!pa_k) break;
+                pmm_ref_inc(pa_k);
+                if (want_exec) pmm_mark_exec(pa_k);
+                pte[k] = arch_make_pte(pa_k, flags);
+                filled = k;
+            }
+        } else if (used_ro_cache && vma->vn) {
+            /* Resident fault-ahead for RO-cached MAP_PRIVATE or clean EXT4 MAP_SHARED|PROT_READ */
+            size_t vma_off_base = (size_t)(page_va - vma->start);
+            for (size_t k = 1; k <= extra; k++) {
+                if (arch_pte_is_valid(pte[k])) break;
+                size_t vma_off_k = vma_off_base + (k << PAGE_SHIFT);
+                if (vma->file_size > 0 && vma_off_k + PAGE_SIZE > vma->file_size) break;
+                off_t foff_k = foff + (off_t)(k << PAGE_SHIFT);
+                if (foff_k + (off_t)PAGE_SIZE > vma->vn->size) break;
+                if (vma->vn->shared_map_pages > 0 &&
+                    shared_file_page_find(vma->vn->dev, vma->vn->ino, foff_k) != NULL) {
+                    break;
+                }
+                bool was_exec_k = false;
+                paddr_t pa_k = ro_cache_lookup(vma->vn, foff_k, want_exec, &was_exec_k);
+                if (!pa_k) break;
+                if (shared_ext4_ro) {
+                    if (pmm_ref_get(pa_k) != 1) break;
+                    pmm_ref_inc(pa_k);
+                    shared_file_page_add(vma->vn, foff_k, pa_k, false);
+                } else {
+                    pmm_ref_inc(pa_k);
+                }
+                if (want_exec && !was_exec_k) need_icache = true;
+                pte[k] = arch_make_pte(pa_k, flags);
+                filled = k;
+            }
+        }
+    }
+
+    if (arch_tlb_caches_invalid_pte()) {
+        pte_t *pair = (pte_t *)((uintptr_t)pte & ~15ULL);
+        arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
+        if (filled > 0 && ((i0 + filled) & 1) == 0 && (i0 + filled + 1) < 512 &&
+            arch_pte_is_valid(pte[filled + 1])) {
+            arch_tlb_update_va(mm->pgtbl_pa, page_va + (filled << PAGE_SHIFT),
+                               pte[filled], pte[filled + 1]);
         }
     }
     if (need_icache) {

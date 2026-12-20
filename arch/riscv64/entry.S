@@ -100,8 +100,8 @@ _start_high:
     /* Clear sscratch (0 means currently in kernel mode) */
     csrw    sscratch, zero
 
-    /* Enable FPU in sstatus (FS = Initial = 1 << 13) */
-    li      t0, (1 << 13)
+    /* Enable FPU (FS = Initial = 1 << 13) and persistent SUM (1 << 18) in sstatus */
+    li      t0, (1 << 13) | (1 << 18)
     csrs    sstatus, t0
 
     /* Call C entry kmain(hartid, fdt_pa) */
@@ -377,8 +377,6 @@ arch_uaccess_copy:
     la      t0, .L_uac_fault
     la      t1, g_uaccess_fixup_pc
     sd      t0, 0(t1)
-    li      t0, (1 << 18)
-    csrs    sstatus, t0
 
     li      t2, 32
     bltu    a2, t2, .L_uac_small
@@ -543,8 +541,6 @@ arch_uaccess_copy:
 
 .L_uac_ok:
     sd      zero, 0(t1)
-    li      t0, (1 << 18)
-    csrc    sstatus, t0
 .L_uac_zero:
     li      a0, 0
     ret
@@ -552,8 +548,6 @@ arch_uaccess_copy:
 .L_uac_fault:
     la      t1, g_uaccess_fixup_pc
     sd      zero, 0(t1)
-    li      t0, (1 << 18)
-    csrc    sstatus, t0
     li      a0, -14
     ret
 
@@ -569,8 +563,6 @@ arch_uaccess_strncpy:
     la      t0, .L_uas_fault
     la      t1, g_uaccess_fixup_pc
     sd      t0, 0(t1)
-    li      t0, (1 << 18)
-    csrs    sstatus, t0
     li      a3, 0
 .L_uas_loop:
     lbu     t2, 0(a1)
@@ -581,21 +573,15 @@ arch_uaccess_strncpy:
     addi    a3, a3, 1
     bltu    a3, a2, .L_uas_loop
     sd      zero, 0(t1)
-    li      t0, (1 << 18)
-    csrc    sstatus, t0
 .L_uas_full:
     li      a0, -1
     ret
 .L_uas_nul:
     sd      zero, 0(t1)
-    li      t0, (1 << 18)
-    csrc    sstatus, t0
     mv      a0, a3
     ret
 .L_uas_fault:
     la      t1, g_uaccess_fixup_pc
     sd      zero, 0(t1)
-    li      t0, (1 << 18)
-    csrc    sstatus, t0
     li      a0, -14
     ret

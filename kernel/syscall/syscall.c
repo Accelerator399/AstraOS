@@ -38,7 +38,37 @@ void syscall_dispatch(trapframe_t *tf) {
     bool handled = false;
     int64_t ret = 0;
 
-    ret = sys_fs_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    /* Fast-route high-frequency proc/signal/time/futex syscalls directly to
+     * sys_proc_dispatch without falling through FS/MM/IPC switch tables. */
+    switch (nr) {
+    case SYS_getppid:
+    case SYS_getpid:
+    case SYS_gettid:
+    case SYS_getuid:
+    case SYS_geteuid:
+    case SYS_getgid:
+    case SYS_getegid:
+    case SYS_rt_sigaction:
+    case SYS_rt_sigprocmask:
+    case SYS_rt_sigreturn:
+    case SYS_kill:
+    case SYS_tkill:
+    case SYS_tgkill:
+    case SYS_clock_gettime:
+    case SYS_gettimeofday:
+    case SYS_futex:
+    case SYS_sched_yield:
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep:
+        ret = sys_proc_dispatch(tf, nr, a0, a1, a2, a3, a4, a5, &handled);
+        break;
+    default:
+        break;
+    }
+
+    if (!handled) {
+        ret = sys_fs_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
     if (!handled) {
         ret = sys_mm_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
     }

@@ -1,6 +1,7 @@
 #include "fs.h"
 #include "mm.h"
 #include "proc.h"
+#include "syscall.h"
 #include "arch.h"
 #include "string.h"
 #include "errno.h"
@@ -152,7 +153,7 @@ static vnode_t *tmpfs_new_node_dev(mode_t mode, vnode_t *parent, dev_t dev) {
     vn->uid = cur ? cur->fsuid : 0;
     vn->gid = cur ? cur->fsgid : 0;
     vn->dev = parent ? parent->dev : dev;
-    vn->atime = vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+    vn->atime = vn->mtime = vn->ctime = clock_realtime_sec();
     vn->refcount = 1;
     vn->ops = &tmpfs_ops;
     vn->fs_data = tn;
@@ -205,7 +206,7 @@ static ssize_t tmpfs_write(vnode_t *vn, const void *buf, size_t len, off_t off) 
         }
         memcpy(tn->inline_buf + off, buf, len);
         if ((int64_t)end > vn->size) vn->size = (int64_t)end;
-        vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+        vn->mtime = vn->ctime = clock_realtime_sec();
         mm_invalidate_vnode_range(vn, off, len);
         return (ssize_t)len;
     }
@@ -238,9 +239,103 @@ static ssize_t tmpfs_write(vnode_t *vn, const void *buf, size_t len, off_t off) 
     }
 
     if ((int64_t)end > vn->size) vn->size = (int64_t)end;
-    vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+    vn->mtime = vn->ctime = clock_realtime_sec();
     mm_invalidate_vnode_range(vn, off, len);
     return (ssize_t)len;
+}
+
+static const uint8_t g_tmpfs_zero_page[PAGE_SIZE];
+
+ssize_t tmpfs_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
+    tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
+    if (off < 0 || off >= vn->size) return 0;
+    size_t n = MIN(len, (size_t)(vn->size - off));
+    if (n == 0) return 0;
+
+    if (!tn->uses_pages) {
+        if (copy_to_user(ubuf, tn->inline_buf + off, n) < 0) return -EFAULT;
+        return (ssize_t)n;
+    }
+
+    size_t done = 0;
+    while (done < n) {
+        uint64_t pos = (uint64_t)off + done;
+        uint64_t pgoff = pos >> 12;
+        size_t in_pg = (size_t)(pos & 4095ULL);
+        size_t chunk = MIN(n - done, PAGE_SIZE - in_pg);
+        paddr_t pa = tmpfs_get_page(tn, pgoff, false);
+        const void *src = pa ? (const void *)((const uint8_t *)pa_to_va(pa) + in_pg)
+                             : (const void *)g_tmpfs_zero_page;
+        if (copy_to_user(ubuf + done, src, chunk) < 0) {
+            return done > 0 ? (ssize_t)done : -EFAULT;
+        }
+        done += chunk;
+    }
+    return (ssize_t)done;
+}
+
+ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
+    tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
+    if (off < 0) return -EINVAL;
+    uint64_t end = (uint64_t)off + (uint64_t)len;
+    if (end > TMPFS_MAX_SIZE) return -EFBIG;
+    if (len == 0) return 0;
+
+    if (!tn->uses_pages && end <= TMPFS_INLINE_MAX) {
+        uint8_t tmp[TMPFS_INLINE_MAX];
+        if (copy_from_user(tmp, ubuf, len) < 0) return -EFAULT;
+        if ((uint64_t)off > (uint64_t)vn->size) {
+            memset(tn->inline_buf + vn->size, 0, (size_t)((uint64_t)off - (uint64_t)vn->size));
+        }
+        memcpy(tn->inline_buf + off, tmp, len);
+        if ((int64_t)end > vn->size) vn->size = (int64_t)end;
+        vn->mtime = vn->ctime = clock_realtime_sec();
+        mm_invalidate_vnode_range(vn, off, len);
+        return (ssize_t)len;
+    }
+
+    if (!tn->uses_pages) {
+        int rc = tmpfs_promote_to_pages(vn);
+        if (rc < 0) return rc;
+    }
+
+    size_t done = 0;
+    int err = 0;
+    while (done < len) {
+        uint64_t pos = (uint64_t)off + done;
+        uint64_t pgoff = pos >> 12;
+        size_t in_pg = (size_t)(pos & 4095ULL);
+        size_t chunk = MIN(len - done, PAGE_SIZE - in_pg);
+
+        paddr_t pa = tmpfs_get_page(tn, pgoff, false);
+        bool newly_alloc = false;
+        if (!pa) {
+            pa = tmpfs_get_page(tn, pgoff, true);
+            if (!pa) {
+                err = -ENOSPC;
+                break;
+            }
+            newly_alloc = true;
+        }
+        uint8_t *dst = (uint8_t *)pa_to_va(pa) + in_pg;
+        if (copy_from_user(dst, ubuf + done, chunk) < 0) {
+            if (newly_alloc) tmpfs_free_page(tn, pgoff);
+            err = -EFAULT;
+            break;
+        }
+        if (newly_alloc && buf_is_all_zero(dst, chunk)) {
+            tmpfs_free_page(tn, pgoff);
+        }
+        done += chunk;
+    }
+
+    if (done > 0) {
+        if (off + (off_t)done > vn->size) vn->size = off + (off_t)done;
+        vn->mtime = vn->ctime = clock_realtime_sec();
+        mm_invalidate_vnode_range(vn, off, done);
+        return (ssize_t)done;
+    }
+    return err;
 }
 
 static int tmpfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
@@ -278,6 +373,7 @@ static int tmpfs_create(vnode_t *dir, const char *name, mode_t mode, vnode_t **o
     if (!vn) return -ENOMEM;
     int rc = tmpfs_add_child(dir, name, vn);
     if (rc < 0) { vnode_unref(vn); return rc; }
+    vfs_dcache_invalidate();
     *out = vn;
     return 0;
 }
@@ -288,6 +384,7 @@ static int tmpfs_mkdir(vnode_t *dir, const char *name, mode_t mode, vnode_t **ou
     int rc = tmpfs_add_child(dir, name, vn);
     if (rc < 0) { vnode_unref(vn); return rc; }
     dir->nlink++;
+    vfs_dcache_invalidate();
     *out = vn;
     return 0;
 }
@@ -313,6 +410,7 @@ static int tmpfs_unlink(vnode_t *dir, const char *name, bool is_dir) {
             }
             vnode_unref(de->vn);
             kfree(de);
+            vfs_dcache_invalidate();
             return 0;
         }
         pp = &de->next;
@@ -322,7 +420,10 @@ static int tmpfs_unlink(vnode_t *dir, const char *name, bool is_dir) {
 
 static int tmpfs_link(vnode_t *dir, const char *name, vnode_t *target) {
     int rc = tmpfs_add_child(dir, name, target);
-    if (rc == 0) target->nlink++;
+    if (rc == 0) {
+        target->nlink++;
+        vfs_dcache_invalidate();
+    }
     return rc;
 }
 
@@ -332,6 +433,7 @@ static int tmpfs_symlink(vnode_t *dir, const char *name, const char *target) {
     tmpfs_write(vn, target, strlen(target), 0);
     int rc = tmpfs_add_child(dir, name, vn);
     vnode_unref(vn);
+    if (rc == 0) vfs_dcache_invalidate();
     return rc;
 }
 
@@ -392,6 +494,7 @@ static int tmpfs_rename(vnode_t *old_dir, const char *old_name,
         new_dir->nlink++;
     }
     vnode_unref(src);
+    vfs_dcache_invalidate();
     return 0;
 }
 
@@ -445,6 +548,7 @@ static int tmpfs_rename_exchange(vnode_t *old_dir, const char *old_name,
             old_dir->nlink++;
         }
     }
+    vfs_dcache_invalidate();
     return 0;
 }
 
@@ -493,7 +597,7 @@ static int tmpfs_truncate(vnode_t *vn, off_t new_size) {
                 memset(tn->inline_buf + vn->size, 0, (size_t)(new_size - vn->size));
             }
             vn->size = new_size;
-            vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+            vn->mtime = vn->ctime = clock_realtime_sec();
             mm_invalidate_vnode_cache(vn);
             return 0;
         }
@@ -529,7 +633,7 @@ static int tmpfs_truncate(vnode_t *vn, off_t new_size) {
         }
     }
     vn->size = new_size;
-    vn->mtime = vn->ctime = (int64_t)arch_rtc_epoch_sec();
+    vn->mtime = vn->ctime = clock_realtime_sec();
     mm_invalidate_vnode_cache(vn);
     return 0;
 }

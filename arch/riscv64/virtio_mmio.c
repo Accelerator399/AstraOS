@@ -114,9 +114,9 @@ static int virtio_mmio_rw(blk_dev_t *dev, uint64_t lba, uint32_t count, void *bu
     virtio_mmio_blk_t *vb = (virtio_mmio_blk_t *)dev->priv;
     uint8_t *ptr = (uint8_t *)buf;
 
-    /* Transfer up to 8 sectors (4 KiB) per DMA request using bounce buffer */
+    /* Transfer up to 128 sectors (64 KiB) per DMA request using bounce buffer */
     while (count > 0) {
-        uint32_t chunk = (count > 8) ? 8 : count;
+        uint32_t chunk = (count > 128) ? 128 : count;
         uint32_t bytes = chunk * BLK_SECTOR_SIZE;
 
         if (write) {
@@ -213,7 +213,7 @@ int arch_blk_init(void) {
         memset(pa_to_va(qpa), 0, 2 * PAGE_SIZE);
 
         paddr_t aux_pa = pmm_alloc_page();
-        paddr_t dma_pa = pmm_alloc_page();
+        paddr_t dma_pa = pmm_alloc_pages(16);
         if (!aux_pa || !dma_pa) return -1;
         memset(pa_to_va(aux_pa), 0, PAGE_SIZE);
 

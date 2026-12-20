@@ -61,6 +61,7 @@ enum proc_kind {
     PROC_PID_FDINFO_FILE,
     PROC_PID_NS_DIR,
     PROC_PID_NS_LINK,
+    PROC_PID_TASK_DIR,
 };
 
 #define PROC_ENCODE(k, pid, arg) \
@@ -135,6 +136,13 @@ static vnode_t *proc_make_vnode_ex(enum proc_kind k, pid_t pid, uint32_t arg, mo
     vn->mode = mode;
     vn->nlink = S_ISDIR(mode) ? 2 : 1;
     vn->dev = 3;
+    if (pid > 0) {
+        proc_t *t = proc_find(pid);
+        if (t) {
+            vn->uid = t->euid;
+            vn->gid = t->egid;
+        }
+    }
     vn->refcount = 1;
     vn->ops = &procfs_ops;
     vn->fs_data = PROC_ENCODE(k, pid, arg);
@@ -760,6 +768,21 @@ static int procfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
         if (strcmp(name, "fd") == 0)            { *out = proc_make_vnode_ex(PROC_PID_FD_DIR, pid, 0, S_IFDIR | 0500, base_ino + 11); return 0; }
         if (strcmp(name, "fdinfo") == 0)        { *out = proc_make_vnode_ex(PROC_PID_FDINFO_DIR, pid, 0, S_IFDIR | 0500, base_ino + 13); return 0; }
         if (strcmp(name, "ns") == 0)            { *out = proc_make_vnode_ex(PROC_PID_NS_DIR, pid, 0, S_IFDIR | 0511, base_ino + 14); return 0; }
+        if (strcmp(name, "task") == 0)          { *out = proc_make_vnode_ex(PROC_PID_TASK_DIR, pid, 0, S_IFDIR | 0555, base_ino + 15); return 0; }
+        return -ENOENT;
+    }
+
+    if (k == PROC_PID_TASK_DIR) {
+        proc_t *t = proc_resolve_target(dir);
+        if (!t) return -ENOENT;
+        uint32_t tid = 0;
+        if (parse_uint_str(name, &tid) && tid > 0) {
+            proc_t *th = proc_find((pid_t)tid);
+            if (!th || th->tgid != t->tgid) return -ENOENT;
+            *out = proc_make_vnode_ex(PROC_PID_DIR, (pid_t)tid, 0, S_IFDIR | 0555,
+                                      0x100000ULL + (ino_t)th->proc_gen);
+            return *out ? 0 : -ENOMEM;
+        }
         return -ENOENT;
     }
 
@@ -887,6 +910,26 @@ static int procfs_readdir(vnode_t *dir, off_t *off, char *name_out, size_t name_
         return 1;
     }
 
+    if (k == PROC_PID_TASK_DIR) {
+        proc_t *t = proc_resolve_target(dir);
+        if (!t) return 0;
+        if (idx == 0) { strncpy(name_out, ".", name_max); *ino_out = dir->ino; *type_out = DT_DIR; *off = 1; return 1; }
+        if (idx == 1) { strncpy(name_out, "..", name_max); *ino_out = dir->ino - 15; *type_out = DT_DIR; *off = 2; return 1; }
+        size_t pi = idx - 2;
+        while (pi < MAX_PROCS) {
+            if (g_procs[pi].state != PROC_UNUSED && g_procs[pi].state != PROC_ZOMBIE &&
+                g_procs[pi].pid > 0 && g_procs[pi].tgid == t->tgid) {
+                ksnprintf(name_out, name_max, "%d", g_procs[pi].pid);
+                *ino_out = 0x100000ULL + (ino_t)g_procs[pi].proc_gen;
+                *type_out = DT_DIR;
+                *off = (off_t)(pi + 3);
+                return 1;
+            }
+            pi++;
+        }
+        return 0;
+    }
+
     if (k == PROC_PID_FD_DIR || k == PROC_PID_FDINFO_DIR) {
         proc_t *t = proc_resolve_target(dir);
         if (!t || !t->fdt) return 0;
@@ -915,6 +958,8 @@ static int procfs_stat(vnode_t *vn, struct kstat *st) {
     st->st_ino = vn->ino;
     st->st_mode = vn->mode;
     st->st_nlink = vn->nlink;
+    st->st_uid = vn->uid;
+    st->st_gid = vn->gid;
     st->st_blksize = 4096;
     return 0;
 }

@@ -53,6 +53,7 @@ static size_t        protected_limit = 0;
 static lru_list_t    tier_list[2]; /* 0 = probation, 1 = protected */
 static bool          prefetch_enabled = true;
 static bcache_buf_t *last_hit_buf = NULL;
+static uint8_t      *g_stage_buf = NULL; /* 64 KiB contiguous DMA staging buffer */
 
 /* Sequential stream detector */
 static blk_dev_t *last_miss_dev = NULL;
@@ -142,6 +143,26 @@ static void demote_if_needed(void) {
     }
 }
 
+static inline void bcache_touch_lru(bcache_buf_t *b) {
+    if (b->tier == 0) {
+        if (b->access_cnt >= 2) {
+            lru_remove(b);
+            lru_push_head(b, 1);
+            demote_if_needed();
+        } else if (tier_list[0].head != b) {
+            lru_remove(b);
+            lru_push_head(b, 0);
+        }
+    } else {
+        if (tier_list[1].count >= protected_limit &&
+            (b->access_cnt & 7U) == 0 &&
+            tier_list[1].head != b) {
+            lru_remove(b);
+            lru_push_head(b, 1);
+        }
+    }
+}
+
 static bcache_buf_t *evict_victim(void) {
     /* Prefer evicting unpinned tail from Probation (tier 0) first, then Protected (tier 1) */
     for (int t = 0; t < 2; t++) {
@@ -171,6 +192,11 @@ void bcache_init(size_t num_buffers) {
 
     buf_pool = (bcache_buf_t *)kzalloc(num_buffers * sizeof(bcache_buf_t));
     ASSERT(buf_pool != NULL);
+
+    paddr_t stage_pa = pmm_alloc_pages(16);
+    if (stage_pa) {
+        g_stage_buf = (uint8_t *)pa_to_va(stage_pa);
+    }
 
     for (size_t i = 0; i < num_buffers; i++) {
         paddr_t pa = pmm_alloc_page();
@@ -218,25 +244,14 @@ bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no) {
             g_stats.bcache_prefetch_hits++;
         }
         b->refcount++;
-        b->access_cnt++;
-        if (b->tier == 0 && b->access_cnt >= 2) {
-            lru_remove(b);
-            lru_push_head(b, 1);
-            demote_if_needed();
-        } else if (tier_list[b->tier].head != b) {
-            lru_remove(b);
-            lru_push_head(b, b->tier);
-        }
+        if (b->access_cnt < 0xFFFFFFFFU) b->access_cnt++;
+        bcache_touch_lru(b);
         return b;
     }
 
     g_stats.bcache_misses++;
-    b = bcache_load_one(dev, block_no, false);
-    if (!b) return NULL;
-    b->refcount = 1;
-    last_hit_buf = b;
 
-    /* Adaptive sequential read-ahead prefetch */
+    /* Adaptive sequential read-ahead prefetch with batched 64 KiB DMA */
     if (prefetch_enabled) {
         if (dev == last_miss_dev && block_no == last_miss_blk + 1) {
             seq_streak++;
@@ -246,18 +261,56 @@ bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no) {
         last_miss_dev = dev;
         last_miss_blk = block_no;
 
-        if (seq_streak >= 2) {
+        if (seq_streak >= 2 && g_stage_buf) {
             uint64_t max_blk = dev->capacity_sectors / (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE);
-            uint32_t ahead = (seq_streak >= 6) ? 4 : 2;
-            for (uint32_t k = 1; k <= ahead; k++) {
-                uint64_t pb = block_no + k;
-                if (pb < max_blk && !hash_lookup(dev, pb)) {
-                    bcache_load_one(dev, pb, true);
-                    g_stats.bcache_prefetch_issued++;
+            uint32_t ahead = (seq_streak >= 6) ? 15U : 3U;
+            uint32_t run = 1;
+            while (run <= ahead && block_no + run < max_blk && !hash_lookup(dev, block_no + run)) {
+                run++;
+            }
+            if (run > 1) {
+                uint64_t lba = block_no * (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE);
+                if (blk_read(dev, lba, run * (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE), g_stage_buf) == 0) {
+                    bcache_buf_t *b0 = NULL;
+                    for (uint32_t k = 0; k < run; k++) {
+                        bcache_buf_t *bk = evict_victim();
+                        memcpy(bk->data, g_stage_buf + (size_t)k * BCACHE_BLOCK_SIZE, BCACHE_BLOCK_SIZE);
+                        bk->dev = dev;
+                        bk->block_no = block_no + k;
+                        bk->valid = true;
+                        bk->dirty = false;
+                        bk->prefetched = (k > 0);
+                        bk->access_cnt = (k > 0) ? 0 : 1;
+                        bk->refcount = (k == 0) ? 1 : 0;
+                        hash_insert(bk);
+                        lru_push_head(bk, 0);
+                        if (k == 0) b0 = bk;
+                    }
+                    g_stats.bcache_prefetch_issued += (run - 1);
+                    last_miss_blk = block_no + run - 1;
+                    last_hit_buf = b0;
+                    return b0;
                 }
             }
-            last_miss_blk = block_no + ahead;
         }
+    }
+
+    b = bcache_load_one(dev, block_no, false);
+    if (!b) return NULL;
+    b->refcount = 1;
+    last_hit_buf = b;
+
+    if (prefetch_enabled && seq_streak >= 2) {
+        uint64_t max_blk = dev->capacity_sectors / (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE);
+        uint32_t ahead = (seq_streak >= 6) ? 4 : 2;
+        for (uint32_t k = 1; k <= ahead; k++) {
+            uint64_t pb = block_no + k;
+            if (pb < max_blk && !hash_lookup(dev, pb)) {
+                bcache_load_one(dev, pb, true);
+                g_stats.bcache_prefetch_issued++;
+            }
+        }
+        last_miss_blk = block_no + ahead;
     }
     return b;
 }
@@ -270,11 +323,8 @@ bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no) {
     if (b) {
         last_hit_buf = b;
         b->refcount++;
-        b->access_cnt++;
-        if (tier_list[b->tier].head != b) {
-            lru_remove(b);
-            lru_push_head(b, b->tier);
-        }
+        if (b->access_cnt < 0xFFFFFFFFU) b->access_cnt++;
+        bcache_touch_lru(b);
         memset(b->data, 0, BCACHE_BLOCK_SIZE);
         b->dirty = true;
         return b;
@@ -306,16 +356,9 @@ bcache_buf_t *bcache_get_overwrite(blk_dev_t *dev, uint64_t block_no) {
             b->prefetched = false;
         }
         b->refcount++;
-        b->access_cnt++;
+        if (b->access_cnt < 0xFFFFFFFFU) b->access_cnt++;
         b->dirty = true;
-        if (b->tier == 0 && b->access_cnt >= 2) {
-            lru_remove(b);
-            lru_push_head(b, 1);
-            demote_if_needed();
-        } else if (tier_list[b->tier].head != b) {
-            lru_remove(b);
-            lru_push_head(b, b->tier);
-        }
+        bcache_touch_lru(b);
         return b;
     }
     b = evict_victim();
@@ -358,10 +401,56 @@ void bcache_put(bcache_buf_t *buf) {
     }
 }
 
+void bcache_flush_range(blk_dev_t *dev, uint64_t pblk0, uint32_t count) {
+    if (!dev || count == 0) return;
+    uint32_t done = 0;
+    while (done < count) {
+        bcache_buf_t *b0 = hash_lookup(dev, pblk0 + done);
+        if (!b0 || !b0->dirty) {
+            done++;
+            continue;
+        }
+        bcache_buf_t *batch[16];
+        uint32_t run = 1;
+        batch[0] = b0;
+        uint32_t max_run = MIN(16U, count - done);
+        if (g_stage_buf) {
+            while (run < max_run) {
+                bcache_buf_t *bn = hash_lookup(dev, pblk0 + done + run);
+                if (!bn || !bn->dirty) break;
+                batch[run++] = bn;
+            }
+        }
+        uint64_t lba = (pblk0 + done) * (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE);
+        if (run == 1) {
+            blk_write(dev, lba, BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE, b0->data);
+            b0->dirty = false;
+            g_stats.bcache_writebacks++;
+        } else {
+            for (uint32_t k = 0; k < run; k++) {
+                memcpy(g_stage_buf + (size_t)k * BCACHE_BLOCK_SIZE,
+                       batch[k]->data, BCACHE_BLOCK_SIZE);
+            }
+            blk_write(dev, lba, run * (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE), g_stage_buf);
+            for (uint32_t k = 0; k < run; k++) {
+                batch[k]->dirty = false;
+            }
+            g_stats.bcache_writebacks += run;
+        }
+        done += run;
+    }
+}
+
 void bcache_sync_all(void) {
     for (size_t i = 0; i < pool_size; i++) {
-        if (buf_pool[i].valid && buf_pool[i].dirty) {
-            flush_buf(&buf_pool[i]);
+        bcache_buf_t *b = &buf_pool[i];
+        if (!b->valid || !b->dirty || !b->dev) continue;
+        uint64_t start = b->block_no;
+        for (uint32_t back = 0; back < 15 && start > 0; back++) {
+            bcache_buf_t *prev = hash_lookup(b->dev, start - 1);
+            if (!prev || !prev->dirty) break;
+            start--;
         }
+        bcache_flush_range(b->dev, start, 16);
     }
 }

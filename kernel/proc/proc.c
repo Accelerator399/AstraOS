@@ -176,6 +176,7 @@ proc_t *proc_alloc(void) {
             p->cap_effective   = 0x1FFFFFFFFFFULL;
             p->cap_permitted   = 0x1FFFFFFFFFFULL;
             p->cap_inheritable = 0;
+            p->cap_bset        = 0x1FFFFFFFFFFULL;
             p->tgid = p->pid;
             p->pgid = p->pid;
             p->sid  = p->pid;
@@ -515,6 +516,7 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     child->cap_effective   = parent->cap_effective;
     child->cap_permitted   = parent->cap_permitted;
     child->cap_inheritable = parent->cap_inheritable;
+    child->cap_bset        = parent->cap_bset;
     child->has_ctty        = parent->has_ctty;
     child->has_execed      = false;
     child->personality = parent->personality;
@@ -1095,12 +1097,17 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
     }
 }
 
-int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns) {
+int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64_t max_ns) {
     proc_t *cur = g_current;
     if (!cur) return -ECHILD;
-    uint64_t deadline = timeout_ns ? (arch_time_ns() + timeout_ns) : 0;
+    if (!max_ns || (idle_ns && max_ns < idle_ns)) max_ns = idle_ns;
+    uint64_t now = arch_time_ns();
+    uint64_t hard_deadline = max_ns ? (now + max_ns) : 0;
+    uint64_t last_activity = now;
+    uint64_t last_bytes    = console_user_bytes();
+
     int saved_prio = cur->sched_priority;
-    if (timeout_ns && cur->sched_priority < 100) {
+    if (max_ns && cur->sched_priority < 100) {
         cur->sched_priority = 100;
         sched_sync_proc(cur);
     }
@@ -1124,12 +1131,27 @@ int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns) {
             }
         }
         if (!has_child) { ret = -ECHILD; goto done; }
-        uint64_t rem = 0;
-        if (deadline) {
-            uint64_t now = arch_time_ns();
-            if (now >= deadline) { ret = -ETIMEDOUT; goto done; }
-            rem = deadline - now;
+
+        now = arch_time_ns();
+        uint64_t cur_bytes = console_user_bytes();
+        if (cur_bytes != last_bytes) {
+            last_bytes = cur_bytes;
+            last_activity = now;
         }
+
+        uint64_t rem = 0;
+        if (hard_deadline) {
+            if (now >= hard_deadline) { ret = -ETIMEDOUT; goto done; }
+            rem = hard_deadline - now;
+        }
+        if (idle_ns) {
+            uint64_t idle_deadline = last_activity + idle_ns;
+            if (now >= idle_deadline) { ret = -ETIMEDOUT; goto done; }
+            uint64_t idle_rem = idle_deadline - now;
+            if (rem == 0 || idle_rem < rem) rem = idle_rem;
+        }
+        /* Poll output-activity counter at most every 150ms while waiting */
+        if (idle_ns && rem > 150000000ULL) rem = 150000000ULL;
         sched_sleep(cur, rem);
     }
 done:
@@ -1138,6 +1160,10 @@ done:
         sched_sync_proc(cur);
     }
     return ret;
+}
+
+int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns) {
+    return proc_wait4_watchdog(pid, status_out, 0, timeout_ns);
 }
 
 void proc_kill_all_except(pid_t keep_pid) {
@@ -1722,6 +1748,7 @@ int64_t proc_sigreturn(trapframe_t *tf) {
     tf->kernel_sp = ksp;
     /* Restore full mcontext so handler/unwinder modifications to PC & GPRs take effect */
 #if defined(ARCH_RISCV64)
+    tf->sstatus |= (1ULL << 18); /* Keep persistent SUM=1 */
     tf->sepc = sf.uc.mc_gregs[0];
     for (int r = 1; r < 32; r++) tf->regs[r] = sf.uc.mc_gregs[r];
 #elif defined(ARCH_LOONGARCH64)

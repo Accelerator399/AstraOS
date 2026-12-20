@@ -169,7 +169,7 @@ static int virtio_pci_rw(blk_dev_t *dev, uint64_t lba, uint32_t count, void *buf
     uint8_t *ptr = (uint8_t *)buf;
 
     while (count > 0) {
-        uint32_t chunk = (count > 8) ? 8 : count;
+        uint32_t chunk = (count > 128) ? 128 : count;
         uint32_t bytes = chunk * BLK_SECTOR_SIZE;
 
         if (write) {
@@ -307,7 +307,7 @@ int arch_blk_init(void) {
         /* Allocate virtqueue & DMA buffers */
         paddr_t qpa = pmm_alloc_pages(2);
         paddr_t aux_pa = pmm_alloc_page();
-        paddr_t dma_pa = pmm_alloc_page();
+        paddr_t dma_pa = pmm_alloc_pages(16);
         if (!qpa || !aux_pa || !dma_pa) return -1;
         memset(pa_to_va(qpa), 0, 2 * PAGE_SIZE);
         memset(pa_to_va(aux_pa), 0, PAGE_SIZE);

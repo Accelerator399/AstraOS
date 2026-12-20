@@ -97,8 +97,11 @@ static bool can_signal_proc(proc_t *src, proc_t *dst, int sig) {
     return false;
 }
 
-static bool    g_rt_inited    = false;
-static int64_t g_rt_offset_ns = 0;
+static bool     g_rt_inited         = false;
+static int64_t  g_rt_offset_ns      = 0;
+static bool     g_rt_sec_valid      = false;
+static int64_t  g_rt_sec_cached     = 0;
+static uint64_t g_rt_next_sec_ticks = 0;
 
 uint64_t clock_realtime_ns(void) {
     uint64_t mono = arch_time_ns();
@@ -112,9 +115,40 @@ uint64_t clock_realtime_ns(void) {
     return (rt > 0) ? (uint64_t)rt : 0;
 }
 
+int64_t clock_realtime_sec(void) {
+    uint64_t t = arch_time_ticks();
+    if (__builtin_expect(g_rt_sec_valid && (int64_t)(g_rt_next_sec_ticks - t) > 0, 1)) {
+        return g_rt_sec_cached;
+    }
+    uint64_t rt = clock_realtime_ns();
+    int64_t sec = (int64_t)(rt / 1000000000ULL);
+    uint64_t rem_ns = 1000000000ULL - (rt % 1000000000ULL);
+    uint64_t freq = arch_time_freq();
+    if (freq > 0) {
+        uint64_t delta_ticks = (freq <= 10000000000ULL)
+                               ? ((rem_ns * freq) / 1000000000ULL)
+                               : ((rem_ns / 1000ULL) * (freq / 1000000ULL));
+        if (delta_ticks > 1) {
+            g_rt_sec_cached     = sec;
+            g_rt_next_sec_ticks = t + delta_ticks - 1;
+            g_rt_sec_valid      = true;
+            return sec;
+        }
+    }
+    g_rt_sec_valid = false;
+    return sec;
+}
+
 void clock_realtime_adjust_ns(int64_t delta_ns) {
     (void)clock_realtime_ns();
     g_rt_offset_ns += delta_ns;
+    g_rt_sec_valid = false;
+}
+
+void clock_reset_realtime(void) {
+    g_rt_inited = false;
+    g_rt_offset_ns = 0;
+    g_rt_sec_valid = false;
 }
 
 static bool clock_id_valid(int clk) {
@@ -521,6 +555,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (copy_from_user(&prio, a2, sizeof(prio)) < 0) return -EFAULT;
         if (policy == 1 /* SCHED_FIFO */ || policy == 2 /* SCHED_RR */) {
             if (prio < 1 || prio > 99) return -EINVAL;
+            if (p->euid != 0) return -EPERM;
         } else if (policy == 0 /* SCHED_OTHER */ || policy == 3 /* SCHED_BATCH */ || policy == 5 /* SCHED_IDLE */) {
             if (prio != 0) return -EINVAL;
         } else {
@@ -848,6 +883,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         uint64_t mono = arch_time_ns();
         g_rt_offset_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec - (int64_t)mono;
         g_rt_inited = true;
+        g_rt_sec_valid = false;
         return 0;
     }
 
@@ -1313,6 +1349,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             uint64_t new_inh = (uint64_t)d[0].inheritable | ((uint64_t)(d[1].inheritable & 0x1FFU) << 32);
             if ((new_prm & ~p->cap_permitted) != 0) return -EPERM;
             if ((new_eff & ~new_prm) != 0) return -EPERM;
+            if ((new_inh & ~(p->cap_inheritable | p->cap_bset)) != 0) return -EPERM;
             if (p->euid != 0 && (new_inh & ~(p->cap_inheritable | p->cap_permitted)) != 0) return -EPERM;
             p->cap_effective   = new_eff;
             p->cap_permitted   = new_prm;
@@ -1452,7 +1489,12 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         }
         case 23: /* PR_CAPBSET_READ */
             if ((int64_t)a1 < 0 || a1 > 40) return -EINVAL;
-            return 1;
+            return (p->cap_bset & (1ULL << a1)) ? 1 : 0;
+        case 24: /* PR_CAPBSET_DROP */
+            if ((int64_t)a1 < 0 || a1 > 40) return -EINVAL;
+            if (p->euid != 0 && !(p->cap_effective & (1ULL << 8))) return -EPERM;
+            p->cap_bset &= ~(1ULL << a1);
+            return 0;
         case 27: /* PR_GET_SECUREBITS */
             return 0;
         case 29: /* PR_SET_TIMERSLACK */

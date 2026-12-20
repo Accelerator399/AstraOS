@@ -207,6 +207,8 @@ typedef struct vnode {
 #define FILE_TYPE_INOTIFY  9
 #define FILE_TYPE_PTY_MASTER 10
 #define FILE_TYPE_PTY_SLAVE  11
+#define FILE_TYPE_FSCTX      12
+#define FILE_TYPE_MOUNTFD    13
 
 /* Mount flags (Linux uapi/linux/mount.h) */
 #define MS_RDONLY       1UL
@@ -245,6 +247,8 @@ typedef struct kepoll   kepoll_t;
 typedef struct kmqueue  kmqueue_t;
 typedef struct kinotify kinotify_t;
 typedef struct kpty     kpty_t;
+typedef struct kfsctx   kfsctx_t;
+typedef struct kmountfd kmountfd_t;
 
 typedef struct file {
     uint32_t    type;
@@ -261,6 +265,8 @@ typedef struct file {
     kmqueue_t  *mqueue;
     kinotify_t *inotify;
     kpty_t     *pty;
+    kfsctx_t   *fsctx;
+    kmountfd_t *mountfd;
     uint64_t    eventfd_val;
     bool        eventfd_sem;
     uint64_t    timerfd_expire_ns;
@@ -294,17 +300,24 @@ int         vfs_mount_ex(const char *source, const char *target, const char *fst
                          uint64_t flags, int loop_idx, vnode_t *root_vn);
 int         vfs_remount(const char *target, uint64_t new_flags);
 int         vfs_move_mount(const char *src_target, const char *dst_target);
+int         vfs_path_mount_info(const char *path, char *target_out, size_t target_sz,
+                                char *fstype_out, size_t fstype_sz, uint64_t *flags_out);
+int         vfs_mount_setattr(const char *target, uint64_t clr_ms, uint64_t set_ms, bool recursive);
 int         vfs_umount(const char *target);
 int         vfs_umount_ex(const char *target, int flags);
 void        vfs_mark_boot_mounts(void);
 void        vfs_umount_dynamic_all(void);
 size_t      vfs_dump_mounts(char *buf, size_t cap);
 uint64_t    vfs_path_mount_flags(const char *path);
+uint32_t    vfs_mount_gen(void);
+void        vfs_dcache_invalidate(void);
 int         vfs_path_mount_id(const char *path);
 const char *vfs_path_fstype(const char *path);
 bool        vfs_is_mounted_path(const char *path);
 int         vfs_lookup_path(const char *cwd, const char *path, bool follow_last,
                             vnode_t **out_vn, char *resolved_path);
+int         vfs_lookup_path_mflags(const char *cwd, const char *path, bool follow_last,
+                                   vnode_t **out_vn, char *resolved_path, uint64_t *out_mflags);
 int         vfs_lookup_path_ex(const char *cwd, const char *path, bool follow_last,
                                bool use_real_id, vnode_t **out_vn, char *resolved_path);
 int         vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last,
@@ -324,6 +337,8 @@ ssize_t     file_read(file_t *f, void *buf, size_t len);
 ssize_t     file_write(file_t *f, const void *buf, size_t len);
 ssize_t     file_ext4_read_user(file_t *f, vaddr_t ubuf, size_t len);
 ssize_t     file_ext4_write_user(file_t *f, vaddr_t ubuf, size_t len);
+ssize_t     file_tmpfs_read_user(file_t *f, vaddr_t ubuf, size_t len);
+ssize_t     file_tmpfs_write_user(file_t *f, vaddr_t ubuf, size_t len);
 
 fd_table_t *fd_table_create(void);
 fd_table_t *fd_table_clone(fd_table_t *src);
@@ -346,8 +361,10 @@ ssize_t     pipe_peek(file_t *f, void *buf, size_t len);
 ssize_t     pipe_read_user(file_t *f, vaddr_t ubuf, size_t len);
 ssize_t     pipe_write_user(file_t *f, vaddr_t ubuf, size_t len);
 
-/* Epoll / EventFD / TimerFD / SignalFD helpers */
+/* Epoll / EventFD / TimerFD / SignalFD / Mount API helpers */
 void        epoll_free(kepoll_t *ep);
+void        fsctx_close(kfsctx_t *ctx);
+void        mountfd_close(kmountfd_t *mf);
 ssize_t     eventfd_read(file_t *f, void *buf, size_t len);
 ssize_t     eventfd_write(file_t *f, const void *buf, size_t len);
 ssize_t     timerfd_read(file_t *f, void *buf, size_t len);
@@ -393,6 +410,8 @@ vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_root_dev(dev_t dev);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);
 bool        vnode_is_tmpfs(vnode_t *vn);
+ssize_t     tmpfs_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
+ssize_t     tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
 paddr_t     tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc);
 vnode_t    *runtimefs_create_locale_root(void);
 vnode_t    *runtimefs_create_etc_root(void);

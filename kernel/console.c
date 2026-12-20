@@ -4,13 +4,19 @@
 
 #define DMESG_BUF_SIZE 16384
 
-static char   dmesg_buf[DMESG_BUF_SIZE];
-static size_t dmesg_head = 0;
-static size_t dmesg_len  = 0;
+static char     dmesg_buf[DMESG_BUF_SIZE];
+static size_t   dmesg_head = 0;
+static size_t   dmesg_len  = 0;
+static uint64_t g_console_user_bytes = 0;
 
 void console_init(void) {
     dmesg_head = 0;
     dmesg_len = 0;
+    g_console_user_bytes = 0;
+}
+
+uint64_t console_user_bytes(void) {
+    return g_console_user_bytes;
 }
 
 static void dmesg_record(char c) {
@@ -25,6 +31,7 @@ void console_putc(char c) {
 }
 
 void console_write(const char *s, size_t len) {
+    g_console_user_bytes += len;
     for (size_t i = 0; i < len; i++) {
         arch_putc(s[i]);
     }
