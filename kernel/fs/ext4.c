@@ -1211,6 +1211,52 @@ static inline bool ext4_uaddr_valid(vaddr_t uaddr, size_t len) {
     return uaddr >= PAGE_SIZE && uaddr < USER_VA_MAX && len <= USER_VA_MAX - uaddr;
 }
 
+static __attribute__((noinline)) int ext4_read_user_smp_batch(
+    vaddr_t ubuf, uint64_t pblk, uint32_t run_blks,
+    uint32_t *io_r, uint32_t *io_boff, size_t *io_done, size_t remain) {
+    bcache_buf_t *bufs[16];
+    uint32_t offs[16];
+    size_t   chunks[16];
+    uint32_t nbat = 0;
+    size_t   bat_bytes = 0;
+    uint32_t r = *io_r;
+    uint32_t cur_boff = *io_boff;
+    size_t   done = *io_done;
+
+    while (nbat < 16U && r < run_blks && (done + bat_bytes) < remain) {
+        size_t chunk = MIN(remain - done - bat_bytes, (size_t)(4096U - cur_boff));
+        bcache_buf_t *b = bcache_get(g_ext4.dev, pblk + r);
+        if (!b) break;
+        bufs[nbat]   = b;
+        offs[nbat]   = cur_boff;
+        chunks[nbat] = chunk;
+        nbat++;
+        bat_bytes += chunk;
+        r++;
+        cur_boff = 0;
+    }
+    *io_r = r;
+    if (nbat == 0) return -EIO;
+    if (!ext4_uaddr_valid(ubuf + done, bat_bytes)) {
+        for (uint32_t i = 0; i < nbat; i++) bcache_put(bufs[i]);
+        return -EFAULT;
+    }
+    klock_release();
+    size_t copied = 0;
+    int urc = 0;
+    for (uint32_t i = 0; i < nbat; i++) {
+        urc = arch_uaccess_copy((void *)(ubuf + done + copied),
+                                bufs[i]->data + offs[i], chunks[i]);
+        if (urc < 0) break;
+        copied += chunks[i];
+    }
+    klock_acquire();
+    for (uint32_t i = 0; i < nbat; i++) bcache_put(bufs[i]);
+    *io_done = done + copied;
+    *io_boff = 0;
+    return urc < 0 ? -EFAULT : 0;
+}
+
 ssize_t ext4_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
     if (off < 0) return -EINVAL;
     if (off >= vn->size || len == 0) return 0;
@@ -1235,44 +1281,10 @@ ssize_t ext4_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
             if (run_blks == 0) run_blks = 1;
             uint32_t r = 0;
             while (r < run_blks && done < remain) {
-                if (ext4_can_unlock_uaccess(remain - done)) {
-                    bcache_buf_t *bufs[16];
-                    uint32_t offs[16];
-                    size_t   chunks[16];
-                    uint32_t nbat = 0;
-                    size_t   bat_bytes = 0;
-                    uint32_t cur_boff = boff;
-                    while (nbat < 16U && r < run_blks && (done + bat_bytes) < remain) {
-                        size_t chunk = MIN(remain - done - bat_bytes, (size_t)(4096U - cur_boff));
-                        bcache_buf_t *b = bcache_get(g_ext4.dev, pblk + r);
-                        if (!b) break;
-                        bufs[nbat]   = b;
-                        offs[nbat]   = cur_boff;
-                        chunks[nbat] = chunk;
-                        nbat++;
-                        bat_bytes += chunk;
-                        r++;
-                        cur_boff = 0;
-                    }
-                    if (nbat == 0) return done > 0 ? (ssize_t)done : -EIO;
-                    if (!ext4_uaddr_valid(ubuf + done, bat_bytes)) {
-                        for (uint32_t i = 0; i < nbat; i++) bcache_put(bufs[i]);
-                        return done > 0 ? (ssize_t)done : -EFAULT;
-                    }
-                    klock_release();
-                    size_t copied = 0;
-                    int urc = 0;
-                    for (uint32_t i = 0; i < nbat; i++) {
-                        urc = arch_uaccess_copy((void *)(ubuf + done + copied),
-                                                bufs[i]->data + offs[i], chunks[i]);
-                        if (urc < 0) break;
-                        copied += chunks[i];
-                    }
-                    klock_acquire();
-                    for (uint32_t i = 0; i < nbat; i++) bcache_put(bufs[i]);
-                    done += copied;
-                    boff = 0;
-                    if (urc < 0) return done > 0 ? (ssize_t)done : -EFAULT;
+                if (__builtin_expect(g_smp_online_cpus > 1U, 0) &&
+                    ext4_can_unlock_uaccess(remain - done)) {
+                    int brc = ext4_read_user_smp_batch(ubuf, pblk, run_blks, &r, &boff, &done, remain);
+                    if (brc < 0) return done > 0 ? (ssize_t)done : brc;
                     continue;
                 }
                 size_t chunk = MIN(remain - done, (size_t)(4096U - boff));
@@ -1288,6 +1300,81 @@ ssize_t ext4_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
         }
     }
     return (ssize_t)done;
+}
+
+static __attribute__((noinline)) int ext4_write_user_smp_batch(
+    vaddr_t ubuf, uint64_t pblk, uint32_t run_blks,
+    uint32_t *io_r, uint32_t *io_boff, size_t *io_done, size_t len) {
+    bcache_buf_t *bufs[16];
+    uint64_t pblks[16];
+    uint32_t offs[16];
+    size_t   chunks[16];
+    bool     fulls[16];
+    uint32_t nbat = 0;
+    size_t   bat_bytes = 0;
+    uint32_t r = *io_r;
+    uint32_t cur_boff = *io_boff;
+    size_t   done = *io_done;
+
+    while (nbat < 16U && r < run_blks && (done + bat_bytes) < len) {
+        size_t chunk = MIN(len - done - bat_bytes, (size_t)(4096U - cur_boff));
+        bool full_blk = (cur_boff == 0 && chunk == 4096U);
+        bcache_buf_t *b = full_blk
+                          ? bcache_get_overwrite(g_ext4.dev, pblk + r)
+                          : bcache_get(g_ext4.dev, pblk + r);
+        if (!b) break;
+        bufs[nbat]   = b;
+        pblks[nbat]  = pblk + r;
+        offs[nbat]   = cur_boff;
+        chunks[nbat] = chunk;
+        fulls[nbat]  = full_blk;
+        nbat++;
+        bat_bytes += chunk;
+        r++;
+        cur_boff = 0;
+    }
+    *io_r = r;
+    if (nbat == 0) return -EIO;
+    if (!ext4_uaddr_valid(ubuf + done, bat_bytes)) {
+        for (uint32_t i = 0; i < nbat; i++) {
+            if (fulls[i] && bufs[i]->access_cnt == 1) {
+                bufs[i]->dirty = false;
+                bcache_put(bufs[i]);
+                bcache_discard(g_ext4.dev, pblks[i]);
+            } else {
+                bcache_put(bufs[i]);
+            }
+        }
+        return -EFAULT;
+    }
+    klock_release();
+    uint32_t ok_cnt = 0;
+    size_t copied = 0;
+    int urc = 0;
+    for (uint32_t i = 0; i < nbat; i++) {
+        urc = arch_uaccess_copy(bufs[i]->data + offs[i],
+                                (const void *)(ubuf + done + copied), chunks[i]);
+        if (urc < 0) break;
+        copied += chunks[i];
+        ok_cnt++;
+    }
+    klock_acquire();
+    for (uint32_t i = 0; i < ok_cnt; i++) {
+        bcache_mark_dirty(bufs[i]);
+        bcache_put(bufs[i]);
+    }
+    for (uint32_t i = ok_cnt; i < nbat; i++) {
+        if (fulls[i] && bufs[i]->access_cnt == 1) {
+            bufs[i]->dirty = false;
+            bcache_put(bufs[i]);
+            bcache_discard(g_ext4.dev, pblks[i]);
+        } else {
+            bcache_put(bufs[i]);
+        }
+    }
+    *io_done = done + copied;
+    *io_boff = 0;
+    return urc < 0 ? -EFAULT : 0;
 }
 
 ssize_t ext4_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
@@ -1307,79 +1394,12 @@ ssize_t ext4_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
             if (run_blks == 0) run_blks = 1;
             uint32_t r = 0;
             while (r < run_blks && done < len) {
-                if (ext4_can_unlock_uaccess(len - done)) {
-                    bcache_buf_t *bufs[16];
-                    uint64_t pblks[16];
-                    uint32_t offs[16];
-                    size_t   chunks[16];
-                    bool     fulls[16];
-                    uint32_t nbat = 0;
-                    size_t   bat_bytes = 0;
-                    uint32_t cur_boff = boff;
-                    while (nbat < 16U && r < run_blks && (done + bat_bytes) < len) {
-                        size_t chunk = MIN(len - done - bat_bytes, (size_t)(4096U - cur_boff));
-                        bool full_blk = (cur_boff == 0 && chunk == 4096U);
-                        bcache_buf_t *b = full_blk
-                                          ? bcache_get_overwrite(g_ext4.dev, pblk + r)
-                                          : bcache_get(g_ext4.dev, pblk + r);
-                        if (!b) break;
-                        bufs[nbat]   = b;
-                        pblks[nbat]  = pblk + r;
-                        offs[nbat]   = cur_boff;
-                        chunks[nbat] = chunk;
-                        fulls[nbat]  = full_blk;
-                        nbat++;
-                        bat_bytes += chunk;
-                        r++;
-                        cur_boff = 0;
-                    }
-                    if (nbat == 0) {
+                if (__builtin_expect(g_smp_online_cpus > 1U, 0) &&
+                    ext4_can_unlock_uaccess(len - done)) {
+                    int brc = ext4_write_user_smp_batch(ubuf, pblk, run_blks, &r, &boff, &done, len);
+                    if (brc < 0) {
                         if (done > 0) goto finish_user_write;
-                        return -EIO;
-                    }
-                    if (!ext4_uaddr_valid(ubuf + done, bat_bytes)) {
-                        for (uint32_t i = 0; i < nbat; i++) {
-                            if (fulls[i] && bufs[i]->access_cnt == 1) {
-                                bufs[i]->dirty = false;
-                                bcache_put(bufs[i]);
-                                bcache_discard(g_ext4.dev, pblks[i]);
-                            } else {
-                                bcache_put(bufs[i]);
-                            }
-                        }
-                        if (done > 0) goto finish_user_write;
-                        return -EFAULT;
-                    }
-                    klock_release();
-                    uint32_t ok_cnt = 0;
-                    size_t copied = 0;
-                    int urc = 0;
-                    for (uint32_t i = 0; i < nbat; i++) {
-                        urc = arch_uaccess_copy(bufs[i]->data + offs[i],
-                                                (const void *)(ubuf + done + copied), chunks[i]);
-                        if (urc < 0) break;
-                        copied += chunks[i];
-                        ok_cnt++;
-                    }
-                    klock_acquire();
-                    for (uint32_t i = 0; i < ok_cnt; i++) {
-                        bcache_mark_dirty(bufs[i]);
-                        bcache_put(bufs[i]);
-                    }
-                    for (uint32_t i = ok_cnt; i < nbat; i++) {
-                        if (fulls[i] && bufs[i]->access_cnt == 1) {
-                            bufs[i]->dirty = false;
-                            bcache_put(bufs[i]);
-                            bcache_discard(g_ext4.dev, pblks[i]);
-                        } else {
-                            bcache_put(bufs[i]);
-                        }
-                    }
-                    done += copied;
-                    boff = 0;
-                    if (urc < 0) {
-                        if (done > 0) goto finish_user_write;
-                        return -EFAULT;
+                        return brc;
                     }
                     continue;
                 }

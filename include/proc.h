@@ -214,7 +214,7 @@ typedef struct proc {
     uint64_t     sched_period;
     int          nice;           /* -20 .. +19 */
     uint32_t     weight;         /* Scheduler weight derived from nice */
-    uint64_t     slice_ns;       /* Requested latency slice (default 4ms) */
+    uint64_t     slice_ns;       /* Requested latency slice (default 12ms) */
     uint64_t     vruntime;       /* Weighted virtual execution time */
     uint64_t     vlag;           /* Virtual lag (signed via int64_t cast) */
     uint64_t     vdeadline;      /* Virtual deadline = ve + slice * NICE0_WEIGHT / weight */
@@ -273,7 +273,12 @@ void    proc_ptrace_syscall_stop(trapframe_t *tf, bool is_exit);
 
 /* EEVDF Scheduler */
 void    sched_init(void);
-void    sched_finalize_prev(void);
+void    sched_finalize_prev_slow(void);
+static inline void sched_finalize_prev(void) {
+    if (__builtin_expect(g_smp_online_cpus <= 1U, 1)) return;
+    sched_finalize_prev_slow();
+}
+void    sched_affinity_changed(proc_t *p);
 void    sched_sync_proc(proc_t *p);
 uint64_t proc_itimer_now_ns(const proc_t *p, int which, uint64_t wall_now);
 void    sched_enqueue(proc_t *p);
@@ -281,6 +286,7 @@ void    sched_enqueue_sync(proc_t *p);
 void    sched_preempt(void);
 void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
+uint32_t sched_runnable_count(void);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
 void    sched_sleep_until(void *chan, uint64_t deadline_ns);
 void    sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns);

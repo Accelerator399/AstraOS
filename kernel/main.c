@@ -494,9 +494,7 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     proc_init();
 
     /* 6. Bring up secondary CPU for dual-core SMP execution */
-    klock_acquire();
     smp_start_secondaries();
-    klock_release();
 
     /* Enter scheduler loop (never returns) */
     sched_run();

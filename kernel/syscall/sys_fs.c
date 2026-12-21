@@ -1477,9 +1477,66 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             strcpy(resolved, "/tmp/(unlinked)");
         } else {
             bool follow = !(flags & O_NOFOLLOW);
-            rc = smart_vfs_lookup_mflags(base, path, follow, &vn, resolved, &mflags);
+            vnode_t *fast_parent = NULL;
+            char fast_leaf[MAX_NAME + 1];
+            char fast_pdir[MAX_PATH];
+            uint64_t fast_mflags = 0;
+            bool fast_tried = false;
+
+            /* Parent-first fast path for O_CREAT: avoids double full-path traversal on miss */
+            if ((flags & O_CREAT) && !(flags & O_PATH) && path[0] != '\0') {
+                size_t plen = strlen(path);
+                if (plen > 0 && path[plen - 1] != '/') {
+                    if (vfs_lookup_parent_mflags(base, path, &fast_parent, fast_leaf, fast_pdir, &fast_mflags) == 0 &&
+                        fast_parent && S_ISDIR(fast_parent->mode) &&
+                        fast_parent->ops && fast_parent->ops->lookup &&
+                        vfs_check_perm(fast_parent, 1, false) == 0) {
+                        vnode_t *cand = NULL;
+                        int lrc = fast_parent->ops->lookup(fast_parent, fast_leaf, &cand);
+                        if (lrc == -ENOENT) {
+                            rc = -ENOENT;
+                            mflags = fast_mflags;
+                            have_mflags = true;
+                            fast_tried = true;
+                        } else if (lrc == 0 && cand && !S_ISLNK(cand->mode) && !S_ISDIR(cand->mode)) {
+                            vn = cand;
+                            rc = 0;
+                            mflags = fast_mflags;
+                            size_t pdl = strlen(fast_pdir);
+                            size_t ll  = strlen(fast_leaf);
+                            if (pdl == 1 && fast_pdir[0] == '/') {
+                                resolved[0] = '/';
+                                size_t c = MIN(ll, sizeof(resolved) - 2);
+                                memcpy(resolved + 1, fast_leaf, c);
+                                resolved[1 + c] = '\0';
+                            } else {
+                                size_t c1 = MIN(pdl, sizeof(resolved) - 2);
+                                memcpy(resolved, fast_pdir, c1);
+                                resolved[c1] = '/';
+                                size_t c2 = MIN(ll, sizeof(resolved) - c1 - 2);
+                                memcpy(resolved + c1 + 1, fast_leaf, c2);
+                                resolved[c1 + 1 + c2] = '\0';
+                            }
+                            vnode_unref(fast_parent);
+                            fast_parent = NULL;
+                            fast_tried = true;
+                        } else {
+                            if (cand) vnode_unref(cand);
+                            vnode_unref(fast_parent);
+                            fast_parent = NULL;
+                        }
+                    } else if (fast_parent) {
+                        vnode_unref(fast_parent);
+                        fast_parent = NULL;
+                    }
+                }
+            }
+            if (!fast_tried) {
+                rc = smart_vfs_lookup_mflags(base, path, follow, &vn, resolved, &mflags);
+            }
 
             if (rc == 0) {
+                if (fast_parent) { vnode_unref(fast_parent); fast_parent = NULL; }
                 have_mflags = true;
                 if ((flags & O_CREAT) && (flags & O_EXCL)) {
                     vnode_unref(vn);
@@ -1552,18 +1609,25 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 }
             } else if (rc == -ENOENT && (flags & O_CREAT) && !(flags & O_PATH)) {
                 size_t plen = strlen(path);
-                if (plen > 0 && path[plen - 1] == '/') return -EISDIR;
-                vnode_t *parent = NULL;
-                char leaf[MAX_NAME + 1];
-                char pdir[MAX_PATH];
-                rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
-                if (rc < 0) return rc;
-                mflags = vfs_path_mount_flags(pdir);
+                if (plen > 0 && path[plen - 1] == '/') {
+                    if (fast_parent) vnode_unref(fast_parent);
+                    return -EISDIR;
+                }
+                vnode_t *parent = fast_parent;
+                const char *leaf = fast_leaf;
+                const char *pdir = fast_pdir;
+                if (!parent) {
+                    rc = vfs_lookup_parent_mflags(base, path, &parent, fast_leaf, fast_pdir, &mflags);
+                    if (rc < 0) return rc;
+                    have_mflags = true;
+                } else if (!have_mflags) {
+                    mflags = vfs_path_mount_flags(pdir);
+                    have_mflags = true;
+                }
                 if (mflags & MS_RDONLY) {
                     vnode_unref(parent);
                     return -EROFS;
                 }
-                have_mflags = true;
                 if (vfs_check_perm(parent, 2 | 1, false) < 0) {
                     vnode_unref(parent);
                     return -EACCES;
@@ -1589,9 +1653,23 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 vnode_unref(parent);
                 if (rc < 0) return rc;
                 newly_created = true;
-                if (strcmp(pdir, "/") == 0) ksnprintf(resolved, sizeof(resolved), "/%s", leaf);
-                else ksnprintf(resolved, sizeof(resolved), "%s/%s", pdir, leaf);
+                size_t pdl = strlen(pdir);
+                size_t ll  = strlen(leaf);
+                if (pdl == 1 && pdir[0] == '/') {
+                    resolved[0] = '/';
+                    size_t c = MIN(ll, sizeof(resolved) - 2);
+                    memcpy(resolved + 1, leaf, c);
+                    resolved[1 + c] = '\0';
+                } else {
+                    size_t c1 = MIN(pdl, sizeof(resolved) - 2);
+                    memcpy(resolved, pdir, c1);
+                    resolved[c1] = '/';
+                    size_t c2 = MIN(ll, sizeof(resolved) - c1 - 2);
+                    memcpy(resolved + c1 + 1, leaf, c2);
+                    resolved[c1 + 1 + c2] = '\0';
+                }
             } else {
+                if (fast_parent) vnode_unref(fast_parent);
                 return rc;
             }
         }
@@ -2167,7 +2245,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         vnode_t *parent = NULL;
         char leaf[MAX_NAME + 1];
         char pdir[MAX_PATH];
-        rc = vfs_lookup_parent(base, path, &parent, leaf, pdir);
+        uint64_t pmflags = 0;
+        rc = vfs_lookup_parent_mflags(base, path, &parent, leaf, pdir, &pmflags);
         if (rc < 0) return rc;
         if (!S_ISDIR(parent->mode)) { vnode_unref(parent); return -ENOTDIR; }
         if (flags & AT_REMOVEDIR) {
@@ -2176,7 +2255,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             else ksnprintf(tpath, sizeof(tpath), "%s/%s", pdir, leaf);
             if (vfs_is_mounted_path(tpath)) { vnode_unref(parent); return -EBUSY; }
         }
-        if (vfs_path_mount_flags(pdir) & MS_RDONLY) { vnode_unref(parent); return -EROFS; }
+        if (pmflags & MS_RDONLY) { vnode_unref(parent); return -EROFS; }
         if (vfs_check_perm(parent, 2 | 1, false) < 0) { vnode_unref(parent); return -EACCES; }
         if (parent->fs_flags & (0x10U | 0x20U)) { vnode_unref(parent); return -EPERM; }
         if (!parent->ops || !parent->ops->unlink) { vnode_unref(parent); return -EROFS; }
@@ -2185,7 +2264,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         bool tis_dir = false;
         uint32_t tnlink = 1;
         bool has_target = false;
-        if (parent->ops->lookup) {
+        bool need_prelookup = (g_inotify_active > 0) || xattr_has_entries() ||
+                              !vnode_is_tmpfs(parent);
+        if (need_prelookup && parent->ops->lookup) {
             vnode_t *tvn = NULL;
             if (parent->ops->lookup(parent, leaf, &tvn) == 0 && tvn) {
                 if (tvn->fs_flags & (0x10U | 0x20U)) {

@@ -1,9 +1,15 @@
 #include "string.h"
+#include "arch.h"
 
 /* Align bulk copy/fill routines so hot loops never straddle a 4 KiB page
  * boundary (which breaks QEMU TCG direct TB chaining via goto_tb). */
 __attribute__((aligned(1024)))
 void *memcpy(void *dst, const void *src, size_t n) {
+#if defined(ARCH_LOONGARCH64)
+    if (__builtin_expect(n >= 256, 0)) {
+        return arch_fast_memcpy(dst, src, n);
+    }
+#endif
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     if (n >= 32) {
@@ -16,14 +22,18 @@ void *memcpy(void *dst, const void *src, size_t n) {
         unsigned mis = (unsigned)((uintptr_t)s & 7UL);
         if (mis == 0) {
             const uint64_t *s8 = (const uint64_t *)s;
-            while (n >= 64) {
-                d8[0] = s8[0]; d8[1] = s8[1];
-                d8[2] = s8[2]; d8[3] = s8[3];
-                d8[4] = s8[4]; d8[5] = s8[5];
-                d8[6] = s8[6]; d8[7] = s8[7];
-                d8 += 8;
-                s8 += 8;
-                n -= 64;
+            while (n >= 128) {
+                d8[0]  = s8[0];  d8[1]  = s8[1];
+                d8[2]  = s8[2];  d8[3]  = s8[3];
+                d8[4]  = s8[4];  d8[5]  = s8[5];
+                d8[6]  = s8[6];  d8[7]  = s8[7];
+                d8[8]  = s8[8];  d8[9]  = s8[9];
+                d8[10] = s8[10]; d8[11] = s8[11];
+                d8[12] = s8[12]; d8[13] = s8[13];
+                d8[14] = s8[14]; d8[15] = s8[15];
+                d8 += 16;
+                s8 += 16;
+                n -= 128;
             }
             while (n >= 8) {
                 *d8++ = *s8++;

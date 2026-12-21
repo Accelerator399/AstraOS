@@ -551,6 +551,8 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                    (allowed & (1U << t->on_cpu)) == 0) {
             t->need_resched = true;
             arch_send_ipi((uint32_t)t->on_cpu, IPI_RESCHED);
+        } else if (t != p && t->state == PROC_RUNNABLE) {
+            sched_affinity_changed(t);
         }
         return 0;
     }
@@ -1212,10 +1214,6 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
             has_to = true;
             uint64_t dt = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-            /* Cap per-case runtest wait to 4s so broken/infinite subtests never stall suite */
-            if (dt > 4000000000ULL && strcmp(p->comm, "runtest.exe") == 0) {
-                dt = 4000000000ULL;
-            }
             deadline = arch_time_ns() + dt;
         }
         int64_t sw_ret = -EAGAIN;
@@ -1273,10 +1271,10 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                 uint64_t now = arch_time_ns();
                 if (now >= deadline) { sw_ret = -EAGAIN; goto sw_done; }
                 uint64_t rem = deadline - now;
-                if (rem > 10000000ULL) rem = 10000000ULL;
+                if (rem > 100000000ULL) rem = 100000000ULL;
                 sched_sleep(p, rem ? rem : 1);
             } else {
-                sched_sleep(p, 10000000ULL);
+                sched_sleep(p, 100000000ULL);
             }
         }
     sw_done:

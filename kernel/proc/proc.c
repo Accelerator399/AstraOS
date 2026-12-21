@@ -29,8 +29,8 @@ static uint64_t g_proc_used_sm = 0;
 static uint64_t g_detached_bm[PROC_BM_WORDS];
 static uint64_t g_detached_sm = 0;
 
-/* 16-slot kernel stack freelist slab for fast fork/pthread_create/exit recycling */
-#define KSTACK_SLAB_CAP 16
+/* 64-slot kernel stack freelist slab for fast fork/pthread_create/exit recycling */
+#define KSTACK_SLAB_CAP 64
 static paddr_t g_kstack_slab[KSTACK_SLAB_CAP];
 static int     g_kstack_slab_cnt = 0;
 
@@ -66,7 +66,7 @@ static inline paddr_t kstack_alloc_pa(void) {
 }
 
 static inline void kstack_free_pa(paddr_t pa) {
-    if (g_kstack_slab_cnt < KSTACK_SLAB_CAP) {
+    if (g_kstack_slab_cnt < KSTACK_SLAB_CAP && pmm_free_pages_count() > 4096) {
         g_kstack_slab[g_kstack_slab_cnt++] = pa;
         return;
     }
@@ -232,7 +232,7 @@ proc_t *proc_alloc(void) {
                 proc_t *z = &g_procs[idx];
                 if (z != g_current) {
                     if (z->state == PROC_ZOMBIE && z->ppid == 0) {
-                        if (__atomic_load_n(&z->on_cpu, __ATOMIC_ACQUIRE) < 0) {
+                        if (g_smp_online_cpus <= 1U || __atomic_load_n(&z->on_cpu, __ATOMIC_ACQUIRE) < 0) {
                             proc_reap(z);
                         }
                     } else {
@@ -306,18 +306,20 @@ proc_t *proc_alloc(void) {
 static void proc_reap(proc_t *p) {
     if (!p || p == g_current) return;
     /* Ensure task is no longer executing on another CPU before freeing its kstack/mm */
-    while (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
-        int oc = p->on_cpu;
-        if (oc == cpu_id()) return;
-        p->cpu_affinity_mask = 0;
-        p->sig_pending |= (1ULL << (SIGKILL - 1));
-        p->need_resched = true;
-        arch_send_ipi(oc, IPI_RESCHED);
-        klock_release();
-        for (int spin = 0; spin < 64 && __atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) >= 0; spin++) {
-            arch_cpu_relax();
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
+        while (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
+            int oc = p->on_cpu;
+            if (oc == cpu_id()) return;
+            p->cpu_affinity_mask = 0;
+            p->sig_pending |= (1ULL << (SIGKILL - 1));
+            p->need_resched = true;
+            arch_send_ipi(oc, IPI_RESCHED);
+            klock_release();
+            for (int spin = 0; spin < 64 && __atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) >= 0; spin++) {
+                arch_cpu_relax();
+            }
+            klock_acquire();
         }
-        klock_acquire();
     }
     int idx = (int)(p - g_procs);
     pid_t old_pid  = p->pid;
@@ -748,6 +750,11 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
         /* Child runs first on fork() via io_boost shorter slice without inflating parent->vruntime */
         parent->io_boost = false;
         parent->need_resched = true;
+    } else if (!is_vfork && (flags & CLONE_THREAD) && sched_runnable_count() >= 24U) {
+        /* Throttle unjoined thread-creation bursts so spawned threads run, exit, and recycle
+         * kernel stacks/VMAs instead of piling up hundreds of live tasks. */
+        parent->io_boost = false;
+        parent->need_resched = true;
     }
     sched_enqueue_sync(child);
     if (is_vfork) {
@@ -938,7 +945,8 @@ void proc_exit(int exit_status, bool group_exit) {
                 int idx = (w << 6) + b;
                 proc_t *t = &g_procs[idx];
                 if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
-                    if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
+                    if (__builtin_expect(g_smp_online_cpus > 1U, 0) &&
+                        __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
                         /* Running on the other CPU: kick with SIGKILL so it exits itself deadlock-free */
                         t->sig_pending |= (1ULL << (SIGKILL - 1));
                         t->need_resched = true;

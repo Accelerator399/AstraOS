@@ -296,8 +296,23 @@ void arch_timer_set_next(uint64_t delta_ns) {
     CSR_WRITE(0x44, 1ULL); /* Clear any stale latched TI via CSR_TICLR */
 }
 
+uint32_t g_la_has_lasx = 0;
+extern int la_probe_lasx(void *buf64);
+
 void arch_init_trap(void) {
     CSR_WRITE(0xc, (uintptr_t)la_trap_vector); /* CSR_EENTRY */
+    if (cpu_id() == 0) {
+        /* Runtime-probe LASX (CPUCFG2 bit 7) + UAL (CPUCFG1 bit 20) safely via trap fixup */
+        uint32_t cfg1 = read_cpucfg(1);
+        uint32_t cfg2 = read_cpucfg(2);
+        if ((cfg1 & (1U << 20)) && (cfg2 & (1U << 7))) {
+            static uint8_t lasx_probe[64] __attribute__((aligned(32)));
+            memset(lasx_probe, 0xAA, sizeof(lasx_probe));
+            if (la_probe_lasx(lasx_probe) && lasx_probe[1] == 0 && lasx_probe[32] == 0) {
+                g_la_has_lasx = 1;
+            }
+        }
+    }
 }
 
 void arch_init_timer(void) {
@@ -314,11 +329,25 @@ void arch_init_timer(void) {
 extern uint64_t _la_smp_go;
 extern uint64_t _la_smp_cpu1_ptr;
 extern void _la_secondary_start(void);
+extern void la_cpu_idle(void);
 extern char la_idle_begin[];
 extern char la_idle_end[];
 
-void arch_smp_boot_secondary(int cpu_idx) {
-    if (cpu_idx != 1) return;
+/* Put contended LA64 klock waiter into low-power `idle 0` with ONLY IPI (bit 12) enabled.
+ * Under QEMU `-icount` RR TCG, `idle 0` immediately yields the 10 ms vCPU quantum to the
+ * lock holder instead of burning millions of spin cycles! */
+void arch_klock_wait_la(cpu_local_t *cpu) {
+    uint64_t saved_ecfg = CSR_READ(0x4);
+    CSR_WRITE(0x4, (1ULL << 12)); /* Mask Timer (bit 11); allow ONLY IPI (bit 12) */
+    if (__atomic_load_n(&g_klock_word, __ATOMIC_SEQ_CST) != 0U &&
+        __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) == 0U) {
+        la_cpu_idle();
+    }
+    CSR_WRITE(0x4, saved_ecfg);
+}
+
+bool arch_smp_boot_secondary(int cpu_idx) {
+    if (cpu_idx != 1) return false;
     volatile uint64_t *ptr_va = (volatile uint64_t *)pa_to_va((paddr_t)(uintptr_t)&_la_smp_cpu1_ptr);
     volatile uint64_t *go_va  = (volatile uint64_t *)pa_to_va((paddr_t)(uintptr_t)&_la_smp_go);
     *ptr_va = (uint64_t)(uintptr_t)&g_cpus[1];
@@ -333,6 +362,7 @@ void arch_smp_boot_secondary(int cpu_idx) {
     iocsr_write64(hi, LA_IOCSR_MAIL_SEND);
     iocsr_write64(lo, LA_IOCSR_MAIL_SEND);
     iocsr_write32((1U << 31) | ((uint32_t)cpu_idx << 16) | 0U, LA_IOCSR_IPI_SEND);
+    return true;
 }
 
 void arch_smp_finish_boot(void) {
@@ -532,7 +562,7 @@ void arch_icache_flush(void) {
 paddr_t arch_pgtbl_create(void) {
     paddr_t pa = pmm_alloc_page();
     if (!pa) return 0;
-    memset(pa_to_va(pa), 0, PAGE_SIZE);
+    arch_zero_page(pa_to_va(pa));
     return pa;
 }
 
@@ -566,7 +596,7 @@ void arch_pgtbl_destroy(paddr_t root_pa) {
     if (old_asid != 0) {
         asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)old_asid) : "memory");
     }
-    if (g_smp_online_cpus > 1U) {
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
         cpu_local_t *other = &g_cpus[cpu->cpu_id ^ 1];
         if (__atomic_load_n(&other->online, __ATOMIC_ACQUIRE)) {
             uint16_t oa = la_asid_remove_cpu(other, root_pa);
@@ -642,7 +672,7 @@ pte_t *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc) {
             if (!alloc) return NULL;
             paddr_t np = pmm_alloc_page();
             if (!np) return NULL;
-            memset(pa_to_va(np), 0, PAGE_SIZE);
+            arch_zero_page(pa_to_va(np));
             pt[idx] = (uint64_t)np; /* Physical address for hardware lddir */
             pt = (uint64_t *)pa_to_va(np);
         }
@@ -823,7 +853,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np1 = pmm_alloc_page();
                         if (!np1) return -1;
-                        memset(pa_to_va(np1), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np1));
                         dst_pt2[i2] = (uint64_t)np1;
                         dst_pt1 = (uint64_t *)pa_to_va(np1);
                     }
@@ -833,7 +863,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np0 = pmm_alloc_page();
                         if (!np0) return -1;
-                        memset(pa_to_va(np0), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np0));
                         dst_pt1[i1] = (uint64_t)np0;
                         dst_pt0 = (uint64_t *)pa_to_va(np0);
                     }
@@ -871,6 +901,114 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
         }
     }
     if (pages_shared) *pages_shared += shared_cnt;
+    return 0;
+}
+
+size_t arch_mmu_loan_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                           paddr_t *out_pas, bool *src_modified) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return 0;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    size_t done = 0;
+    bool modified = false;
+    vaddr_t cur = va;
+    while (done < npages) {
+        uint64_t se2 = pt2[(cur >> 30) & 0x1FF];
+        if (!se2) goto fail;
+        uint64_t *pt1 = (uint64_t *)pa_to_va((paddr_t)se2);
+        uint64_t se1 = pt1[(cur >> 21) & 0x1FF];
+        if (!se1) goto fail;
+        uint64_t *pt0 = (uint64_t *)pa_to_va((paddr_t)se1);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            uint64_t e0 = pt0[i0];
+            if ((e0 & (LA_PTE_P | LA_PTE_V | LA_PTE_PLV3)) != (LA_PTE_P | LA_PTE_V | LA_PTE_PLV3) ||
+                (e0 & LA_PTE_NR)) {
+                goto fail;
+            }
+            if (e0 & (LA_PTE_D | LA_PTE_W)) {
+                pt0[i0] = (e0 & ~(LA_PTE_D | LA_PTE_W)) | LA_PTE_COW;
+                modified = true;
+            }
+            paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
+            pmm_ref_inc(pa);
+            out_pas[done++] = pa;
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (modified) {
+        arch_tlb_flush_mm(root_pa);
+        if (src_modified) *src_modified = true;
+    }
+    return done;
+fail:
+    if (modified) arch_tlb_flush_mm(root_pa);
+    for (size_t i = 0; i < done; i++) pmm_ref_dec(out_pas[i]);
+    return 0;
+}
+
+int arch_mmu_adopt_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                         const paddr_t *pas, uint32_t pte_flags) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return -1;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    /* Pass 1: ensure all L1/L0 page tables exist so Pass 2 cannot fail mid-way */
+    vaddr_t cur = va;
+    size_t rem = npages;
+    while (rem > 0) {
+        uint64_t i2 = (cur >> 30) & 0x1FF;
+        uint64_t de2 = pt2[i2];
+        uint64_t *pt1;
+        if (de2) {
+            pt1 = (uint64_t *)pa_to_va((paddr_t)de2);
+        } else {
+            paddr_t np1 = pmm_alloc_page();
+            if (!np1) return -1;
+            arch_zero_page(pa_to_va(np1));
+            pt2[i2] = (uint64_t)np1;
+            pt1 = (uint64_t *)pa_to_va(np1);
+        }
+        uint64_t i1 = (cur >> 21) & 0x1FF;
+        if (!pt1[i1]) {
+            paddr_t np0 = pmm_alloc_page();
+            if (!np0) return -1;
+            arch_zero_page(pa_to_va(np0));
+            pt1[i1] = (uint64_t)np0;
+        }
+        size_t span = 512 - (size_t)((cur >> 12) & 0x1FF);
+        if (span > rem) span = rem;
+        cur += span * PAGE_SIZE;
+        rem -= span;
+    }
+
+    /* Pass 2: atomic PTE installation / identity fast-path */
+    uint64_t base_flags = arch_make_pte(0, pte_flags);
+    bool need_flush = false;
+    cur = va;
+    size_t done = 0;
+    while (done < npages) {
+        uint64_t *pt1 = (uint64_t *)pa_to_va((paddr_t)pt2[(cur >> 30) & 0x1FF]);
+        uint64_t *pt0 = (uint64_t *)pa_to_va((paddr_t)pt1[(cur >> 21) & 0x1FF]);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            paddr_t pa = pas[done++];
+            uint64_t new_e = (pa & 0x0000FFFFFFFFF000ULL) | base_flags;
+            uint64_t old_e = pt0[i0];
+            if (old_e == new_e) {
+                pmm_ref_dec(pa);
+            } else {
+                if (old_e & LA_PTE_P) {
+                    pmm_ref_dec(old_e & 0x0000FFFFFFFFF000ULL);
+                }
+                pt0[i0] = new_e;
+                need_flush = true;
+            }
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (need_flush) {
+        arch_tlb_flush_mm(root_pa);
+    }
     return 0;
 }
 
@@ -948,11 +1086,9 @@ _Static_assert(offsetof(cpu_local_t, kstack_top) == 8, "cpu_local_t.kstack_top o
 _Static_assert(offsetof(cpu_local_t, uaccess_fixup_pc) == 16, "cpu_local_t.uaccess_fixup_pc offset");
 _Static_assert(offsetof(cpu_local_t, scratch_sp) == 24, "cpu_local_t.scratch_sp offset");
 
-static void la_trap_handler_locked(trapframe_t *tf, bool from_user) {
-    uint64_t estat = tf->estat;
-    uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
-
-    if (from_user && g_current) {
+static __attribute__((noinline)) void la_trap_handler_slow(trapframe_t *tf, uint64_t estat, uint32_t ecode) {
+    bool from_user = (tf->prmd & 0x3) == 3;
+    if (from_user && g_current != NULL) {
         g_current->tf = tf;
     }
 
@@ -960,6 +1096,10 @@ static void la_trap_handler_locked(trapframe_t *tf, bool from_user) {
         /* Interrupt */
         if (estat & (1ULL << 11)) { /* Timer interrupt */
             CSR_WRITE(0x44, 1ULL); /* Clear TI via CSR_TICLR */
+            if (!from_user &&
+                tf->era >= (uintptr_t)la_idle_begin && tf->era < (uintptr_t)la_idle_end) {
+                tf->era = (uintptr_t)la_idle_end;
+            }
             g_stats.timer_irqs++;
             sched_tick(arch_time_ns());
             if (from_user && g_current && g_current->need_resched) {
@@ -978,26 +1118,6 @@ static void la_trap_handler_locked(trapframe_t *tf, bool from_user) {
                              g_current->has_saved_sigmask ||
                              g_current->syscall_restart, 0)) {
             proc_check_signals(tf);
-        }
-        return;
-    }
-
-    if (ecode == 0xB) { /* SYSCALL */
-        tf->era += 4;
-        syscall_dispatch(tf);
-        if (g_current) {
-            if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
-                sched_check_rt_preempt();
-            }
-            if (__builtin_expect(g_current->sig_pending != 0 ||
-                                 g_current->has_saved_sigmask ||
-                                 g_current->syscall_restart, 0)) {
-                proc_check_signals(tf);
-            }
-            if (__builtin_expect(g_current->need_resched, 0)) {
-                g_current->need_resched = false;
-                sched_preempt();
-            }
         }
         return;
     }
@@ -1068,6 +1188,14 @@ static void la_trap_handler_locked(trapframe_t *tf, bool from_user) {
         return;
     }
 
+    /* Boot-time ISA probe fixup (INE=0xD, FPD=0xF, SXD=0x10, ASXD=0x11, ALE=0x9) */
+    if (!from_user && g_uaccess_fixup_pc != 0 &&
+        (ecode == 0x9 || ecode == 0xD || ecode == 0xF || ecode == 0x10 || ecode == 0x11)) {
+        tf->era = g_uaccess_fixup_pc;
+        g_uaccess_fixup_pc = 0;
+        return;
+    }
+
     if (from_user && g_current) {
         int s = (ecode == 0xD) ? SIGILL : SIGBUS;
         if (g_current->sig_actions[s].sa_handler == SIG_DFL) {
@@ -1083,52 +1211,58 @@ static void la_trap_handler_locked(trapframe_t *tf, bool from_user) {
            cpu_id(), ecode, estat, (void *)tf->badv, (void *)tf->era, (void *)tf->regs[3]);
 }
 
-void la_trap_handler(trapframe_t *tf) {
-    uint64_t estat = tf->estat;
-    uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
+static __attribute__((noinline)) void la_trap_handler_smp(trapframe_t *tf, uint64_t estat, uint32_t ecode) {
     bool from_user = (tf->prmd & 0x3) == 3;
     cpu_local_t *cpu = cpu_this();
 
-    /* Lock-free fast IPI handling (TLB shootdowns & idle wakeups) */
-    if (ecode == 0 && (estat & (1ULL << 12))) {
-        uint32_t ipi_st = iocsr_read32(LA_IOCSR_IPI_STATUS);
-        if (ipi_st) {
-            iocsr_write32(ipi_st, LA_IOCSR_IPI_CLEAR);
-        }
-        uint32_t reasons = __atomic_exchange_n(&cpu->ipi_pending, 0U, __ATOMIC_ACQ_REL);
-        if (reasons & IPI_STOP) {
-            for (;;) asm volatile("idle 0");
-        }
-        if ((reasons & IPI_TLB) || __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) != 0U) {
-            arch_tlb_service_shootdown();
-        }
-        /* If no timer interrupt is also pending, check if we can skip g_klock */
-        if (!(estat & (1ULL << 11))) {
-            if (!from_user) {
-                if (!cpu->klock_held && !cpu->current &&
-                    tf->era >= (uintptr_t)la_idle_begin && tf->era < (uintptr_t)la_idle_end) {
-                    tf->era = (uintptr_t)la_idle_end;
+    /* Lock-free fast IPI handling (TLB shootdowns, klock wakeups, & idle wakeups) */
+    if (ecode == 0) {
+        uint64_t active_irqs = estat & CSR_READ(0x4);
+        if (active_irqs & (1ULL << 12)) {
+            uint32_t ipi_st = iocsr_read32(LA_IOCSR_IPI_STATUS);
+            if (ipi_st) {
+                iocsr_write32(ipi_st, LA_IOCSR_IPI_CLEAR);
+            }
+            uint32_t reasons = __atomic_exchange_n(&cpu->ipi_pending, 0U, __ATOMIC_ACQ_REL);
+            if (reasons & IPI_STOP) {
+                for (;;) asm volatile("idle 0");
+            }
+            if ((reasons & IPI_TLB) || __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) != 0U) {
+                arch_tlb_service_shootdown();
+            }
+            if ((reasons & IPI_RESCHED) && cpu->current) {
+                cpu->current->need_resched = true;
+            }
+            /* If no enabled timer interrupt is also pending, check if we can skip g_klock */
+            if (!(active_irqs & (1ULL << 11))) {
+                if (!from_user) {
+                    if (!cpu->klock_held &&
+                        tf->era >= (uintptr_t)la_idle_begin && tf->era < (uintptr_t)la_idle_end) {
+                        tf->era = (uintptr_t)la_idle_end;
+                    }
+                    return;
                 }
-                return;
-            }
-            if (!(reasons & IPI_RESCHED) &&
-                !(cpu->current && (cpu->current->need_resched || cpu->current->sig_pending))) {
-                return;
+                if (!(reasons & IPI_RESCHED) &&
+                    !(cpu->current && (cpu->current->need_resched || cpu->current->sig_pending))) {
+                    return;
+                }
             }
         }
-    }
 
-    /* Idle kernel timer interrupt (from la_cpu_idle in sched_run): push timer out & exit idle */
-    if (ecode == 0 && (estat & (1ULL << 11)) && !from_user && !cpu->klock_held && !cpu->current) {
-        CSR_WRITE(0x44, 1ULL);
-        uint64_t idle_ns = (g_rt_timer_earliest_ns == 0 && !sched_pm_qos_is_zero())
-                         ? 1000000000ULL : 100000000ULL;
-        arch_timer_set_next(idle_ns);
-        cpu->next_timer_ns = arch_time_ns() + idle_ns;
-        if (tf->era >= (uintptr_t)la_idle_begin && tf->era < (uintptr_t)la_idle_end) {
-            tf->era = (uintptr_t)la_idle_end;
+        /* Idle kernel timer interrupt (from la_cpu_idle in sched_run): push timer out & exit idle */
+        if ((active_irqs & (1ULL << 11)) && !from_user && !cpu->klock_held && !cpu->current) {
+            CSR_WRITE(0x44, 1ULL);
+            uint64_t idle_ns = (g_rt_timer_earliest_ns == 0 && !sched_pm_qos_is_zero())
+                             ? 1000000000ULL : 100000000ULL;
+            arch_timer_set_next(idle_ns);
+            cpu->next_timer_ns = arch_time_ns() + idle_ns;
+            if (tf->era >= (uintptr_t)la_idle_begin && tf->era < (uintptr_t)la_idle_end) {
+                tf->era = (uintptr_t)la_idle_end;
+            }
+            return;
         }
-        return;
+        /* Mask out disabled IRQ bits before entering locked handler */
+        estat = (estat & ~0x1FFFULL) | (active_irqs & 0x1FFFULL);
     }
 
     bool took_klock = false;
@@ -1143,8 +1277,64 @@ void la_trap_handler(trapframe_t *tf) {
         }
         took_klock = true;
     }
-    la_trap_handler_locked(tf, from_user);
+
+    if (__builtin_expect(ecode == 0xB, 1)) {
+        proc_t *cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) cur->tf = tf;
+        tf->era += 4;
+        syscall_dispatch(tf);
+        cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) {
+            if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+                sched_check_rt_preempt();
+            }
+            if (__builtin_expect(cur->sig_pending != 0 ||
+                                 cur->has_saved_sigmask ||
+                                 cur->syscall_restart, 0)) {
+                proc_check_signals(tf);
+            }
+            if (__builtin_expect(cur->need_resched, 0)) {
+                cur->need_resched = false;
+                sched_preempt();
+            }
+        }
+    } else {
+        la_trap_handler_slow(tf, estat, ecode);
+    }
+
     if (took_klock) {
         klock_release();
     }
+}
+
+void la_trap_handler(trapframe_t *tf) {
+    uint64_t estat = tf->estat;
+    uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
+        la_trap_handler_smp(tf, estat, ecode);
+        return;
+    }
+    if (__builtin_expect(ecode == 0xB, 1)) {
+        proc_t *cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) cur->tf = tf;
+        tf->era += 4;
+        syscall_dispatch(tf);
+        cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) {
+            if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+                sched_check_rt_preempt();
+            }
+            if (__builtin_expect(cur->sig_pending != 0 ||
+                                 cur->has_saved_sigmask ||
+                                 cur->syscall_restart, 0)) {
+                proc_check_signals(tf);
+            }
+            if (__builtin_expect(cur->need_resched, 0)) {
+                cur->need_resched = false;
+                sched_preempt();
+            }
+        }
+        return;
+    }
+    la_trap_handler_slow(tf, estat, ecode);
 }

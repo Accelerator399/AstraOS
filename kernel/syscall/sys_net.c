@@ -38,6 +38,10 @@
 #define SOCK_UNIX_DGRAM_BUF_CAP  262144U
 #define SOCK_STREAM_BUF_CAP      2097152U
 #define SOCK_DGRAM_BUF_CAP       2097152U
+#define SOCK_ZC_CAP              512U      /* 512 loaned pages = 2 MiB stream zero-copy ring */
+#define SOCK_ZC_MASK             (SOCK_ZC_CAP - 1U)
+#define DG_ZC_POOL_CAP           2048U     /* 2048 loaned pages = 8 MiB UDP zero-copy ring */
+#define DG_ZC_POOL_MASK          (DG_ZC_POOL_CAP - 1U)
 #define DGRAM_Q_CAP           1024
 #define MAX_UDP_PAYLOAD       65507U
 #define MAX_SOCKETS           1024
@@ -170,6 +174,10 @@ struct sock_timeval {
 typedef struct kdgram_meta {
     uint32_t offset;
     uint32_t len;
+    uint32_t rx_bytes;      /* Actual bytes stored in rx_buf (head_len + tail_len when ZC, else len) */
+    uint32_t zc_idx;        /* Starting ring index in dg_zc_pool */
+    uint16_t head_len;      /* Bytes before loaned pages (0 when zc_npages == 0) */
+    uint16_t zc_npages;     /* Number of CoW-loaned interior pages */
     int      src_domain;
     uint16_t src_port;
     bool     src_is_v4;
@@ -242,11 +250,28 @@ struct ksocket {
     uint32_t       rx_rd_waiters;
     bool           defer_free;
 
+    /* CoW page-loan zero-copy queue for SOCK_STREAM (always strictly precedes rx_buf!) */
+    paddr_t       *zc_pages;
+    size_t         zc_head;
+    size_t         zc_tail;
+    size_t         zc_cnt;
+    size_t         zc_head_off;
+    uint8_t        zc_dirty_streak;
+    bool           zc_disabled;
+
     /* Datagram metadata queue (lazily allocated for DGRAM/SEQPACKET/NETLINK) */
     kdgram_meta_t *dg_q;
     int            dg_head;
     int            dg_tail;
     int            dg_cnt;
+
+    /* CoW page-loan zero-copy ring for SOCK_DGRAM interior pages */
+    paddr_t       *dg_zc_pool;
+    size_t         dg_zc_head;
+    size_t         dg_zc_tail;
+    size_t         dg_zc_cnt;
+    uint8_t        dg_zc_dirty_streak;
+    bool           dg_zc_disabled;
 
     /* Generation-validated O(1) UDP destination lookup cache */
     struct ksocket *udp_cache_dst;
@@ -268,6 +293,43 @@ static inline bool sock_is_dgram_mode(const ksocket_t *s) {
 
 static inline size_t sock_stream_max_cap(const ksocket_t *s) {
     return (s && s->domain == AF_UNIX) ? SOCK_UNIX_STREAM_BUF_CAP : SOCK_STREAM_BUF_CAP;
+}
+
+static inline size_t sock_zc_bytes(const ksocket_t *s) {
+    return (s->zc_cnt == 0) ? 0 : (s->zc_cnt * PAGE_SIZE - s->zc_head_off);
+}
+
+static inline size_t sock_stream_total_bytes(const ksocket_t *s) {
+    return sock_zc_bytes(s) + s->rx_cnt;
+}
+
+static void sock_zc_release_all(ksocket_t *s) {
+    if (!s) return;
+    if (s->zc_pages) {
+        while (s->zc_cnt > 0) {
+            pmm_ref_dec(s->zc_pages[s->zc_head]);
+            s->zc_head = (s->zc_head + 1U) & SOCK_ZC_MASK;
+            s->zc_cnt--;
+        }
+        kfree(s->zc_pages);
+        s->zc_pages = NULL;
+    }
+    s->zc_head = 0;
+    s->zc_tail = 0;
+    s->zc_cnt = 0;
+    s->zc_head_off = 0;
+    if (s->dg_zc_pool) {
+        while (s->dg_zc_cnt > 0) {
+            pmm_ref_dec(s->dg_zc_pool[s->dg_zc_head]);
+            s->dg_zc_head = (s->dg_zc_head + 1U) & DG_ZC_POOL_MASK;
+            s->dg_zc_cnt--;
+        }
+        kfree(s->dg_zc_pool);
+        s->dg_zc_pool = NULL;
+    }
+    s->dg_zc_head = 0;
+    s->dg_zc_tail = 0;
+    s->dg_zc_cnt = 0;
 }
 
 static inline size_t sock_dgram_max_cap(const ksocket_t *s) {
@@ -331,6 +393,7 @@ static inline bool sock_uaddr_valid(uint64_t uaddr, size_t len) {
 static void sock_io_done(ksocket_t *s) {
     if (s->io_in_flight > 0) s->io_in_flight--;
     if (s->io_in_flight == 0 && s->defer_free) {
+        sock_zc_release_all(s);
         if (s->rx_buf) { kfree(s->rx_buf); s->rx_buf = NULL; }
         if (s->dg_q)   { kfree(s->dg_q);   s->dg_q = NULL; }
         kfree(s);
@@ -643,7 +706,66 @@ static int ring_copy_out(ksocket_t *s, size_t offset, bool to_user, uint64_t dst
     return 0;
 }
 
-static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
+static __attribute__((noinline)) int sock_ring_write_smp_unlocked(
+    ksocket_t *dst, const ksocket_t *src_stream, uint64_t ptr, size_t len) {
+    if (!sock_uaddr_valid(ptr, len)) return -EFAULT;
+    uint8_t *rbuf = dst->rx_buf;
+    size_t rcap = dst->rx_cap;
+    size_t tail = dst->rx_tail;
+    size_t first = MIN(len, rcap - tail);
+    dst->rx_reserved_wr = len;
+    dst->io_in_flight++;
+    klock_release();
+    int urc = arch_uaccess_copy(rbuf + tail, (const void *)(uintptr_t)ptr, first);
+    if (urc == 0 && len > first) {
+        urc = arch_uaccess_copy(rbuf, (const void *)(uintptr_t)(ptr + first), len - first);
+    }
+    klock_acquire();
+    dst->rx_reserved_wr = 0;
+    if (dst->rx_wr_waiters > 0) sched_wake(&dst->rx_reserved_wr);
+    bool gone = dst->closed || dst->defer_free;
+    if (src_stream) {
+        gone = gone || dst->shut_rd || src_stream->closed || src_stream->shut_wr ||
+               src_stream->peer_closed || src_stream->peer != dst;
+    }
+    if (gone) {
+        sock_io_done(dst);
+        return -EPIPE;
+    }
+    if (urc < 0) {
+        sock_io_done(dst);
+        return -EFAULT;
+    }
+    dst->rx_tail = (dst->rx_tail + len) & (dst->rx_cap - 1);
+    dst->rx_cnt += len;
+    sock_io_done(dst);
+    return 0;
+}
+
+static __attribute__((noinline)) int sock_ring_read_smp_unlocked(
+    ksocket_t *s, size_t start_off, size_t reserve_bytes,
+    uint64_t ptr, size_t cpy, bool *out_gone) {
+    *out_gone = false;
+    if (!sock_uaddr_valid(ptr, cpy)) return -EFAULT;
+    uint8_t *rbuf = s->rx_buf;
+    size_t rcap = s->rx_cap;
+    size_t first = MIN(cpy, rcap - start_off);
+    s->rx_reserved_rd = reserve_bytes;
+    s->io_in_flight++;
+    klock_release();
+    int urc = arch_uaccess_copy((void *)(uintptr_t)ptr, rbuf + start_off, first);
+    if (urc == 0 && cpy > first) {
+        urc = arch_uaccess_copy((void *)(uintptr_t)(ptr + first), rbuf, cpy - first);
+    }
+    klock_acquire();
+    s->rx_reserved_rd = 0;
+    if (s->rx_rd_waiters > 0) sched_wake(&s->rx_reserved_rd);
+    *out_gone = s->closed || s->defer_free;
+    sock_io_done(s);
+    return urc < 0 ? -EFAULT : 0;
+}
+
+static __attribute__((noinline)) ssize_t dgram_enqueue_smp(ksocket_t *dst, const ksocket_t *src,
                              bool from_user, uint64_t ptr, size_t len,
                              bool block_if_full, bool nonblock) {
     if (!dst || dst->closed) return -ECONNREFUSED;
@@ -664,10 +786,33 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
         if (gone) return block_if_full ? -EPIPE : (ssize_t)len;
     }
 
+    /* Check if this INET/INET6 UDP datagram qualifies for head-copy + interior CoW page-loan ZC */
+    bool zc_cand = false;
+    size_t zc_hlen = 0, zc_npages = 0, zc_tlen = 0;
+    if (from_user && dst->type == SOCK_DGRAM &&
+        (dst->domain == AF_INET || dst->domain == AF_INET6) &&
+        !dst->dg_zc_disabled && len >= 2 * PAGE_SIZE && g_current && g_current->mm) {
+        size_t page_off = (size_t)(ptr & (PAGE_SIZE - 1));
+        size_t hlen = (page_off == 0) ? PAGE_SIZE : (PAGE_SIZE - page_off);
+        if (hlen >= 256 && len > hlen) {
+            size_t rem = len - hlen;
+            size_t np = rem >> PAGE_SHIFT;
+            size_t tl = rem & (PAGE_SIZE - 1);
+            if (np >= 1 && np <= 16) {
+                zc_cand = true;
+                zc_hlen = hlen;
+                zc_npages = np;
+                zc_tlen = tl;
+            }
+        }
+    }
+    size_t rx_need = zc_cand ? (zc_hlen + zc_tlen) : len;
+
     if (block_if_full) {
         while (dst->dg_cnt >= DGRAM_Q_CAP ||
-               dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap ||
-               dst->rx_reserved_wr != 0) {
+               dst->rx_cnt + dst->rx_reserved_wr + rx_need > dst->rx_cap ||
+               dst->rx_reserved_wr != 0 ||
+               (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
             if (dst->closed || dst->defer_free) return -EPIPE;
             if (nonblock) return -EAGAIN;
             if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
@@ -679,7 +824,8 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
             if (gone) return -EPIPE;
         }
     } else if (dst->dg_cnt >= DGRAM_Q_CAP ||
-               dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap) {
+               dst->rx_cnt + dst->rx_reserved_wr + rx_need > dst->rx_cap ||
+               (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
         /* Give receiver a turn to drain, then drop cleanly like Linux loopback UDP */
         sched_wake_kick(dst);
         dst->io_in_flight++;
@@ -687,8 +833,9 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
         bool gone = dst->closed || dst->defer_free;
         sock_io_done(dst);
         if (gone || dst->dg_cnt >= DGRAM_Q_CAP ||
-            dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap ||
-            dst->rx_reserved_wr != 0) {
+            dst->rx_cnt + dst->rx_reserved_wr + rx_need > dst->rx_cap ||
+            dst->rx_reserved_wr != 0 ||
+            (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
             return (ssize_t)len;
         }
     }
@@ -699,43 +846,115 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
         dst->rx_head = 0;
         dst->rx_tail = 0;
         dst->rx_cnt  = 0;
+        dst->dg_zc_head = 0;
+        dst->dg_zc_tail = 0;
+        dst->dg_zc_cnt  = 0;
     }
 
     uint32_t off = (uint32_t)dst->rx_tail;
-    if (from_user && sock_can_unlock_uaccess(len, 512U)) {
-        if (!sock_uaddr_valid(ptr, len)) return -EFAULT;
-        uint8_t *rbuf = dst->rx_buf;
-        size_t rcap = dst->rx_cap;
-        size_t tail = dst->rx_tail;
-        size_t first = MIN(len, rcap - tail);
-        dst->rx_reserved_wr = len;
-        dst->io_in_flight++;
-        klock_release();
-        int urc = arch_uaccess_copy(rbuf + tail, (const void *)(uintptr_t)ptr, first);
-        if (urc == 0 && len > first) {
-            urc = arch_uaccess_copy(rbuf, (const void *)(uintptr_t)(ptr + first), len - first);
+    uint32_t meta_rx_bytes = (uint32_t)len;
+    uint16_t meta_head_len = 0;
+    uint16_t meta_zc_npages = 0;
+    uint32_t meta_zc_idx = 0;
+    bool used_zc = false;
+
+    if (zc_cand) {
+        if (!dst->dg_zc_pool) {
+            dst->dg_zc_pool = (paddr_t *)kmalloc(DG_ZC_POOL_CAP * sizeof(paddr_t));
         }
-        klock_acquire();
-        dst->rx_reserved_wr = 0;
-        if (dst->rx_wr_waiters > 0) sched_wake(&dst->rx_reserved_wr);
-        if (dst->closed || dst->defer_free) {
-            sock_io_done(dst);
-            return block_if_full ? -EPIPE : (ssize_t)len;
+        if (dst->dg_zc_pool) {
+            paddr_t pas[16];
+            bool src_mod = false;
+            size_t got = mm_loan_pages(g_current->mm, (vaddr_t)(ptr + zc_hlen),
+                                       zc_npages, pas, &src_mod);
+            if (src_mod) {
+                if (++dst->dg_zc_dirty_streak >= 4) dst->dg_zc_disabled = true;
+            } else if (got == zc_npages) {
+                dst->dg_zc_dirty_streak = 0;
+            }
+            if (got == zc_npages) {
+                size_t saved_tail = dst->rx_tail;
+                size_t saved_cnt  = dst->rx_cnt;
+                int c1 = ring_copy_in(dst, true, ptr, zc_hlen);
+                int c2 = (c1 == 0 && zc_tlen > 0)
+                         ? ring_copy_in(dst, true, ptr + zc_hlen + (zc_npages << PAGE_SHIFT), zc_tlen)
+                         : 0;
+                if (c1 < 0 || c2 < 0) {
+                    dst->rx_tail = saved_tail;
+                    dst->rx_cnt  = saved_cnt;
+                    for (size_t i = 0; i < got; i++) pmm_ref_dec(pas[i]);
+                    return -EFAULT;
+                }
+                meta_zc_idx = (uint32_t)dst->dg_zc_tail;
+                for (size_t i = 0; i < zc_npages; i++) {
+                    dst->dg_zc_pool[dst->dg_zc_tail] = pas[i];
+                    dst->dg_zc_tail = (dst->dg_zc_tail + 1U) & DG_ZC_POOL_MASK;
+                }
+                dst->dg_zc_cnt += zc_npages;
+                meta_rx_bytes = (uint32_t)(zc_hlen + zc_tlen);
+                meta_head_len = (uint16_t)zc_hlen;
+                meta_zc_npages = (uint16_t)zc_npages;
+                used_zc = true;
+            }
         }
-        if (urc < 0) {
-            sock_io_done(dst);
-            return -EFAULT;
+    }
+
+    if (!used_zc) {
+        if (dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap) {
+            if (!block_if_full) {
+                sched_wake_kick(dst);
+                dst->io_in_flight++;
+                sched_yield();
+                bool gone = dst->closed || dst->defer_free;
+                sock_io_done(dst);
+                if (gone || dst->dg_cnt >= DGRAM_Q_CAP ||
+                    dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap ||
+                    dst->rx_reserved_wr != 0) {
+                    return (ssize_t)len;
+                }
+            } else {
+                while (dst->dg_cnt >= DGRAM_Q_CAP ||
+                       dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap ||
+                       dst->rx_reserved_wr != 0) {
+                    if (dst->closed || dst->defer_free) return -EPIPE;
+                    if (nonblock) return -EAGAIN;
+                    if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+                    sched_wake_kick(dst);
+                    dst->io_in_flight++;
+                    sched_sleep(src ? (void *)src : (void *)dst, 1000000ULL);
+                    bool gone = dst->closed || dst->defer_free;
+                    sock_io_done(dst);
+                    if (gone) return -EPIPE;
+                }
+            }
+            if (dst->dg_cnt == 0 && dst->rx_reserved_wr == 0 && dst->rx_reserved_rd == 0) {
+                dst->dg_head = 0;
+                dst->dg_tail = 0;
+                dst->rx_head = 0;
+                dst->rx_tail = 0;
+                dst->rx_cnt  = 0;
+                dst->dg_zc_head = 0;
+                dst->dg_zc_tail = 0;
+                dst->dg_zc_cnt  = 0;
+            }
+            off = (uint32_t)dst->rx_tail;
         }
-        dst->rx_tail = (dst->rx_tail + len) & (dst->rx_cap - 1);
-        dst->rx_cnt += len;
-        sock_io_done(dst);
-    } else {
-        if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
+        if (from_user && sock_can_unlock_uaccess(len, 512U)) {
+            int urc = sock_ring_write_smp_unlocked(dst, NULL, ptr, len);
+            if (urc == -EPIPE) return block_if_full ? -EPIPE : (ssize_t)len;
+            if (urc < 0) return urc;
+        } else {
+            if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
+        }
     }
 
     kdgram_meta_t *m = &dst->dg_q[dst->dg_tail];
     m->offset = off;
     m->len = (uint32_t)len;
+    m->rx_bytes = meta_rx_bytes;
+    m->zc_idx = meta_zc_idx;
+    m->head_len = meta_head_len;
+    m->zc_npages = meta_zc_npages;
     if (src) {
         m->src_domain = src->domain;
         m->src_port = src->local_port;
@@ -772,7 +991,193 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
     return (ssize_t)len;
 }
 
-static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t len,
+static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
+                             bool from_user, uint64_t ptr, size_t len,
+                             bool block_if_full, bool nonblock) {
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
+        return dgram_enqueue_smp(dst, src, from_user, ptr, len, block_if_full, nonblock);
+    }
+    if (!dst || dst->closed) return -ECONNREFUSED;
+    int rc = sock_ensure_rx(dst);
+    if (rc < 0) return rc;
+    if (len > dst->rx_cap) return -EMSGSIZE;
+
+    /* Check if this INET/INET6 UDP datagram qualifies for head-copy + interior CoW page-loan ZC */
+    bool zc_cand = false;
+    size_t zc_hlen = 0, zc_npages = 0, zc_tlen = 0;
+    if (from_user && dst->type == SOCK_DGRAM &&
+        (dst->domain == AF_INET || dst->domain == AF_INET6) &&
+        !dst->dg_zc_disabled && len >= 2 * PAGE_SIZE && g_current && g_current->mm) {
+        size_t page_off = (size_t)(ptr & (PAGE_SIZE - 1));
+        size_t hlen = (page_off == 0) ? PAGE_SIZE : (PAGE_SIZE - page_off);
+        if (hlen >= 256 && len > hlen) {
+            size_t rem = len - hlen;
+            size_t np = rem >> PAGE_SHIFT;
+            size_t tl = rem & (PAGE_SIZE - 1);
+            if (np >= 1 && np <= 16) {
+                zc_cand = true;
+                zc_hlen = hlen;
+                zc_npages = np;
+                zc_tlen = tl;
+            }
+        }
+    }
+    size_t rx_need = zc_cand ? (zc_hlen + zc_tlen) : len;
+
+    if (block_if_full) {
+        while (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + rx_need > dst->rx_cap ||
+               (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
+            if (dst->closed) return -EPIPE;
+            if (nonblock) return -EAGAIN;
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            sched_wake(dst);
+            sched_sleep(src ? (void *)src : (void *)dst, 1000000ULL);
+        }
+    } else if (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + rx_need > dst->rx_cap ||
+               (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
+        /* Give single-CPU receiver a turn to drain, then drop cleanly like Linux loopback UDP */
+        sched_wake(dst);
+        sched_yield();
+        if (dst->closed || dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + rx_need > dst->rx_cap ||
+            (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
+            return (ssize_t)len;
+        }
+    }
+
+    if (dst->dg_cnt == 0) {
+        dst->dg_head = 0;
+        dst->dg_tail = 0;
+        dst->rx_head = 0;
+        dst->rx_tail = 0;
+        dst->rx_cnt  = 0;
+        dst->dg_zc_head = 0;
+        dst->dg_zc_tail = 0;
+        dst->dg_zc_cnt  = 0;
+    }
+
+    uint32_t off = (uint32_t)dst->rx_tail;
+    uint32_t meta_rx_bytes = (uint32_t)len;
+    uint16_t meta_head_len = 0;
+    uint16_t meta_zc_npages = 0;
+    uint32_t meta_zc_idx = 0;
+    bool used_zc = false;
+
+    if (zc_cand) {
+        if (!dst->dg_zc_pool) {
+            dst->dg_zc_pool = (paddr_t *)kmalloc(DG_ZC_POOL_CAP * sizeof(paddr_t));
+        }
+        if (dst->dg_zc_pool) {
+            paddr_t pas[16];
+            bool src_mod = false;
+            size_t got = mm_loan_pages(g_current->mm, (vaddr_t)(ptr + zc_hlen),
+                                       zc_npages, pas, &src_mod);
+            if (src_mod) {
+                if (++dst->dg_zc_dirty_streak >= 4) dst->dg_zc_disabled = true;
+            } else if (got == zc_npages) {
+                dst->dg_zc_dirty_streak = 0;
+            }
+            if (got == zc_npages) {
+                size_t saved_tail = dst->rx_tail;
+                size_t saved_cnt  = dst->rx_cnt;
+                int c1 = ring_copy_in(dst, true, ptr, zc_hlen);
+                int c2 = (c1 == 0 && zc_tlen > 0)
+                         ? ring_copy_in(dst, true, ptr + zc_hlen + (zc_npages << PAGE_SHIFT), zc_tlen)
+                         : 0;
+                if (c1 < 0 || c2 < 0) {
+                    dst->rx_tail = saved_tail;
+                    dst->rx_cnt  = saved_cnt;
+                    for (size_t i = 0; i < got; i++) pmm_ref_dec(pas[i]);
+                    return -EFAULT;
+                }
+                meta_zc_idx = (uint32_t)dst->dg_zc_tail;
+                for (size_t i = 0; i < zc_npages; i++) {
+                    dst->dg_zc_pool[dst->dg_zc_tail] = pas[i];
+                    dst->dg_zc_tail = (dst->dg_zc_tail + 1U) & DG_ZC_POOL_MASK;
+                }
+                dst->dg_zc_cnt += zc_npages;
+                meta_rx_bytes = (uint32_t)(zc_hlen + zc_tlen);
+                meta_head_len = (uint16_t)zc_hlen;
+                meta_zc_npages = (uint16_t)zc_npages;
+                used_zc = true;
+            }
+        }
+    }
+
+    if (!used_zc) {
+        if (dst->rx_cnt + len > dst->rx_cap) {
+            if (!block_if_full) {
+                sched_wake(dst);
+                sched_yield();
+                if (dst->closed || dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+                    return (ssize_t)len;
+                }
+            } else {
+                while (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+                    if (dst->closed) return -EPIPE;
+                    if (nonblock) return -EAGAIN;
+                    if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+                    sched_wake(dst);
+                    sched_sleep(src ? (void *)src : (void *)dst, 1000000ULL);
+                }
+            }
+            if (dst->dg_cnt == 0) {
+                dst->dg_head = 0;
+                dst->dg_tail = 0;
+                dst->rx_head = 0;
+                dst->rx_tail = 0;
+                dst->rx_cnt  = 0;
+                dst->dg_zc_head = 0;
+                dst->dg_zc_tail = 0;
+                dst->dg_zc_cnt  = 0;
+            }
+            off = (uint32_t)dst->rx_tail;
+        }
+        if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
+    }
+
+    kdgram_meta_t *m = &dst->dg_q[dst->dg_tail];
+    m->offset = off;
+    m->len = (uint32_t)len;
+    m->rx_bytes = meta_rx_bytes;
+    m->zc_idx = meta_zc_idx;
+    m->head_len = meta_head_len;
+    m->zc_npages = meta_zc_npages;
+    if (src) {
+        m->src_domain = src->domain;
+        m->src_port = src->local_port;
+        m->src_is_v4 = (src->domain == AF_INET) || src->local_is_v4;
+        m->src_ip = src->local_ip ? src->local_ip : ip4_loopback_be();
+        if (src->domain == AF_INET6) {
+            memcpy(m->src_ip6, src->local_ip6, 16);
+        } else if (dst->domain == AF_INET6) {
+            memset(m->src_ip6, 0, 16);
+        }
+        if (src->domain == AF_UNIX) {
+            if (src->bound && src->unix_path_len > 0) {
+                size_t pl = MIN(src->unix_path_len, sizeof(m->src_unix_path));
+                memcpy(m->src_unix_path, src->unix_path, pl);
+                m->src_unix_len = (uint16_t)pl;
+            } else {
+                m->src_unix_len = 0;
+            }
+        }
+    } else {
+        m->src_domain = 0;
+        m->src_port = 0;
+        m->src_is_v4 = false;
+        m->src_ip = 0;
+        m->src_unix_len = 0;
+        if (dst->domain == AF_INET6) {
+            memset(m->src_ip6, 0, 16);
+        }
+    }
+    dst->dg_tail = (dst->dg_tail + 1) & (DGRAM_Q_CAP - 1);
+    dst->dg_cnt++;
+    sched_wake(dst);
+    return (ssize_t)len;
+}
+
+static __attribute__((noinline)) ssize_t dgram_dequeue_smp(ksocket_t *s, bool to_user, uint64_t ptr, size_t len,
                              uint32_t flags, kdgram_meta_t *out_meta, uint32_t *out_dglen) {
     if (!s) return -EBADF;
     bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
@@ -819,41 +1224,84 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
     uint32_t m_len = mp->len;
     kdgram_meta_t meta_copy;
     if (out_meta) meta_copy = *mp;
+    uint32_t m_rx_bytes = mp->rx_bytes;
+    uint16_t m_head_len = mp->head_len;
+    uint16_t m_zc_npages = mp->zc_npages;
+    uint32_t m_zc_idx = mp->zc_idx;
     size_t cpy = MIN(len, (size_t)m_len);
+    bool adopted = false;
 
-    if (cpy > 0 && to_user && !(flags & MSG_PEEK) && sock_can_unlock_uaccess(cpy, 512U)) {
-        if (!sock_uaddr_valid(ptr, cpy)) return -EFAULT;
-        uint8_t *rbuf = s->rx_buf;
-        size_t rcap = s->rx_cap;
-        size_t first = MIN(cpy, rcap - (size_t)m_off);
-        s->rx_reserved_rd = m_len;
-        s->io_in_flight++;
-        klock_release();
-        int urc = arch_uaccess_copy((void *)(uintptr_t)ptr, rbuf + m_off, first);
-        if (urc == 0 && cpy > first) {
-            urc = arch_uaccess_copy((void *)(uintptr_t)(ptr + first), rbuf, cpy - first);
-        }
-        klock_acquire();
-        s->rx_reserved_rd = 0;
-        if (s->rx_rd_waiters > 0) sched_wake(&s->rx_reserved_rd);
-        if (s->closed || s->defer_free) {
-            sock_io_done(s);
+    if (m_zc_npages == 0) {
+        if (cpy > 0 && to_user && !(flags & MSG_PEEK) && sock_can_unlock_uaccess(cpy, 512U)) {
+            bool gone = false;
+            int urc = sock_ring_read_smp_unlocked(s, (size_t)m_off, (size_t)m_rx_bytes, ptr, cpy, &gone);
             if (urc < 0) return -EFAULT;
-            if (out_meta) *out_meta = meta_copy;
-            if (out_dglen) *out_dglen = m_len;
-            return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
-        }
-        if (urc < 0) {
-            sock_io_done(s);
+            if (gone) {
+                if (out_meta) *out_meta = meta_copy;
+                if (out_dglen) *out_dglen = m_len;
+                return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
+            }
+        } else if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
             return -EFAULT;
         }
-        sock_io_done(s);
-    } else if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
-        return -EFAULT;
+    } else {
+        size_t zc_bytes = (size_t)m_zc_npages << PAGE_SHIFT;
+        size_t hcpy = MIN(cpy, (size_t)m_head_len);
+        size_t zrem = (cpy > m_head_len) ? MIN(cpy - m_head_len, zc_bytes) : 0;
+        size_t trem = (cpy > (size_t)m_head_len + zc_bytes) ? (cpy - m_head_len - zc_bytes) : 0;
+
+        /* Copy head and tail BEFORE adopting middle pages so -EFAULT leaves queue intact */
+        if (hcpy > 0 && ring_copy_out(s, m_off, to_user, ptr, hcpy) < 0) {
+            return -EFAULT;
+        }
+        if (trem > 0) {
+            size_t tail_off = ((size_t)m_off + m_head_len) & (s->rx_cap - 1);
+            if (ring_copy_out(s, tail_off, to_user, ptr + m_head_len + zc_bytes, trem) < 0) {
+                return -EFAULT;
+            }
+        }
+        if (zrem > 0) {
+            if (zrem == zc_bytes && to_user && !(flags & MSG_PEEK) &&
+                (((ptr + m_head_len) & (PAGE_SIZE - 1)) == 0) && g_current && g_current->mm) {
+                paddr_t pas[16];
+                for (uint16_t i = 0; i < m_zc_npages; i++) {
+                    pas[i] = s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK];
+                }
+                if (mm_adopt_pages(g_current->mm, (vaddr_t)(ptr + m_head_len),
+                                   m_zc_npages, pas) == 0) {
+                    adopted = true;
+                }
+            }
+            if (!adopted) {
+                size_t zdone = 0;
+                for (uint16_t i = 0; i < m_zc_npages && zdone < zrem; i++) {
+                    paddr_t pa = s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK];
+                    size_t ch = MIN(PAGE_SIZE, zrem - zdone);
+                    if (to_user) {
+                        if (copy_to_user((vaddr_t)(ptr + m_head_len + zdone), pa_to_va(pa), ch) < 0) {
+                            return -EFAULT;
+                        }
+                    } else {
+                        memcpy((uint8_t *)(uintptr_t)(ptr + m_head_len + zdone), pa_to_va(pa), ch);
+                    }
+                    zdone += ch;
+                }
+            }
+        }
     }
+
     if (out_meta) *out_meta = meta_copy;
     if (out_dglen) *out_dglen = m_len;
     if (!(flags & MSG_PEEK)) {
+        if (m_zc_npages > 0) {
+            if (!adopted) {
+                for (uint16_t i = 0; i < m_zc_npages; i++) {
+                    pmm_ref_dec(s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK]);
+                }
+            }
+            s->dg_zc_head = (s->dg_zc_head + m_zc_npages) & DG_ZC_POOL_MASK;
+            s->dg_zc_cnt -= m_zc_npages;
+        }
         s->dg_cnt--;
         if (s->dg_cnt == 0 && s->rx_reserved_wr == 0) {
             s->dg_head = 0;
@@ -861,9 +1309,12 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
             s->rx_head = 0;
             s->rx_tail = 0;
             s->rx_cnt  = 0;
+            s->dg_zc_head = 0;
+            s->dg_zc_tail = 0;
+            s->dg_zc_cnt  = 0;
         } else {
-            s->rx_head = (m_off + m_len) & (s->rx_cap - 1);
-            s->rx_cnt -= m_len;
+            s->rx_head = (m_off + m_rx_bytes) & (s->rx_cap - 1);
+            s->rx_cnt -= m_rx_bytes;
             s->dg_head = (s->dg_head + 1) & (DGRAM_Q_CAP - 1);
         }
         if (s->peer) {
@@ -874,7 +1325,133 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
     return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
 }
 
-static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t len, uint32_t flags) {
+static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t len,
+                             uint32_t flags, kdgram_meta_t *out_meta, uint32_t *out_dglen) {
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
+        return dgram_dequeue_smp(s, to_user, ptr, len, flags, out_meta, out_dglen);
+    }
+    if (!s) return -EBADF;
+    bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
+    uint64_t deadline = (s->rcvtimeo_ns > 0) ? (arch_time_ns() + s->rcvtimeo_ns) : 0;
+
+    while (s->dg_cnt == 0) {
+        if (s->closed || s->shut_rd) {
+            if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
+            if (out_dglen) *out_dglen = 0;
+            return 0;
+        }
+        if (s->type == SOCK_SEQPACKET && (s->peer_closed || (s->peer && s->peer->closed))) {
+            if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
+            if (out_dglen) *out_dglen = 0;
+            return 0;
+        }
+        if (nb) return -EAGAIN;
+        if (deadline) {
+            uint64_t now = arch_time_ns();
+            if (now >= deadline) return -EAGAIN;
+        }
+        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+        uint64_t sleep_ns = 0;
+        if (deadline) {
+            uint64_t now = arch_time_ns();
+            sleep_ns = (deadline > now) ? (deadline - now) : 1;
+        }
+        sched_sleep(s, sleep_ns);
+    }
+
+    const kdgram_meta_t *mp = &s->dg_q[s->dg_head];
+    uint32_t m_off = mp->offset;
+    uint32_t m_len = mp->len;
+    uint32_t m_rx_bytes = mp->rx_bytes;
+    uint16_t m_head_len = mp->head_len;
+    uint16_t m_zc_npages = mp->zc_npages;
+    uint32_t m_zc_idx = mp->zc_idx;
+    size_t cpy = MIN(len, (size_t)m_len);
+    bool adopted = false;
+
+    if (m_zc_npages == 0) {
+        if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
+            return -EFAULT;
+        }
+    } else {
+        size_t zc_bytes = (size_t)m_zc_npages << PAGE_SHIFT;
+        size_t hcpy = MIN(cpy, (size_t)m_head_len);
+        size_t zrem = (cpy > m_head_len) ? MIN(cpy - m_head_len, zc_bytes) : 0;
+        size_t trem = (cpy > (size_t)m_head_len + zc_bytes) ? (cpy - m_head_len - zc_bytes) : 0;
+
+        /* Copy head and tail BEFORE adopting middle pages so -EFAULT leaves queue intact */
+        if (hcpy > 0 && ring_copy_out(s, m_off, to_user, ptr, hcpy) < 0) {
+            return -EFAULT;
+        }
+        if (trem > 0) {
+            size_t tail_off = ((size_t)m_off + m_head_len) & (s->rx_cap - 1);
+            if (ring_copy_out(s, tail_off, to_user, ptr + m_head_len + zc_bytes, trem) < 0) {
+                return -EFAULT;
+            }
+        }
+        if (zrem > 0) {
+            if (zrem == zc_bytes && to_user && !(flags & MSG_PEEK) &&
+                (((ptr + m_head_len) & (PAGE_SIZE - 1)) == 0) && g_current && g_current->mm) {
+                paddr_t pas[16];
+                for (uint16_t i = 0; i < m_zc_npages; i++) {
+                    pas[i] = s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK];
+                }
+                if (mm_adopt_pages(g_current->mm, (vaddr_t)(ptr + m_head_len),
+                                   m_zc_npages, pas) == 0) {
+                    adopted = true;
+                }
+            }
+            if (!adopted) {
+                size_t zdone = 0;
+                for (uint16_t i = 0; i < m_zc_npages && zdone < zrem; i++) {
+                    paddr_t pa = s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK];
+                    size_t ch = MIN(PAGE_SIZE, zrem - zdone);
+                    if (to_user) {
+                        if (copy_to_user((vaddr_t)(ptr + m_head_len + zdone), pa_to_va(pa), ch) < 0) {
+                            return -EFAULT;
+                        }
+                    } else {
+                        memcpy((uint8_t *)(uintptr_t)(ptr + m_head_len + zdone), pa_to_va(pa), ch);
+                    }
+                    zdone += ch;
+                }
+            }
+        }
+    }
+
+    if (out_meta) *out_meta = *mp;
+    if (out_dglen) *out_dglen = m_len;
+    if (!(flags & MSG_PEEK)) {
+        if (m_zc_npages > 0) {
+            if (!adopted) {
+                for (uint16_t i = 0; i < m_zc_npages; i++) {
+                    pmm_ref_dec(s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK]);
+                }
+            }
+            s->dg_zc_head = (s->dg_zc_head + m_zc_npages) & DG_ZC_POOL_MASK;
+            s->dg_zc_cnt -= m_zc_npages;
+        }
+        s->dg_cnt--;
+        if (s->dg_cnt == 0) {
+            s->dg_head = 0;
+            s->dg_tail = 0;
+            s->rx_head = 0;
+            s->rx_tail = 0;
+            s->rx_cnt  = 0;
+            s->dg_zc_head = 0;
+            s->dg_zc_tail = 0;
+            s->dg_zc_cnt  = 0;
+        } else {
+            s->rx_head = (m_off + m_rx_bytes) & (s->rx_cap - 1);
+            s->rx_cnt -= m_rx_bytes;
+            s->dg_head = (s->dg_head + 1) & (DGRAM_Q_CAP - 1);
+        }
+        if (s->peer) sched_wake(s->peer);
+    }
+    return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
+}
+
+static __attribute__((noinline)) ssize_t stream_read_ex_smp(ksocket_t *s, bool to_user, uint64_t ptr, size_t len, uint32_t flags) {
     if (!s) return -EBADF;
     if (len == 0) return 0;
     bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
@@ -883,7 +1460,7 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
     size_t total = 0;
 
     for (;;) {
-        while (s->rx_cnt == 0) {
+        while (s->zc_cnt == 0 && s->rx_cnt == 0) {
             if (total > 0) return (ssize_t)total;
             if (s->closed || s->shut_rd || s->peer_closed || s->peer_shut_wr ||
                 (s->peer && s->peer->closed)) {
@@ -914,68 +1491,254 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
             continue;
         }
 
-        size_t n = MIN(len - total, s->rx_cnt);
-        if (to_user && !(flags & MSG_PEEK) && sock_can_unlock_uaccess(n, 512U)) {
-            if (!sock_uaddr_valid(ptr + total, n)) {
-                return total > 0 ? (ssize_t)total : -EFAULT;
-            }
-            uint8_t *rbuf = s->rx_buf;
-            size_t rcap = s->rx_cap;
-            size_t head = s->rx_head;
-            size_t first = MIN(n, rcap - head);
-            s->rx_reserved_rd = n;
-            s->io_in_flight++;
-            klock_release();
-            int urc = arch_uaccess_copy((void *)(uintptr_t)(ptr + total), rbuf + head, first);
-            if (urc == 0 && n > first) {
-                urc = arch_uaccess_copy((void *)(uintptr_t)(ptr + total + first), rbuf, n - first);
-            }
-            klock_acquire();
-            s->rx_reserved_rd = 0;
-            if (s->rx_rd_waiters > 0) sched_wake(&s->rx_reserved_rd);
-            if (s->closed || s->defer_free) {
-                sock_io_done(s);
-                if (urc < 0) return total > 0 ? (ssize_t)total : -EFAULT;
-                return (ssize_t)(total + n);
-            }
-            if (urc < 0) {
-                sock_io_done(s);
-                return total > 0 ? (ssize_t)total : -EFAULT;
-            }
-            sock_io_done(s);
-        } else {
-            if (ring_copy_out(s, s->rx_head, to_user, ptr + total, n) < 0) {
-                return total > 0 ? (ssize_t)total : -EFAULT;
-            }
-        }
         if (flags & MSG_PEEK) {
-            return (ssize_t)n;
+            size_t peeked = 0;
+            size_t zi = s->zc_head;
+            size_t zrem = s->zc_cnt;
+            size_t zoff = s->zc_head_off;
+            while (peeked < len && zrem > 0) {
+                size_t ch = MIN(len - peeked, PAGE_SIZE - zoff);
+                const uint8_t *src = (const uint8_t *)pa_to_va(s->zc_pages[zi]) + zoff;
+                if (to_user) {
+                    if (copy_to_user((vaddr_t)(ptr + peeked), src, ch) < 0) {
+                        return peeked > 0 ? (ssize_t)peeked : -EFAULT;
+                    }
+                } else {
+                    memcpy((uint8_t *)(uintptr_t)(ptr + peeked), src, ch);
+                }
+                peeked += ch;
+                zoff = 0;
+                zi = (zi + 1U) & SOCK_ZC_MASK;
+                zrem--;
+            }
+            if (peeked < len && s->rx_cnt > 0) {
+                size_t n = MIN(len - peeked, s->rx_cnt);
+                if (ring_copy_out(s, s->rx_head, to_user, ptr + peeked, n) < 0) {
+                    return peeked > 0 ? (ssize_t)peeked : -EFAULT;
+                }
+                peeked += n;
+            }
+            return (ssize_t)peeked;
         }
-        s->rx_cnt -= n;
-        if (s->rx_cnt == 0 && s->rx_reserved_wr == 0) {
-            s->rx_head = 0;
-            s->rx_tail = 0;
-        } else {
-            s->rx_head = (s->rx_head + n) & (s->rx_cap - 1);
+
+        /* Drain zero-copy loaned pages first (strict FIFO before rx_buf) */
+        size_t iter_start = total;
+        while (total < len && s->zc_cnt > 0) {
+            if (to_user && s->zc_head_off == 0 &&
+                (((ptr + total) & (PAGE_SIZE - 1)) == 0) &&
+                (len - total) >= PAGE_SIZE && g_current && g_current->mm) {
+                size_t np = MIN((len - total) >> PAGE_SHIFT, s->zc_cnt);
+                if (np > 64) np = 64;
+                paddr_t pas[64];
+                for (size_t i = 0; i < np; i++) {
+                    pas[i] = s->zc_pages[(s->zc_head + i) & SOCK_ZC_MASK];
+                }
+                if (mm_adopt_pages(g_current->mm, (vaddr_t)(ptr + total), np, pas) == 0) {
+                    s->zc_head = (s->zc_head + np) & SOCK_ZC_MASK;
+                    s->zc_cnt -= np;
+                    if (s->zc_cnt == 0) {
+                        s->zc_head = 0;
+                        s->zc_tail = 0;
+                    }
+                    total += np << PAGE_SHIFT;
+                    continue;
+                }
+            }
+            size_t ch = MIN(len - total, PAGE_SIZE - s->zc_head_off);
+            paddr_t pa = s->zc_pages[s->zc_head];
+            const uint8_t *src = (const uint8_t *)pa_to_va(pa) + s->zc_head_off;
+            if (to_user) {
+                if (copy_to_user((vaddr_t)(ptr + total), src, ch) < 0) {
+                    return total > 0 ? (ssize_t)total : -EFAULT;
+                }
+            } else {
+                memcpy((uint8_t *)(uintptr_t)(ptr + total), src, ch);
+            }
+            total += ch;
+            s->zc_head_off += ch;
+            if (s->zc_head_off >= PAGE_SIZE) {
+                pmm_ref_dec(pa);
+                s->zc_head = (s->zc_head + 1U) & SOCK_ZC_MASK;
+                s->zc_cnt--;
+                s->zc_head_off = 0;
+                if (s->zc_cnt == 0) {
+                    s->zc_head = 0;
+                    s->zc_tail = 0;
+                }
+            }
         }
-        total += n;
+
+        if (total < len && s->rx_cnt > 0) {
+            size_t n = MIN(len - total, s->rx_cnt);
+            if (to_user && sock_can_unlock_uaccess(n, 512U)) {
+                bool gone = false;
+                int urc = sock_ring_read_smp_unlocked(s, s->rx_head, n, ptr + total, n, &gone);
+                if (urc < 0) return total > 0 ? (ssize_t)total : -EFAULT;
+                if (gone) return (ssize_t)(total + n);
+            } else {
+                if (ring_copy_out(s, s->rx_head, to_user, ptr + total, n) < 0) {
+                    return total > 0 ? (ssize_t)total : -EFAULT;
+                }
+            }
+            s->rx_cnt -= n;
+            if (s->rx_cnt == 0 && s->rx_reserved_wr == 0) {
+                s->rx_head = 0;
+                s->rx_tail = 0;
+            } else {
+                s->rx_head = (s->rx_head + n) & (s->rx_cap - 1);
+            }
+            total += n;
+        }
+
         if (s->peer) {
-            if (n >= 512U) sched_wake_kick(s->peer);
-            else if (s->rx_cnt == 0) sched_wake(s->peer);
+            if ((total - iter_start) >= 512U) sched_wake_kick(s->peer);
+            else if (s->zc_cnt == 0 && s->rx_cnt == 0) sched_wake(s->peer);
             else sched_wake_n(s->peer, 1);
         }
         if (!waitall || total >= len) return (ssize_t)total;
     }
 }
 
-static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_t len, uint32_t flags) {
+static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t len, uint32_t flags) {
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
+        return stream_read_ex_smp(s, to_user, ptr, len, flags);
+    }
+    if (!s) return -EBADF;
+    if (len == 0) return 0;
+    bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
+    bool waitall = ((flags & MSG_WAITALL) != 0) && !nb && !(flags & MSG_PEEK);
+    uint64_t deadline = (s->rcvtimeo_ns > 0) ? (arch_time_ns() + s->rcvtimeo_ns) : 0;
+    size_t total = 0;
+
+    for (;;) {
+        while (s->zc_cnt == 0 && s->rx_cnt == 0) {
+            if (total > 0) return (ssize_t)total;
+            if (s->closed || s->shut_rd || s->peer_closed || s->peer_shut_wr ||
+                (s->peer && s->peer->closed)) {
+                return 0;
+            }
+            if (!s->connected && !s->peer) {
+                return s->listening ? -EINVAL : -ENOTCONN;
+            }
+            if (nb) return -EAGAIN;
+            if (deadline) {
+                uint64_t now = arch_time_ns();
+                if (now >= deadline) return -EAGAIN;
+            }
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            uint64_t sleep_ns = 0;
+            if (deadline) {
+                uint64_t now = arch_time_ns();
+                sleep_ns = (deadline > now) ? (deadline - now) : 1;
+            }
+            sched_sleep(s, sleep_ns);
+        }
+
+        if (flags & MSG_PEEK) {
+            size_t peeked = 0;
+            size_t zi = s->zc_head;
+            size_t zrem = s->zc_cnt;
+            size_t zoff = s->zc_head_off;
+            while (peeked < len && zrem > 0) {
+                size_t ch = MIN(len - peeked, PAGE_SIZE - zoff);
+                const uint8_t *src = (const uint8_t *)pa_to_va(s->zc_pages[zi]) + zoff;
+                if (to_user) {
+                    if (copy_to_user((vaddr_t)(ptr + peeked), src, ch) < 0) {
+                        return peeked > 0 ? (ssize_t)peeked : -EFAULT;
+                    }
+                } else {
+                    memcpy((uint8_t *)(uintptr_t)(ptr + peeked), src, ch);
+                }
+                peeked += ch;
+                zoff = 0;
+                zi = (zi + 1U) & SOCK_ZC_MASK;
+                zrem--;
+            }
+            if (peeked < len && s->rx_cnt > 0) {
+                size_t n = MIN(len - peeked, s->rx_cnt);
+                if (ring_copy_out(s, s->rx_head, to_user, ptr + peeked, n) < 0) {
+                    return peeked > 0 ? (ssize_t)peeked : -EFAULT;
+                }
+                peeked += n;
+            }
+            return (ssize_t)peeked;
+        }
+
+        /* Drain zero-copy loaned pages first (strict FIFO before rx_buf) */
+        while (total < len && s->zc_cnt > 0) {
+            if (to_user && s->zc_head_off == 0 &&
+                (((ptr + total) & (PAGE_SIZE - 1)) == 0) &&
+                (len - total) >= PAGE_SIZE && g_current && g_current->mm) {
+                size_t np = MIN((len - total) >> PAGE_SHIFT, s->zc_cnt);
+                if (np > 64) np = 64;
+                paddr_t pas[64];
+                for (size_t i = 0; i < np; i++) {
+                    pas[i] = s->zc_pages[(s->zc_head + i) & SOCK_ZC_MASK];
+                }
+                if (mm_adopt_pages(g_current->mm, (vaddr_t)(ptr + total), np, pas) == 0) {
+                    s->zc_head = (s->zc_head + np) & SOCK_ZC_MASK;
+                    s->zc_cnt -= np;
+                    if (s->zc_cnt == 0) {
+                        s->zc_head = 0;
+                        s->zc_tail = 0;
+                    }
+                    total += np << PAGE_SHIFT;
+                    continue;
+                }
+            }
+            size_t ch = MIN(len - total, PAGE_SIZE - s->zc_head_off);
+            paddr_t pa = s->zc_pages[s->zc_head];
+            const uint8_t *src = (const uint8_t *)pa_to_va(pa) + s->zc_head_off;
+            if (to_user) {
+                if (copy_to_user((vaddr_t)(ptr + total), src, ch) < 0) {
+                    return total > 0 ? (ssize_t)total : -EFAULT;
+                }
+            } else {
+                memcpy((uint8_t *)(uintptr_t)(ptr + total), src, ch);
+            }
+            total += ch;
+            s->zc_head_off += ch;
+            if (s->zc_head_off >= PAGE_SIZE) {
+                pmm_ref_dec(pa);
+                s->zc_head = (s->zc_head + 1U) & SOCK_ZC_MASK;
+                s->zc_cnt--;
+                s->zc_head_off = 0;
+                if (s->zc_cnt == 0) {
+                    s->zc_head = 0;
+                    s->zc_tail = 0;
+                }
+            }
+        }
+
+        if (total < len && s->rx_cnt > 0) {
+            size_t n = MIN(len - total, s->rx_cnt);
+            if (ring_copy_out(s, s->rx_head, to_user, ptr + total, n) < 0) {
+                return total > 0 ? (ssize_t)total : -EFAULT;
+            }
+            s->rx_cnt -= n;
+            if (s->rx_cnt == 0) {
+                s->rx_head = 0;
+                s->rx_tail = 0;
+            } else {
+                s->rx_head = (s->rx_head + n) & (s->rx_cap - 1);
+            }
+            total += n;
+        }
+
+        if (s->peer) {
+            if (s->zc_cnt == 0 && s->rx_cnt == 0) sched_wake(s->peer);
+            else sched_wake_n(s->peer, 1);
+        }
+        if (!waitall || total >= len) return (ssize_t)total;
+    }
+}
+
+static __attribute__((noinline)) ssize_t stream_write_ex_smp(ksocket_t *s, bool from_user, uint64_t ptr, size_t len, uint32_t flags) {
     if (!s) return -EBADF;
     if (s->shut_wr) return -EPIPE;
     ksocket_t *dst = s->peer;
     if (!dst || dst->closed || dst->shut_rd || s->peer_closed) return -EPIPE;
     if (len == 0) return 0;
-    int rc = sock_ensure_rx_for(dst, len);
-    if (rc < 0) return rc;
 
     bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
     uint64_t deadline = (s->sndtimeo_ns > 0) ? (arch_time_ns() + s->sndtimeo_ns) : 0;
@@ -1000,11 +1763,73 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
             if (gone) return written > 0 ? (ssize_t)written : -EPIPE;
             continue;
         }
-        size_t avail = (dst->rx_cap > dst->rx_cnt + dst->rx_reserved_wr)
-                     ? (dst->rx_cap - dst->rx_cnt - dst->rx_reserved_wr) : 0;
+
+        /* Zero-copy CoW page-loan fast path for page-aligned INET/INET6 stream writes */
+        if (from_user && (s->domain == AF_INET || s->domain == AF_INET6) &&
+            !dst->zc_disabled && dst->rx_cnt == 0 && dst->rx_reserved_wr == 0 && dst->rx_reserved_rd == 0 &&
+            (((ptr + written) & (PAGE_SIZE - 1)) == 0) &&
+            (len - written) >= 2 * PAGE_SIZE && g_current && g_current->mm) {
+            if (dst->zc_cnt < SOCK_ZC_CAP) {
+                if (!dst->zc_pages) {
+                    dst->zc_pages = (paddr_t *)kmalloc(SOCK_ZC_CAP * sizeof(paddr_t));
+                }
+                if (dst->zc_pages) {
+                    size_t avail_pgs = SOCK_ZC_CAP - dst->zc_cnt;
+                    size_t want_pgs = MIN((len - written) >> PAGE_SHIFT, avail_pgs);
+                    if (want_pgs > 64) want_pgs = 64;
+                    paddr_t pas[64];
+                    bool src_mod = false;
+                    size_t got = mm_loan_pages(g_current->mm, (vaddr_t)(ptr + written),
+                                               want_pgs, pas, &src_mod);
+                    if (src_mod) {
+                        if (++dst->zc_dirty_streak >= 4) dst->zc_disabled = true;
+                    } else if (got > 0) {
+                        dst->zc_dirty_streak = 0;
+                    }
+                    if (got > 0) {
+                        for (size_t i = 0; i < got; i++) {
+                            dst->zc_pages[dst->zc_tail] = pas[i];
+                            dst->zc_tail = (dst->zc_tail + 1U) & SOCK_ZC_MASK;
+                        }
+                        dst->zc_cnt += got;
+                        written += got << PAGE_SHIFT;
+                        sched_wake_kick(dst);
+                        continue;
+                    }
+                }
+            } else {
+                if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
+                if (deadline) {
+                    uint64_t now = arch_time_ns();
+                    if (now >= deadline) return written > 0 ? (ssize_t)written : -EAGAIN;
+                }
+                if (proc_has_deliverable_signal(g_current)) {
+                    return written > 0 ? (ssize_t)written : -ERESTARTSYS;
+                }
+                sched_wake_kick(dst);
+                uint64_t sleep_ns = 0;
+                if (deadline) {
+                    uint64_t now = arch_time_ns();
+                    sleep_ns = (deadline > now) ? (deadline - now) : 1;
+                }
+                sched_sleep(s, sleep_ns);
+                continue;
+            }
+        }
+
+        int rc = sock_ensure_rx_for(dst, len - written);
+        if (rc < 0) return written > 0 ? (ssize_t)written : rc;
+
+        size_t max_cap = dst->rx_grow_capped ? dst->rx_cap : sock_stream_max_cap(dst);
+        size_t total_used = sock_stream_total_bytes(dst) + dst->rx_reserved_wr;
+        size_t ring_free = (dst->rx_cap > dst->rx_cnt + dst->rx_reserved_wr)
+                         ? (dst->rx_cap - dst->rx_cnt - dst->rx_reserved_wr) : 0;
+        size_t total_free = (max_cap > total_used) ? (max_cap - total_used) : 0;
+        size_t avail = MIN(ring_free, total_free);
+
         if (avail == 0) {
             if (!dst->rx_grow_capped && dst->rx_cap < sock_stream_max_cap(dst) &&
-                sock_grow_stream_rx(dst) == 0) {
+                ring_free == 0 && total_free > 0 && sock_grow_stream_rx(dst) == 0) {
                 continue;
             }
             if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
@@ -1030,35 +1855,8 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
         }
         size_t chunk = MIN(len - written, avail);
         if (from_user && sock_can_unlock_uaccess(chunk, 512U)) {
-            if (!sock_uaddr_valid(ptr + written, chunk)) {
-                return written > 0 ? (ssize_t)written : -EFAULT;
-            }
-            uint8_t *rbuf = dst->rx_buf;
-            size_t rcap = dst->rx_cap;
-            size_t tail = dst->rx_tail;
-            size_t first = MIN(chunk, rcap - tail);
-            dst->rx_reserved_wr = chunk;
-            dst->io_in_flight++;
-            klock_release();
-            int urc = arch_uaccess_copy(rbuf + tail, (const void *)(uintptr_t)(ptr + written), first);
-            if (urc == 0 && chunk > first) {
-                urc = arch_uaccess_copy(rbuf, (const void *)(uintptr_t)(ptr + written + first), chunk - first);
-            }
-            klock_acquire();
-            dst->rx_reserved_wr = 0;
-            if (dst->rx_wr_waiters > 0) sched_wake(&dst->rx_reserved_wr);
-            if (dst->closed || dst->defer_free || dst->shut_rd ||
-                s->closed || s->shut_wr || s->peer_closed || s->peer != dst) {
-                sock_io_done(dst);
-                return written > 0 ? (ssize_t)written : -EPIPE;
-            }
-            if (urc < 0) {
-                sock_io_done(dst);
-                return written > 0 ? (ssize_t)written : -EFAULT;
-            }
-            dst->rx_tail = (dst->rx_tail + chunk) & (dst->rx_cap - 1);
-            dst->rx_cnt += chunk;
-            sock_io_done(dst);
+            int urc = sock_ring_write_smp_unlocked(dst, s, ptr + written, chunk);
+            if (urc < 0) return written > 0 ? (ssize_t)written : urc;
         } else {
             if (ring_copy_in(dst, from_user, ptr + written, chunk) < 0) {
                 return written > 0 ? (ssize_t)written : -EFAULT;
@@ -1067,6 +1865,123 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
         written += chunk;
         if (chunk >= 512U) sched_wake_kick(dst);
         else sched_wake(dst);
+    }
+    return (ssize_t)written;
+}
+
+static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_t len, uint32_t flags) {
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
+        return stream_write_ex_smp(s, from_user, ptr, len, flags);
+    }
+    if (!s) return -EBADF;
+    if (s->shut_wr) return -EPIPE;
+    ksocket_t *dst = s->peer;
+    if (!dst || dst->closed || dst->shut_rd || s->peer_closed) return -EPIPE;
+    if (len == 0) return 0;
+
+    bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
+    uint64_t deadline = (s->sndtimeo_ns > 0) ? (arch_time_ns() + s->sndtimeo_ns) : 0;
+    size_t written = 0;
+
+    while (written < len) {
+        if (dst->closed || dst->shut_rd || s->shut_wr || s->peer_closed) {
+            return written > 0 ? (ssize_t)written : -EPIPE;
+        }
+
+        /* Zero-copy CoW page-loan fast path for page-aligned INET/INET6 stream writes */
+        if (from_user && (s->domain == AF_INET || s->domain == AF_INET6) &&
+            !dst->zc_disabled && dst->rx_cnt == 0 &&
+            (((ptr + written) & (PAGE_SIZE - 1)) == 0) &&
+            (len - written) >= 2 * PAGE_SIZE && g_current && g_current->mm) {
+            if (dst->zc_cnt < SOCK_ZC_CAP) {
+                if (!dst->zc_pages) {
+                    dst->zc_pages = (paddr_t *)kmalloc(SOCK_ZC_CAP * sizeof(paddr_t));
+                }
+                if (dst->zc_pages) {
+                    size_t avail_pgs = SOCK_ZC_CAP - dst->zc_cnt;
+                    size_t want_pgs = MIN((len - written) >> PAGE_SHIFT, avail_pgs);
+                    if (want_pgs > 64) want_pgs = 64;
+                    paddr_t pas[64];
+                    bool src_mod = false;
+                    size_t got = mm_loan_pages(g_current->mm, (vaddr_t)(ptr + written),
+                                               want_pgs, pas, &src_mod);
+                    if (src_mod) {
+                        if (++dst->zc_dirty_streak >= 4) dst->zc_disabled = true;
+                    } else if (got > 0) {
+                        dst->zc_dirty_streak = 0;
+                    }
+                    if (got > 0) {
+                        for (size_t i = 0; i < got; i++) {
+                            dst->zc_pages[dst->zc_tail] = pas[i];
+                            dst->zc_tail = (dst->zc_tail + 1U) & SOCK_ZC_MASK;
+                        }
+                        dst->zc_cnt += got;
+                        written += got << PAGE_SHIFT;
+                        sched_wake(dst);
+                        continue;
+                    }
+                }
+            } else {
+                if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
+                if (deadline) {
+                    uint64_t now = arch_time_ns();
+                    if (now >= deadline) return written > 0 ? (ssize_t)written : -EAGAIN;
+                }
+                if (proc_has_deliverable_signal(g_current)) {
+                    return written > 0 ? (ssize_t)written : -ERESTARTSYS;
+                }
+                sched_wake(dst);
+                uint64_t sleep_ns = 0;
+                if (deadline) {
+                    uint64_t now = arch_time_ns();
+                    sleep_ns = (deadline > now) ? (deadline - now) : 1;
+                }
+                sched_sleep(s, sleep_ns);
+                continue;
+            }
+        }
+
+        int rc = sock_ensure_rx_for(dst, len - written);
+        if (rc < 0) return written > 0 ? (ssize_t)written : rc;
+
+        size_t max_cap = dst->rx_grow_capped ? dst->rx_cap : sock_stream_max_cap(dst);
+        size_t total_used = sock_stream_total_bytes(dst);
+        size_t ring_free = dst->rx_cap - dst->rx_cnt;
+        size_t total_free = (max_cap > total_used) ? (max_cap - total_used) : 0;
+        size_t avail = MIN(ring_free, total_free);
+
+        if (avail == 0) {
+            if (!dst->rx_grow_capped && dst->rx_cap < sock_stream_max_cap(dst) &&
+                ring_free == 0 && total_free > 0 && sock_grow_stream_rx(dst) == 0) {
+                continue;
+            }
+            if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
+            if (deadline) {
+                uint64_t now = arch_time_ns();
+                if (now >= deadline) return written > 0 ? (ssize_t)written : -EAGAIN;
+            }
+            if (proc_has_deliverable_signal(g_current)) {
+                return written > 0 ? (ssize_t)written : -ERESTARTSYS;
+            }
+            sched_wake(dst);
+            uint64_t sleep_ns = 0;
+            if (deadline) {
+                uint64_t now = arch_time_ns();
+                sleep_ns = (deadline > now) ? (deadline - now) : 1;
+            }
+            sched_sleep(s, sleep_ns);
+            continue;
+        }
+        if (dst->rx_cnt == 0) {
+            dst->rx_head = 0;
+            dst->rx_tail = 0;
+        }
+        size_t chunk = MIN(len - written, avail);
+        if (ring_copy_in(dst, from_user, ptr + written, chunk) < 0) {
+            return written > 0 ? (ssize_t)written : -EFAULT;
+        }
+        written += chunk;
+        sched_wake(dst);
     }
     return (ssize_t)written;
 }
@@ -1181,7 +2096,7 @@ bool ksocket_can_read(ksocket_t *s) {
         if (s->type == SOCK_SEQPACKET && (s->peer_closed || s->peer_shut_wr || (s->peer && s->peer->closed))) return true;
         return false;
     }
-    return s->rx_cnt > 0 || s->peer_closed || s->peer_shut_wr || (s->peer && s->peer->closed) || s->closed || s->shut_rd;
+    return s->zc_cnt > 0 || s->rx_cnt > 0 || s->peer_closed || s->peer_shut_wr || (s->peer && s->peer->closed) || s->closed || s->shut_rd;
 }
 
 bool ksocket_can_write(ksocket_t *s) {
@@ -1193,7 +2108,7 @@ bool ksocket_can_write(ksocket_t *s) {
         return s->peer->dg_cnt < DGRAM_Q_CAP && s->peer->rx_cnt < sock_dgram_max_cap(s->peer);
     }
     size_t max_cap = s->peer->rx_grow_capped ? s->peer->rx_cap : sock_stream_max_cap(s->peer);
-    return s->peer->rx_cnt < max_cap;
+    return sock_stream_total_bytes(s->peer) < max_cap;
 }
 
 bool ksocket_is_dgram(ksocket_t *s) {
@@ -1206,7 +2121,7 @@ int32_t ksocket_fionread(ksocket_t *s) {
         if (s->dg_cnt == 0 || !s->dg_q) return 0;
         return (int32_t)s->dg_q[s->dg_head].len;
     }
-    return (int32_t)MIN(s->rx_cnt, (size_t)0x7FFFFFFFU);
+    return (int32_t)MIN(sock_stream_total_bytes(s), (size_t)0x7FFFFFFFU);
 }
 
 int64_t ksocket_ioctl(ksocket_t *s, uint64_t req, uint64_t arg) {
@@ -1356,6 +2271,7 @@ void ksocket_close(ksocket_t *s) {
         s->defer_free = true;
         return;
     }
+    sock_zc_release_all(s);
     if (s->rx_buf) { kfree(s->rx_buf); s->rx_buf = NULL; }
     if (s->dg_q)   { kfree(s->dg_q);   s->dg_q = NULL; }
     kfree(s);
@@ -1594,6 +2510,106 @@ static ssize_t do_recvmsg_one(ksocket_t *s, vaddr_t umh, uint32_t flags) {
     mh.msg_flags = out_flags;
     if (copy_to_user(umh, &mh, sizeof(mh)) < 0) return -EFAULT;
     return total;
+}
+
+static ksocket_t *sock_find_inet_listener(int domain, int type, uint16_t port, bool is_v4) {
+    for (int i = 0; i <= g_max_sock_slot; i++) {
+        ksocket_t *cand = g_socks[i];
+        if (!cand || cand->closed || !cand->listening || cand->type != type) continue;
+        if (cand->local_port != port) continue;
+        if (domain == AF_INET) {
+            if (cand->domain == AF_INET || (cand->domain == AF_INET6 && !cand->v6only)) {
+                return cand;
+            }
+        } else {
+            if (cand->domain == AF_INET6 || (is_v4 && cand->domain == AF_INET)) {
+                return cand;
+            }
+        }
+    }
+    return NULL;
+}
+
+static inline bool sock_listener_matches(const ksocket_t *srv, int srv_slot,
+                                         int domain, int type, uint16_t port, bool is_v4) {
+    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv) return false;
+    if (srv->closed || !srv->listening || srv->local_port != port || srv->type != type) return false;
+    if (domain == AF_INET) {
+        return srv->domain == AF_INET || (srv->domain == AF_INET6 && !srv->v6only);
+    }
+    return srv->domain == AF_INET6 || (is_v4 && srv->domain == AF_INET);
+}
+
+static int sock_connect_wait_listener(proc_t *p, ksocket_t *s, int domain,
+                                      uint16_t port, bool is_v4, ksocket_t **srv_out) {
+    *srv_out = NULL;
+    uint64_t retry_dl = 0;
+    int cleanup_yields = 0;
+    int max_tries = (g_smp_online_cpus > 1U) ? 160 : 64;
+
+    for (int tries = 0; tries < max_tries; tries++) {
+        ksocket_t *srv = sock_find_inet_listener(domain, s->type, port, is_v4);
+        if (!srv) {
+            bool other_runnable = sched_has_other_runnable(p);
+            bool other_running = (g_smp_online_cpus > 1U) &&
+                (__atomic_load_n(&g_cpus[cpu_id() ^ 1].current, __ATOMIC_ACQUIRE) != NULL);
+            if (s->nonblock || (!other_runnable && !other_running)) {
+                return -ECONNREFUSED;
+            }
+            if (proc_has_deliverable_signal(p)) return -EINTR;
+            uint64_t now = arch_time_ns();
+            if (!retry_dl) retry_dl = now + 300000000ULL; /* 300 ms */
+            if (now >= retry_dl) return -ECONNREFUSED;
+            if (other_runnable) {
+                sched_yield();
+            } else {
+                sched_sleep(&g_socks, 2000000ULL);
+            }
+            continue;
+        }
+
+        /* If the listener owner is currently runnable (e.g. tearing down an old session
+         * or cycling its listen socket before re-entering accept/select), yield briefly.
+         * If it closes/replaces the listener during yield, retry lookup instead of failing. */
+        if (!s->nonblock && srv->accept_cnt == 0 &&
+            srv->listener_pid > 0 && srv->listener_pid != p->pid &&
+            cleanup_yields < 16) {
+            int srv_slot = srv->slot;
+            pid_t srv_pid = srv->listener_pid;
+            bool listener_changed = false;
+            while (cleanup_yields < 16) {
+                proc_t *sp = proc_find(srv_pid);
+                if (!sp || (sp->state != PROC_RUNNABLE &&
+                            !(g_smp_online_cpus > 1U && sp->state == PROC_RUNNING))) break;
+                if (proc_has_deliverable_signal(p)) return -EINTR;
+                uint64_t now = arch_time_ns();
+                if (!retry_dl) retry_dl = now + 300000000ULL;
+                if (now >= retry_dl) break;
+                cleanup_yields++;
+                if (sp->state == PROC_RUNNABLE) {
+                    sched_yield();
+                } else {
+                    sched_sleep(&g_socks, 1000000ULL);
+                }
+                if (!sock_listener_matches(srv, srv_slot, domain, s->type, port, is_v4)) {
+                    listener_changed = true;
+                    break;
+                }
+                if (srv->accept_cnt != 0) break;
+            }
+            if (listener_changed ||
+                !sock_listener_matches(srv, srv_slot, domain, s->type, port, is_v4)) {
+                continue;
+            }
+        }
+
+        if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) {
+            return -ECONNREFUSED;
+        }
+        *srv_out = srv;
+        return 0;
+    }
+    return -ECONNREFUSED;
 }
 
 int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
@@ -1838,6 +2854,7 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         }
         f->sock->listening = true;
         f->sock->listener_pid = p->pid;
+        sched_wake(&g_socks);
         return 0;
     }
 
@@ -1890,44 +2907,8 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (s->connected) return -EISCONN;
 
             ksocket_t *srv = NULL;
-            uint64_t retry_dl = 0;
-            for (int tries = 0; tries < 16; tries++) {
-                for (int i = 0; i <= g_max_sock_slot; i++) {
-                    ksocket_t *cand = g_socks[i];
-                    if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
-                    if (cand->local_port != port) continue;
-                    if (cand->domain == AF_INET || (cand->domain == AF_INET6 && !cand->v6only)) {
-                        srv = cand;
-                        break;
-                    }
-                }
-                if (srv || s->nonblock || !sched_has_other_runnable(p)) break;
-                if (proc_has_deliverable_signal(p)) return -EINTR;
-                uint64_t now = arch_time_ns();
-                if (!retry_dl) retry_dl = now + 60000000ULL;
-                if (now >= retry_dl) break;
-                sched_yield();
-            }
-            if (!srv) return -ECONNREFUSED;
-            if (!s->nonblock && srv->accept_cnt == 0 && srv->listener_pid > 0 && srv->listener_pid != p->pid) {
-                int srv_slot = srv->slot;
-                pid_t srv_pid = srv->listener_pid;
-                for (int y = 0; y < 4; y++) {
-                    proc_t *sp = proc_find(srv_pid);
-                    if (!sp || sp->state != PROC_RUNNABLE) break;
-                    sched_yield();
-                    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                        srv->closed || !srv->listening || srv->local_port != port ||
-                        srv->type != s->type || srv->accept_cnt != 0) {
-                        break;
-                    }
-                }
-                if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                    srv->closed || !srv->listening) {
-                    return -ECONNREFUSED;
-                }
-            }
-            if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
+            int wrc = sock_connect_wait_listener(p, s, AF_INET, port, true, &srv);
+            if (wrc < 0) return wrc;
 
             sock_autobind_inet(s);
             ksocket_t *srv_side = sock_alloc(srv->domain, srv->type, srv->protocol, false);
@@ -1983,44 +2964,8 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (s->connected) return -EISCONN;
 
             ksocket_t *srv = NULL;
-            uint64_t retry_dl = 0;
-            for (int tries = 0; tries < 16; tries++) {
-                for (int i = 0; i <= g_max_sock_slot; i++) {
-                    ksocket_t *cand = g_socks[i];
-                    if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
-                    if (cand->local_port != port) continue;
-                    if (cand->domain == AF_INET6 || (is_v4 && cand->domain == AF_INET)) {
-                        srv = cand;
-                        break;
-                    }
-                }
-                if (srv || s->nonblock || !sched_has_other_runnable(p)) break;
-                if (proc_has_deliverable_signal(p)) return -EINTR;
-                uint64_t now = arch_time_ns();
-                if (!retry_dl) retry_dl = now + 60000000ULL;
-                if (now >= retry_dl) break;
-                sched_yield();
-            }
-            if (!srv) return -ECONNREFUSED;
-            if (!s->nonblock && srv->accept_cnt == 0 && srv->listener_pid > 0 && srv->listener_pid != p->pid) {
-                int srv_slot = srv->slot;
-                pid_t srv_pid = srv->listener_pid;
-                for (int y = 0; y < 4; y++) {
-                    proc_t *sp = proc_find(srv_pid);
-                    if (!sp || sp->state != PROC_RUNNABLE) break;
-                    sched_yield();
-                    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                        srv->closed || !srv->listening || srv->local_port != port ||
-                        srv->type != s->type || srv->accept_cnt != 0) {
-                        break;
-                    }
-                }
-                if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                    srv->closed || !srv->listening) {
-                    return -ECONNREFUSED;
-                }
-            }
-            if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
+            int wrc = sock_connect_wait_listener(p, s, AF_INET6, port, is_v4, &srv);
+            if (wrc < 0) return wrc;
 
             s->peer_is_v4 = is_v4;
             sock_autobind_inet(s);

@@ -15,6 +15,10 @@
  */
 
 #define TMPFS_INLINE_MAX   128U
+#define TMPFS_DIRECT_PAGES 4U      /* Inline direct pages for <= 16 KiB files (0 radix allocs) */
+#define TMPFS_DIR_HT_SIZE  256U    /* Lazily allocated per-dir O(1) hash buckets */
+#define TMPFS_DIR_HT_MASK  (TMPFS_DIR_HT_SIZE - 1U)
+#define TMPFS_DIR_HT_THRESH 16U
 #define TMPFS_L1_ENTRIES   256U
 #define TMPFS_L2_ENTRIES   256U
 #define TMPFS_L3_ENTRIES   256U
@@ -23,19 +27,92 @@
 #define TMPFS_MAX_SIZE     ((uint64_t)TMPFS_MAX_PAGES * PAGE_SIZE)
 
 typedef struct tmpfs_dirent {
-    char                 name[MAX_NAME + 1];
+    uint32_t             hash;
+    uint16_t             name_len;
     vnode_t             *vn;
     struct tmpfs_dirent *next;
+    struct tmpfs_dirent *prev;
+    struct tmpfs_dirent *hnext;
+    char                 name[MAX_NAME + 1];
 } tmpfs_dirent_t;
 
 typedef struct tmpfs_node {
-    uint8_t         inline_buf[TMPFS_INLINE_MAX];
-    bool            uses_pages;
-    paddr_t      ***l1;            /* [L1][L2][L3] sparse 3-level page tree */
-    uint64_t        alloc_pages;
-    tmpfs_dirent_t *children;
-    vnode_t        *parent;
+    uint8_t          inline_buf[TMPFS_INLINE_MAX];
+    bool             uses_pages;
+    paddr_t          direct_pages[TMPFS_DIRECT_PAGES];
+    paddr_t       ***l1;            /* [L1][L2][L3] sparse 3-level page tree */
+    uint64_t         alloc_pages;
+    tmpfs_dirent_t  *children;
+    tmpfs_dirent_t **dir_ht;        /* Lazily allocated O(1) dirent hash table */
+    uint32_t         dir_cnt;
+    vnode_t         *parent;
 } tmpfs_node_t;
+
+#define TMPFS_SLAB_MAX 128
+static vnode_t        *g_tmpfs_vn_slab[TMPFS_SLAB_MAX];
+static int             g_tmpfs_vn_cnt = 0;
+static tmpfs_node_t   *g_tmpfs_tn_slab[TMPFS_SLAB_MAX];
+static int             g_tmpfs_tn_cnt = 0;
+static tmpfs_dirent_t *g_tmpfs_de_slab[TMPFS_SLAB_MAX];
+static int             g_tmpfs_de_cnt = 0;
+
+static inline uint32_t tmpfs_name_hash(const char *s, size_t *len_out) {
+    uint32_t h = 2166136261U;
+    size_t n = 0;
+    while (s[n]) {
+        h ^= (uint8_t)s[n++];
+        h *= 16777619U;
+    }
+    *len_out = n;
+    return h;
+}
+
+static inline vnode_t *tmpfs_alloc_vn(void) {
+    vnode_t *vn = (g_tmpfs_vn_cnt > 0) ? g_tmpfs_vn_slab[--g_tmpfs_vn_cnt]
+                                       : (vnode_t *)kmalloc(sizeof(vnode_t));
+    if (vn) memset(vn, 0, sizeof(vnode_t));
+    return vn;
+}
+
+static inline void tmpfs_free_vn(vnode_t *vn) {
+    if (g_tmpfs_vn_cnt < TMPFS_SLAB_MAX) g_tmpfs_vn_slab[g_tmpfs_vn_cnt++] = vn;
+    else kfree(vn);
+}
+
+static inline tmpfs_node_t *tmpfs_alloc_tn(void) {
+    tmpfs_node_t *tn = (g_tmpfs_tn_cnt > 0) ? g_tmpfs_tn_slab[--g_tmpfs_tn_cnt]
+                                            : (tmpfs_node_t *)kmalloc(sizeof(tmpfs_node_t));
+    if (tn) {
+        /* Only clear metadata; inline_buf is bounded by vn->size */
+        tn->uses_pages = false;
+        tn->direct_pages[0] = 0;
+        tn->direct_pages[1] = 0;
+        tn->direct_pages[2] = 0;
+        tn->direct_pages[3] = 0;
+        tn->l1 = NULL;
+        tn->alloc_pages = 0;
+        tn->children = NULL;
+        tn->dir_ht = NULL;
+        tn->dir_cnt = 0;
+        tn->parent = NULL;
+    }
+    return tn;
+}
+
+static inline void tmpfs_free_tn(tmpfs_node_t *tn) {
+    if (g_tmpfs_tn_cnt < TMPFS_SLAB_MAX) g_tmpfs_tn_slab[g_tmpfs_tn_cnt++] = tn;
+    else kfree(tn);
+}
+
+static inline tmpfs_dirent_t *tmpfs_alloc_de(void) {
+    return (g_tmpfs_de_cnt > 0) ? g_tmpfs_de_slab[--g_tmpfs_de_cnt]
+                                : (tmpfs_dirent_t *)kmalloc(sizeof(tmpfs_dirent_t));
+}
+
+static inline void tmpfs_free_de(tmpfs_dirent_t *de) {
+    if (g_tmpfs_de_cnt < TMPFS_SLAB_MAX) g_tmpfs_de_slab[g_tmpfs_de_cnt++] = de;
+    else kfree(de);
+}
 
 static ino_t g_tmpfs_next_ino = 1;
 static const vnode_ops_t tmpfs_ops;
@@ -73,6 +150,17 @@ static bool buf_is_all_zero(const uint8_t *p, size_t n) {
 }
 
 static paddr_t tmpfs_get_page(tmpfs_node_t *tn, uint64_t pgoff, bool alloc) {
+    if (pgoff < TMPFS_DIRECT_PAGES) {
+        paddr_t pa = tn->direct_pages[pgoff];
+        if (!pa && alloc) {
+            pa = pmm_alloc_page();
+            if (!pa) return 0;
+            arch_zero_page(pa_to_va(pa));
+            tn->direct_pages[pgoff] = pa;
+            tn->alloc_pages++;
+        }
+        return pa;
+    }
     if (pgoff >= TMPFS_MAX_PAGES) return 0;
     uint32_t i1 = (uint32_t)(pgoff >> 16);
     uint32_t i2 = (uint32_t)((pgoff >> 8) & 0xFFU);
@@ -97,7 +185,7 @@ static paddr_t tmpfs_get_page(tmpfs_node_t *tn, uint64_t pgoff, bool alloc) {
         if (!alloc) return 0;
         paddr_t pa = pmm_alloc_page();
         if (!pa) return 0;
-        memset(pa_to_va(pa), 0, PAGE_SIZE);
+        arch_zero_page(pa_to_va(pa));
         tn->l1[i1][i2][i3] = pa;
         tn->alloc_pages++;
     }
@@ -105,6 +193,11 @@ static paddr_t tmpfs_get_page(tmpfs_node_t *tn, uint64_t pgoff, bool alloc) {
 }
 
 static int tmpfs_attach_page(tmpfs_node_t *tn, uint64_t pgoff, paddr_t pa) {
+    if (pgoff < TMPFS_DIRECT_PAGES) {
+        tn->direct_pages[pgoff] = pa;
+        tn->alloc_pages++;
+        return 0;
+    }
     if (pgoff >= TMPFS_MAX_PAGES) return -EFBIG;
     uint32_t i1 = (uint32_t)(pgoff >> 16);
     uint32_t i2 = (uint32_t)((pgoff >> 8) & 0xFFU);
@@ -128,6 +221,13 @@ static int tmpfs_attach_page(tmpfs_node_t *tn, uint64_t pgoff, paddr_t pa) {
 }
 
 static void tmpfs_free_page(tmpfs_node_t *tn, uint64_t pgoff) {
+    if (pgoff < TMPFS_DIRECT_PAGES) {
+        if (!tn->direct_pages[pgoff]) return;
+        pmm_ref_dec(tn->direct_pages[pgoff]);
+        tn->direct_pages[pgoff] = 0;
+        if (tn->alloc_pages > 0) tn->alloc_pages--;
+        return;
+    }
     if (!tn->l1 || pgoff >= TMPFS_MAX_PAGES) return;
     uint32_t i1 = (uint32_t)(pgoff >> 16);
     uint32_t i2 = (uint32_t)((pgoff >> 8) & 0xFFU);
@@ -139,7 +239,16 @@ static void tmpfs_free_page(tmpfs_node_t *tn, uint64_t pgoff) {
 }
 
 static void tmpfs_free_all_pages(tmpfs_node_t *tn) {
-    if (!tn->l1) return;
+    for (uint32_t d = 0; d < TMPFS_DIRECT_PAGES; d++) {
+        if (tn->direct_pages[d]) {
+            pmm_ref_dec(tn->direct_pages[d]);
+            tn->direct_pages[d] = 0;
+        }
+    }
+    if (!tn->l1) {
+        tn->alloc_pages = 0;
+        return;
+    }
     for (uint32_t i1 = 0; i1 < TMPFS_L1_ENTRIES; i1++) {
         paddr_t **l2 = tn->l1[i1];
         if (!l2) continue;
@@ -177,11 +286,11 @@ static int tmpfs_promote_to_pages(vnode_t *vn) {
 }
 
 static vnode_t *tmpfs_new_node_dev(mode_t mode, vnode_t *parent, dev_t dev) {
-    vnode_t *vn = (vnode_t *)kzalloc(sizeof(vnode_t));
-    tmpfs_node_t *tn = (tmpfs_node_t *)kzalloc(sizeof(tmpfs_node_t));
+    vnode_t *vn = tmpfs_alloc_vn();
+    tmpfs_node_t *tn = tmpfs_alloc_tn();
     if (!vn || !tn) {
-        if (vn) kfree(vn);
-        if (tn) kfree(tn);
+        if (vn) tmpfs_free_vn(vn);
+        if (tn) tmpfs_free_tn(tn);
         return NULL;
     }
     tn->parent = parent ? parent : vn;
@@ -410,32 +519,103 @@ ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
     return err;
 }
 
-static int tmpfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
-    tmpfs_node_t *tn = (tmpfs_node_t *)dir->fs_data;
-    if (strcmp(name, ".") == 0) { vnode_ref(dir); *out = dir; return 0; }
-    if (strcmp(name, "..") == 0) { vnode_ref(tn->parent); *out = tn->parent; return 0; }
+static inline tmpfs_dirent_t *tmpfs_dir_find_ent(tmpfs_node_t *tn, const char *name,
+                                                 uint32_t h, size_t nlen) {
+    if (tn->dir_ht) {
+        for (tmpfs_dirent_t *de = tn->dir_ht[h & TMPFS_DIR_HT_MASK]; de; de = de->hnext) {
+            if (de->hash == h && de->name_len == (uint16_t)nlen &&
+                memcmp(de->name, name, nlen) == 0) {
+                return de;
+            }
+        }
+        return NULL;
+    }
     for (tmpfs_dirent_t *de = tn->children; de; de = de->next) {
-        if (strcmp(de->name, name) == 0) {
-            vnode_ref(de->vn);
-            *out = de->vn;
-            return 0;
+        if (de->hash == h && de->name_len == (uint16_t)nlen &&
+            memcmp(de->name, name, nlen) == 0) {
+            return de;
         }
     }
-    return -ENOENT;
+    return NULL;
+}
+
+static void tmpfs_dir_link_ent(tmpfs_node_t *tn, tmpfs_dirent_t *de) {
+    de->prev = NULL;
+    de->next = tn->children;
+    if (tn->children) tn->children->prev = de;
+    tn->children = de;
+    tn->dir_cnt++;
+    if (!tn->dir_ht && tn->dir_cnt >= TMPFS_DIR_HT_THRESH) {
+        tmpfs_dirent_t **ht = (tmpfs_dirent_t **)kzalloc(TMPFS_DIR_HT_SIZE * sizeof(tmpfs_dirent_t *));
+        if (ht) {
+            for (tmpfs_dirent_t *cur = tn->children; cur; cur = cur->next) {
+                uint32_t b = cur->hash & TMPFS_DIR_HT_MASK;
+                cur->hnext = ht[b];
+                ht[b] = cur;
+            }
+            tn->dir_ht = ht;
+            return;
+        }
+    }
+    if (tn->dir_ht) {
+        uint32_t b = de->hash & TMPFS_DIR_HT_MASK;
+        de->hnext = tn->dir_ht[b];
+        tn->dir_ht[b] = de;
+    } else {
+        de->hnext = NULL;
+    }
+}
+
+static void tmpfs_dir_unlink_ent(tmpfs_node_t *tn, tmpfs_dirent_t *de) {
+    if (de->prev) de->prev->next = de->next;
+    else tn->children = de->next;
+    if (de->next) de->next->prev = de->prev;
+    de->prev = NULL;
+    de->next = NULL;
+    if (tn->dir_ht) {
+        tmpfs_dirent_t **hp = &tn->dir_ht[de->hash & TMPFS_DIR_HT_MASK];
+        while (*hp) {
+            if (*hp == de) {
+                *hp = de->hnext;
+                break;
+            }
+            hp = &(*hp)->hnext;
+        }
+    }
+    de->hnext = NULL;
+    if (tn->dir_cnt > 0) tn->dir_cnt--;
+}
+
+static int tmpfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
+    tmpfs_node_t *tn = (tmpfs_node_t *)dir->fs_data;
+    if (name[0] == '.') {
+        if (name[1] == '\0') { vnode_ref(dir); *out = dir; return 0; }
+        if (name[1] == '.' && name[2] == '\0') { vnode_ref(tn->parent); *out = tn->parent; return 0; }
+    }
+    size_t nlen = 0;
+    uint32_t h = tmpfs_name_hash(name, &nlen);
+    tmpfs_dirent_t *de = tmpfs_dir_find_ent(tn, name, h, nlen);
+    if (!de) return -ENOENT;
+    vnode_ref(de->vn);
+    *out = de->vn;
+    return 0;
 }
 
 static int tmpfs_add_child(vnode_t *dir, const char *name, vnode_t *child) {
     tmpfs_node_t *tn = (tmpfs_node_t *)dir->fs_data;
-    for (tmpfs_dirent_t *de = tn->children; de; de = de->next) {
-        if (strcmp(de->name, name) == 0) return -EEXIST;
-    }
-    tmpfs_dirent_t *de = (tmpfs_dirent_t *)kzalloc(sizeof(tmpfs_dirent_t));
+    size_t nlen = 0;
+    uint32_t h = tmpfs_name_hash(name, &nlen);
+    if (nlen > MAX_NAME) nlen = MAX_NAME;
+    if (tmpfs_dir_find_ent(tn, name, h, nlen)) return -EEXIST;
+    tmpfs_dirent_t *de = tmpfs_alloc_de();
     if (!de) return -ENOMEM;
-    strncpy(de->name, name, MAX_NAME);
+    de->hash = h;
+    de->name_len = (uint16_t)nlen;
+    memcpy(de->name, name, nlen);
+    de->name[nlen] = '\0';
     de->vn = child;
     vnode_ref(child);
-    de->next = tn->children;
-    tn->children = de;
+    tmpfs_dir_link_ent(tn, de);
     return 0;
 }
 
@@ -445,7 +625,6 @@ static int tmpfs_create(vnode_t *dir, const char *name, mode_t mode, vnode_t **o
     if (!vn) return -ENOMEM;
     int rc = tmpfs_add_child(dir, name, vn);
     if (rc < 0) { vnode_unref(vn); return rc; }
-    vfs_dcache_invalidate();
     *out = vn;
     return 0;
 }
@@ -456,45 +635,41 @@ static int tmpfs_mkdir(vnode_t *dir, const char *name, mode_t mode, vnode_t **ou
     int rc = tmpfs_add_child(dir, name, vn);
     if (rc < 0) { vnode_unref(vn); return rc; }
     dir->nlink++;
-    vfs_dcache_invalidate();
     *out = vn;
     return 0;
 }
 
 static int tmpfs_unlink(vnode_t *dir, const char *name, bool is_dir) {
     tmpfs_node_t *tn = (tmpfs_node_t *)dir->fs_data;
-    tmpfs_dirent_t **pp = &tn->children;
-    while (*pp) {
-        tmpfs_dirent_t *de = *pp;
-        if (strcmp(de->name, name) == 0) {
-            if (is_dir && !S_ISDIR(de->vn->mode)) return -ENOTDIR;
-            if (!is_dir && S_ISDIR(de->vn->mode)) return -EISDIR;
-            if (is_dir) {
-                tmpfs_node_t *ctn = (tmpfs_node_t *)de->vn->fs_data;
-                if (ctn && ctn->children) return -ENOTEMPTY;
-                if (dir->nlink > 2) dir->nlink--;
-            }
-            *pp = de->next;
-            if (is_dir) {
-                de->vn->nlink = 0;
-            } else if (de->vn->nlink > 0) {
-                de->vn->nlink--;
-            }
-            vnode_unref(de->vn);
-            kfree(de);
-            vfs_dcache_invalidate();
-            return 0;
-        }
-        pp = &de->next;
+    size_t nlen = 0;
+    uint32_t h = tmpfs_name_hash(name, &nlen);
+    tmpfs_dirent_t *de = tmpfs_dir_find_ent(tn, name, h, nlen);
+    if (!de) return -ENOENT;
+    if (de->vn->fs_flags & (0x10U | 0x20U)) return -EPERM;
+    if (is_dir && !S_ISDIR(de->vn->mode)) return -ENOTDIR;
+    if (!is_dir && S_ISDIR(de->vn->mode)) return -EISDIR;
+    if (is_dir) {
+        tmpfs_node_t *ctn = (tmpfs_node_t *)de->vn->fs_data;
+        if (ctn && ctn->children) return -ENOTEMPTY;
+        if (dir->nlink > 2) dir->nlink--;
     }
-    return -ENOENT;
+    tmpfs_dir_unlink_ent(tn, de);
+    bool need_inval = is_dir || de->vn->in_dcache;
+    if (is_dir) {
+        de->vn->nlink = 0;
+    } else if (de->vn->nlink > 0) {
+        de->vn->nlink--;
+    }
+    vnode_unref(de->vn);
+    tmpfs_free_de(de);
+    if (need_inval) vfs_dcache_invalidate();
+    return 0;
 }
 
 static int tmpfs_link(vnode_t *dir, const char *name, vnode_t *target) {
     int rc = tmpfs_add_child(dir, name, target);
     if (rc == 0) {
         target->nlink++;
-        vfs_dcache_invalidate();
     }
     return rc;
 }
@@ -505,7 +680,6 @@ static int tmpfs_symlink(vnode_t *dir, const char *name, const char *target) {
     tmpfs_write(vn, target, strlen(target), 0);
     int rc = tmpfs_add_child(dir, name, vn);
     vnode_unref(vn);
-    if (rc == 0) vfs_dcache_invalidate();
     return rc;
 }
 
@@ -540,24 +714,20 @@ static int tmpfs_rename(vnode_t *old_dir, const char *old_name,
 
     /* Detach old dirent directly (works even for non-empty directories) */
     tmpfs_node_t *old_tn = (tmpfs_node_t *)old_dir->fs_data;
-    tmpfs_dirent_t **pp = &old_tn->children;
-    tmpfs_dirent_t *moved = NULL;
-    while (*pp) {
-        if (strcmp((*pp)->name, old_name) == 0) {
-            moved = *pp;
-            *pp = moved->next;
-            moved->next = NULL;
-            break;
-        }
-        pp = &(*pp)->next;
-    }
+    size_t onlen = 0;
+    uint32_t oh = tmpfs_name_hash(old_name, &onlen);
+    tmpfs_dirent_t *moved = tmpfs_dir_find_ent(old_tn, old_name, oh, onlen);
     if (!moved) { vnode_unref(src); return -ENOENT; }
+    tmpfs_dir_unlink_ent(old_tn, moved);
 
-    strncpy(moved->name, new_name, MAX_NAME);
-    moved->name[MAX_NAME] = '\0';
+    size_t nnlen = 0;
+    moved->hash = tmpfs_name_hash(new_name, &nnlen);
+    if (nnlen > MAX_NAME) nnlen = MAX_NAME;
+    moved->name_len = (uint16_t)nnlen;
+    memcpy(moved->name, new_name, nnlen);
+    moved->name[nnlen] = '\0';
     tmpfs_node_t *new_tn = (tmpfs_node_t *)new_dir->fs_data;
-    moved->next = new_tn->children;
-    new_tn->children = moved;
+    tmpfs_dir_link_ent(new_tn, moved);
 
     if (S_ISDIR(src->mode) && old_dir != new_dir) {
         tmpfs_node_t *stn = (tmpfs_node_t *)src->fs_data;
@@ -677,25 +847,29 @@ static int tmpfs_truncate(vnode_t *vn, off_t new_size) {
         if (rc < 0) return rc;
     }
 
-    if (new_size < vn->size && tn->l1) {
-        uint64_t first_pg = (uint64_t)new_size / PAGE_SIZE;
-        size_t in_pg = (size_t)((uint64_t)new_size % PAGE_SIZE);
-        uint64_t old_last_pg = ((uint64_t)vn->size - 1) / PAGE_SIZE;
+    if (new_size < vn->size && tn->alloc_pages > 0) {
+        uint64_t first_pg = (uint64_t)new_size >> PAGE_SHIFT;
+        size_t in_pg = (size_t)((uint64_t)new_size & (PAGE_SIZE - 1));
+        uint64_t old_last_pg = ((uint64_t)vn->size - 1) >> PAGE_SHIFT;
         if (in_pg > 0) {
             paddr_t pa = tmpfs_get_page(tn, first_pg, false);
             if (pa) memset((uint8_t *)pa_to_va(pa) + in_pg, 0, PAGE_SIZE - in_pg);
             first_pg++;
         }
         for (uint64_t p = first_pg; p <= old_last_pg && p < TMPFS_MAX_PAGES; p++) {
-            uint32_t i1 = (uint32_t)(p / TMPFS_L2_SPAN);
-            if (!tn->l1[i1]) {
-                p = (uint64_t)(i1 + 1) * TMPFS_L2_SPAN - 1;
+            if (p < TMPFS_DIRECT_PAGES) {
+                tmpfs_free_page(tn, p);
                 continue;
             }
-            uint32_t rem = (uint32_t)(p % TMPFS_L2_SPAN);
-            uint32_t i2 = rem / TMPFS_L3_ENTRIES;
+            if (!tn->l1) break;
+            uint32_t i1 = (uint32_t)(p >> 16);
+            if (!tn->l1[i1]) {
+                p = ((uint64_t)(i1 + 1) << 16) - 1;
+                continue;
+            }
+            uint32_t i2 = (uint32_t)((p >> 8) & 0xFFU);
             if (!tn->l1[i1][i2]) {
-                p = (uint64_t)i1 * TMPFS_L2_SPAN + (uint64_t)(i2 + 1) * TMPFS_L3_ENTRIES - 1;
+                p = ((uint64_t)i1 << 16) + ((uint64_t)(i2 + 1) << 8) - 1;
                 continue;
             }
             tmpfs_free_page(tn, p);
@@ -738,16 +912,21 @@ static void tmpfs_release(vnode_t *vn) {
     tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
     if (tn) {
         tmpfs_free_all_pages(tn);
+        if (tn->dir_ht) {
+            kfree(tn->dir_ht);
+            tn->dir_ht = NULL;
+        }
+        tn->dir_cnt = 0;
         tmpfs_dirent_t *de = tn->children;
         while (de) {
             tmpfs_dirent_t *nx = de->next;
             vnode_unref(de->vn);
-            kfree(de);
+            tmpfs_free_de(de);
             de = nx;
         }
-        kfree(tn);
+        tmpfs_free_tn(tn);
     }
-    kfree(vn);
+    tmpfs_free_vn(vn);
 }
 
 static const vnode_ops_t tmpfs_ops = {

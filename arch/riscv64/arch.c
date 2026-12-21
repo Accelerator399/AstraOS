@@ -161,12 +161,12 @@ void arch_early_init(void) {
     uart[2] = 0x07; /* Enable & reset FIFO */
 }
 
-void arch_smp_boot_secondary(int cpu_idx) {
-    if (cpu_idx <= 0 || cpu_idx >= MAX_CPUS) return;
+bool arch_smp_boot_secondary(int cpu_idx) {
+    if (cpu_idx <= 0 || cpu_idx >= MAX_CPUS) return false;
     paddr_t start_pa = (paddr_t)_rv_secondary_start_pa;
     uint64_t opaque  = (uint64_t)(uintptr_t)&g_cpus[cpu_idx];
     /* OpenSBI HSM extension: eid = 0x48534D ("HSM"), fid = 0 (hart_start) */
-    sbi_call(0x48534DULL, 0, g_cpus[cpu_idx].hartid, start_pa, opaque);
+    return sbi_call(0x48534DULL, 0, g_cpus[cpu_idx].hartid, start_pa, opaque) == 0ULL;
 }
 
 void arch_smp_finish_boot(void) {
@@ -195,6 +195,33 @@ void arch_send_ipi(int target_cpu, uint32_t reason) {
     __atomic_fetch_or(&dst->ipi_pending, reason, __ATOMIC_RELEASE);
     /* OpenSBI sPI extension: eid = 0x735049 ("sPI"), fid = 0 (send_ipi) */
     sbi_call(0x735049ULL, 0, 1ULL, dst->hartid, 0);
+}
+
+void arch_klock_wait_rv(cpu_local_t *cpu) {
+    uint64_t saved_sstatus, saved_sie;
+    asm volatile("csrrci %0, sstatus, 2" : "=r"(saved_sstatus) :: "memory");
+    asm volatile("csrr %0, sie" : "=r"(saved_sie));
+    /* Enable only SSIE (bit 1) while parked in wfi so STIE does not bounce wait */
+    asm volatile("csrw sie, %0" :: "r"(1ULL << 1) : "memory");
+    if (__atomic_load_n(&g_klock_word, __ATOMIC_SEQ_CST) != 0U &&
+        __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) == 0U) {
+        asm volatile("wfi" ::: "memory");
+    }
+    asm volatile("csrc sip, %0" :: "r"(1ULL << 1) : "memory");
+    uint32_t reasons = __atomic_exchange_n(&cpu->ipi_pending, 0U, __ATOMIC_ACQ_REL);
+    if (reasons & IPI_STOP) {
+        for (;;) asm volatile("wfi");
+    }
+    if ((reasons & IPI_TLB) || __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) != 0U) {
+        arch_tlb_service_shootdown();
+    }
+    if ((reasons & IPI_RESCHED) && cpu->current) {
+        cpu->current->need_resched = true;
+    }
+    asm volatile("csrw sie, %0" :: "r"(saved_sie) : "memory");
+    if (saved_sstatus & 2ULL) {
+        asm volatile("csrsi sstatus, 2" ::: "memory");
+    }
 }
 
 void arch_tlb_service_shootdown(void) {
@@ -301,10 +328,19 @@ uint64_t arch_rtc_epoch_sec(void) {
     return g_rtc_cached_sec;
 }
 
+uint32_t g_rv_has_cboz = 0;
+uint32_t g_rv_has_sstc = 0;
+extern int rv_probe_cboz(void *buf64);
+extern int rv_probe_sstc(uint64_t val);
+
 void arch_timer_set_next(uint64_t delta_ns) {
     uint64_t delta_ticks = delta_ns / 100ULL;
     if (delta_ticks < 50) delta_ticks = 50; /* 5 us floor at 10 MHz */
     uint64_t target = read_csr_time() + delta_ticks;
+    if (__builtin_expect(g_rv_has_sstc != 0, 1)) {
+        asm volatile("csrw 0x14d, %0" :: "r"(target)); /* Sstc stimecmp */
+        return;
+    }
     sbi_call(0x54494D45ULL, 0, target, 0, 0); /* SBI TIME extension */
 }
 
@@ -313,6 +349,19 @@ void arch_init_trap(void) {
 }
 
 void arch_init_timer(void) {
+    if (cpu_id() == 0) {
+        /* Runtime-probe Zicboz (cbo.zero 64B cache-block zeroing) safely via trap fixup */
+        static uint8_t cboz_probe[64] __attribute__((aligned(64)));
+        memset(cboz_probe, 0xAA, sizeof(cboz_probe));
+        if (rv_probe_cboz(cboz_probe) && cboz_probe[0] == 0 && cboz_probe[63] == 0) {
+            g_rv_has_cboz = 1;
+        }
+        /* Runtime-probe Sstc (S-mode stimecmp CSR 0x14D) to bypass M-mode SBI ecall */
+        uint64_t probe_t = read_csr_time() + 10000000ULL;
+        if (rv_probe_sstc(probe_t)) {
+            g_rv_has_sstc = 1;
+        }
+    }
     arch_timer_set_next(TICK_INTERVAL_NS);
     /* Enable STIE (bit 5) and SSIE (bit 1, for SMP IPIs) in sie */
     uint64_t sie = (1ULL << 5) | (1ULL << 1);
@@ -583,7 +632,7 @@ pte_t *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc) {
             if (!alloc) return NULL;
             paddr_t np = pmm_alloc_page();
             if (!np) return NULL;
-            memset(pa_to_va(np), 0, PAGE_SIZE);
+            arch_zero_page(pa_to_va(np));
             pt[idx] = ((np >> 12) << 10) | RV_PTE_V;
             pt = (uint64_t *)pa_to_va(np);
         }
@@ -764,7 +813,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np1 = pmm_alloc_page();
                         if (!np1) return -1;
-                        memset(pa_to_va(np1), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np1));
                         dst_pt2[i2] = ((np1 >> 12) << 10) | RV_PTE_V;
                         dst_pt1 = (uint64_t *)pa_to_va(np1);
                     }
@@ -774,7 +823,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np0 = pmm_alloc_page();
                         if (!np0) return -1;
-                        memset(pa_to_va(np0), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np0));
                         dst_pt1[i1] = ((np0 >> 12) << 10) | RV_PTE_V;
                         dst_pt0 = (uint64_t *)pa_to_va(np0);
                     }
@@ -812,6 +861,119 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
         }
     }
     if (pages_shared) *pages_shared += shared_cnt;
+    return 0;
+}
+
+size_t arch_mmu_loan_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                           paddr_t *out_pas, bool *src_modified) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return 0;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    size_t done = 0;
+    bool modified = false;
+    vaddr_t cur = va;
+    while (done < npages) {
+        uint64_t se2 = pt2[(cur >> 30) & 0x1FF];
+        if (!(se2 & RV_PTE_V) || (se2 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) goto fail;
+        uint64_t *pt1 = (uint64_t *)pa_to_va(((se2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t se1 = pt1[(cur >> 21) & 0x1FF];
+        if (!(se1 & RV_PTE_V) || (se1 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) goto fail;
+        uint64_t *pt0 = (uint64_t *)pa_to_va(((se1 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            uint64_t e0 = pt0[i0];
+            if ((e0 & (RV_PTE_V | RV_PTE_R | RV_PTE_U)) != (RV_PTE_V | RV_PTE_R | RV_PTE_U)) {
+                goto fail;
+            }
+            if (e0 & RV_PTE_W) {
+                pt0[i0] = (e0 & ~RV_PTE_W) | RV_PTE_COW;
+                modified = true;
+            }
+            paddr_t pa = ((e0 >> 10) & 0xFFFFFFFFFFFULL) << 12;
+            pmm_ref_inc(pa);
+            out_pas[done++] = pa;
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (modified) {
+        arch_tlb_flush_mm(root_pa);
+        if (src_modified) *src_modified = true;
+    }
+    return done;
+fail:
+    if (modified) arch_tlb_flush_mm(root_pa);
+    for (size_t i = 0; i < done; i++) pmm_ref_dec(out_pas[i]);
+    return 0;
+}
+
+int arch_mmu_adopt_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                         const paddr_t *pas, uint32_t pte_flags) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return -1;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    /* Pass 1: ensure all L1/L0 page tables exist so Pass 2 cannot fail mid-way */
+    vaddr_t cur = va;
+    size_t rem = npages;
+    while (rem > 0) {
+        uint64_t i2 = (cur >> 30) & 0x1FF;
+        uint64_t de2 = pt2[i2];
+        uint64_t *pt1;
+        if (de2 & RV_PTE_V) {
+            if (de2 & (RV_PTE_R | RV_PTE_W | RV_PTE_X)) return -1;
+            pt1 = (uint64_t *)pa_to_va(((de2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        } else {
+            paddr_t np1 = pmm_alloc_page();
+            if (!np1) return -1;
+            arch_zero_page(pa_to_va(np1));
+            pt2[i2] = ((np1 >> 12) << 10) | RV_PTE_V;
+            pt1 = (uint64_t *)pa_to_va(np1);
+        }
+        uint64_t i1 = (cur >> 21) & 0x1FF;
+        uint64_t de1 = pt1[i1];
+        if (de1 & RV_PTE_V) {
+            if (de1 & (RV_PTE_R | RV_PTE_W | RV_PTE_X)) return -1;
+        } else {
+            paddr_t np0 = pmm_alloc_page();
+            if (!np0) return -1;
+            arch_zero_page(pa_to_va(np0));
+            pt1[i1] = ((np0 >> 12) << 10) | RV_PTE_V;
+        }
+        size_t span = 512 - (size_t)((cur >> 12) & 0x1FF);
+        if (span > rem) span = rem;
+        cur += span * PAGE_SIZE;
+        rem -= span;
+    }
+
+    /* Pass 2: atomic PTE installation / identity fast-path */
+    uint64_t base_flags = arch_make_pte(0, pte_flags);
+    bool need_flush = false;
+    cur = va;
+    size_t done = 0;
+    while (done < npages) {
+        uint64_t de2 = pt2[(cur >> 30) & 0x1FF];
+        uint64_t *pt1 = (uint64_t *)pa_to_va(((de2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t de1 = pt1[(cur >> 21) & 0x1FF];
+        uint64_t *pt0 = (uint64_t *)pa_to_va(((de1 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            paddr_t pa = pas[done++];
+            uint64_t new_e = ((pa >> 12) << 10) | base_flags;
+            uint64_t old_e = pt0[i0];
+            if (old_e == new_e) {
+                pmm_ref_dec(pa);
+            } else {
+                if (old_e & (RV_PTE_V | RV_PTE_PROTNONE)) {
+                    pmm_ref_dec(((old_e >> 10) & 0xFFFFFFFFFFFULL) << 12);
+                    need_flush = true;
+                }
+                pt0[i0] = new_e;
+            }
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (need_flush) {
+        arch_tlb_flush_mm(root_pa);
+    }
     return 0;
 }
 
@@ -891,12 +1053,12 @@ _Static_assert(offsetof(cpu_local_t, kstack_top) == 8, "cpu_local_t.kstack_top o
 _Static_assert(offsetof(cpu_local_t, uaccess_fixup_pc) == 16, "cpu_local_t.uaccess_fixup_pc offset");
 _Static_assert(offsetof(cpu_local_t, scratch_sp) == 24, "cpu_local_t.scratch_sp offset");
 
-static void rv_trap_handler_locked(trapframe_t *tf, bool from_user) {
-    uint64_t scause = tf->scause;
+static __attribute__((noinline)) void rv_trap_handler_slow(trapframe_t *tf, uint64_t scause) {
     bool is_irq = (scause >> 63) != 0;
     uint64_t code = scause & 0x7FFFFFFFFFFFFFFFULL;
+    bool from_user = (tf->sstatus & (1ULL << 8)) == 0;
 
-    if (from_user && g_current) {
+    if (from_user && g_current != NULL) {
         g_current->tf = tf;
     }
 
@@ -919,27 +1081,6 @@ static void rv_trap_handler_locked(trapframe_t *tf, bool from_user) {
                              g_current->has_saved_sigmask ||
                              g_current->syscall_restart, 0)) {
             proc_check_signals(tf);
-        }
-        return;
-    }
-
-    /* Synchronous exceptions */
-    if (code == 8) { /* Environment call from U-mode */
-        tf->sepc += 4;
-        syscall_dispatch(tf);
-        if (g_current) {
-            if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
-                sched_check_rt_preempt();
-            }
-            if (__builtin_expect(g_current->sig_pending != 0 ||
-                                 g_current->has_saved_sigmask ||
-                                 g_current->syscall_restart, 0)) {
-                proc_check_signals(tf);
-            }
-            if (__builtin_expect(g_current->need_resched, 0)) {
-                g_current->need_resched = false;
-                sched_preempt();
-            }
         }
         return;
     }
@@ -987,6 +1128,13 @@ static void rv_trap_handler_locked(trapframe_t *tf, bool from_user) {
         return;
     }
 
+    /* Boot-time ISA probe fixup (illegal instruction in S-mode with active fixup) */
+    if (!from_user && code == 2 && g_uaccess_fixup_pc != 0) {
+        tf->sepc = g_uaccess_fixup_pc;
+        g_uaccess_fixup_pc = 0;
+        return;
+    }
+
     /* Lazy FPU activation: illegal instruction while sstatus.FS == Off */
     if (code == 2 && from_user && g_current && (tf->sstatus & (3ULL << 13)) == 0) {
         cpu_local_t *cpu = cpu_this();
@@ -1021,8 +1169,7 @@ static void rv_trap_handler_locked(trapframe_t *tf, bool from_user) {
            cpu_id(), scause, (void *)tf->stval, (void *)tf->sepc, (void *)tf->regs[2]);
 }
 
-void rv_trap_handler(trapframe_t *tf) {
-    uint64_t scause = tf->scause;
+static __attribute__((noinline)) void rv_trap_handler_smp(trapframe_t *tf, uint64_t scause) {
     bool is_irq = (scause >> 63) != 0;
     uint64_t code = scause & 0x7FFFFFFFFFFFFFFFULL;
     bool from_user = (tf->sstatus & (1ULL << 8)) == 0;
@@ -1037,6 +1184,9 @@ void rv_trap_handler(trapframe_t *tf) {
         }
         if ((reasons & IPI_TLB) || __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) != 0U) {
             arch_tlb_service_shootdown();
+        }
+        if ((reasons & IPI_RESCHED) && cpu->current) {
+            cpu->current->need_resched = true;
         }
         if (!from_user) {
             return;
@@ -1071,8 +1221,63 @@ void rv_trap_handler(trapframe_t *tf) {
         }
         took_klock = true;
     }
-    rv_trap_handler_locked(tf, from_user);
+
+    if (__builtin_expect(scause == 8ULL, 1)) {
+        proc_t *cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) cur->tf = tf;
+        tf->sepc += 4;
+        syscall_dispatch(tf);
+        cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) {
+            if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+                sched_check_rt_preempt();
+            }
+            if (__builtin_expect(cur->sig_pending != 0 ||
+                                 cur->has_saved_sigmask ||
+                                 cur->syscall_restart, 0)) {
+                proc_check_signals(tf);
+            }
+            if (__builtin_expect(cur->need_resched, 0)) {
+                cur->need_resched = false;
+                sched_preempt();
+            }
+        }
+    } else {
+        rv_trap_handler_slow(tf, scause);
+    }
+
     if (took_klock) {
         klock_release();
     }
+}
+
+void rv_trap_handler(trapframe_t *tf) {
+    uint64_t scause = tf->scause;
+    if (__builtin_expect(g_smp_online_cpus > 1U, 0)) {
+        rv_trap_handler_smp(tf, scause);
+        return;
+    }
+    if (__builtin_expect(scause == 8ULL, 1)) {
+        proc_t *cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) cur->tf = tf;
+        tf->sepc += 4;
+        syscall_dispatch(tf);
+        cur = g_current;
+        if (__builtin_expect(cur != NULL, 1)) {
+            if (__builtin_expect(g_rt_timer_earliest_ns != 0, 0)) {
+                sched_check_rt_preempt();
+            }
+            if (__builtin_expect(cur->sig_pending != 0 ||
+                                 cur->has_saved_sigmask ||
+                                 cur->syscall_restart, 0)) {
+                proc_check_signals(tf);
+            }
+            if (__builtin_expect(cur->need_resched, 0)) {
+                cur->need_resched = false;
+                sched_preempt();
+            }
+        }
+        return;
+    }
+    rv_trap_handler_slow(tf, scause);
 }

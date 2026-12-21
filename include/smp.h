@@ -12,6 +12,7 @@
 #define IPI_RESCHED     (1U << 0)
 #define IPI_TLB         (1U << 1)
 #define IPI_STOP        (1U << 2)
+#define IPI_KLOCK       (1U << 3)
 
 /* Synchronous TLB shootdown request kinds */
 #define TLB_REQ_NONE    0U
@@ -60,16 +61,23 @@ extern volatile uint32_t g_smp_online_cpus;
 extern volatile uint32_t g_smp_online_mask;
 extern volatile uint32_t g_klock_word;
 extern volatile uint32_t g_klock_rt_want;
+extern volatile uint32_t g_klock_waiters;
 
-/* Fast O(1) per-CPU pointer accessor (volatile prevents hoisting across task migration) */
-static inline cpu_local_t *cpu_this(void) {
-    cpu_local_t *c;
+/* Fixed per-CPU register variable (zero-overhead 1-insn access & full GCC CSE):
+ *   RV64: tp ($x4) = &g_cpus[cpu_id] in S-mode (swapped with sscratch on U-mode entry/exit)
+ *   LA64: $r2 ($tp) = &g_cpus[cpu_id] in PLV0 (reloaded from CSR_SAVE1 on U-mode trap entry) */
 #if defined(ARCH_RISCV64)
-    asm volatile("mv %0, tp" : "=r"(c));
+register cpu_local_t *g_tp_cpu __asm__("tp");
 #elif defined(ARCH_LOONGARCH64)
-    asm volatile("csrrd %0, 0x31" : "=r"(c));
+register cpu_local_t *g_tp_cpu __asm__("$r2");
 #endif
-    return c;
+
+static inline cpu_local_t *cpu_this(void) {
+    return g_tp_cpu;
+}
+
+static inline void cpu_this_reload_barrier(void) {
+    asm volatile("" : "+r"(g_tp_cpu) :: "memory");
 }
 
 static inline int cpu_id(void) {
@@ -77,7 +85,12 @@ static inline int cpu_id(void) {
 }
 
 static inline void arch_cpu_relax(void) {
+#if defined(ARCH_RISCV64)
+    /* Zihintpause (encoded in FENCE space, safe NOP on all RV64, yields QEMU RR TCG) */
+    asm volatile(".word 0x0100000f" ::: "memory");
+#else
     asm volatile("" ::: "memory");
+#endif
 }
 
 /* Simple spinlock for low-level subsystems (UART/console, etc.) */
@@ -90,6 +103,7 @@ static inline void kspin_init(kspinlock_t *lk) {
 }
 
 static inline void kspin_lock(kspinlock_t *lk) {
+    if (__builtin_expect(g_smp_online_cpus <= 1U, 1)) return;
     while (__atomic_exchange_n(&lk->locked, 1U, __ATOMIC_ACQUIRE) != 0U) {
         while (__atomic_load_n(&lk->locked, __ATOMIC_RELAXED) != 0U) {
             arch_cpu_relax();
@@ -98,14 +112,17 @@ static inline void kspin_lock(kspinlock_t *lk) {
 }
 
 static inline void kspin_unlock(kspinlock_t *lk) {
+    if (__builtin_expect(g_smp_online_cpus <= 1U, 1)) return;
     __atomic_store_n(&lk->locked, 0U, __ATOMIC_RELEASE);
 }
 
 /* Global kernel lock (services pending TLB shootdowns while spinning to prevent deadlock) */
 void klock_acquire_slow(cpu_local_t *cpu);
 void klock_acquire_rt(void);
+void klock_wake_waiters(int self_id);
 
 static inline void klock_acquire(void) {
+    if (__builtin_expect(g_smp_online_cpus <= 1U, 1)) return;
     cpu_local_t *cpu = cpu_this();
     if (__builtin_expect(__atomic_load_n(&g_klock_rt_want, __ATOMIC_RELAXED) == 0U &&
                          __atomic_exchange_n(&g_klock_word, 1U, __ATOMIC_ACQUIRE) == 0U, 1)) {
@@ -116,9 +133,13 @@ static inline void klock_acquire(void) {
 }
 
 static inline void klock_release(void) {
+    if (__builtin_expect(g_smp_online_cpus <= 1U, 1)) return;
     cpu_local_t *cpu = cpu_this();
     cpu->klock_held = 0U;
-    __atomic_store_n(&g_klock_word, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_klock_word, 0U, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&g_klock_waiters, __ATOMIC_RELAXED) != 0U, 0)) {
+        klock_wake_waiters(cpu->cpu_id);
+    }
 }
 
 static inline bool klock_is_held(void) {
@@ -130,7 +151,7 @@ void smp_init_bsp(uint64_t boot_hartid);
 void smp_start_secondaries(void);
 void kmain_secondary(int cpu_idx) __attribute__((noreturn));
 
-void arch_smp_boot_secondary(int cpu_idx);
+bool arch_smp_boot_secondary(int cpu_idx);
 void arch_smp_finish_boot(void);
 void arch_init_secondary(int cpu_idx);
 void arch_send_ipi(int target_cpu, uint32_t reason);

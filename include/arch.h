@@ -162,6 +162,10 @@ int      arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                                   bool *src_modified, uint64_t *pages_shared,
                                   struct vnode *shared_vn, off_t vma_file_off,
                                   vaddr_t vma_start);
+size_t   arch_mmu_loan_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                             paddr_t *out_pas, bool *src_modified);
+int      arch_mmu_adopt_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                              const paddr_t *pas, uint32_t pte_flags);
 pte_t   *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc);
 vaddr_t  arch_mmu_next_mapped(paddr_t root_pa, vaddr_t va, vaddr_t end);
 vaddr_t  arch_mmu_check_user_range(paddr_t root_pa, vaddr_t start, vaddr_t end, bool need_write);
@@ -193,6 +197,11 @@ void     arch_user_access_begin(void);
 void     arch_user_access_end(void);
 int      arch_uaccess_copy(void *dst, const void *src, size_t len);
 ssize_t  arch_uaccess_strncpy(char *kdst, const char *usrc, size_t limit);
+void     arch_zero_page(void *kva);
+void     arch_copy_page(void *dst, const void *src);
+#if defined(ARCH_LOONGARCH64)
+void    *arch_fast_memcpy(void *dst, const void *src, size_t n);
+#endif
 
 /* Block device init (VirtIO-MMIO on RV64, VirtIO-PCI on LA64) */
 int      arch_blk_init(void);
