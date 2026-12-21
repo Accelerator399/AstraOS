@@ -20,10 +20,14 @@ SECTIONS
     _boot_stack_bottom = .;
     . += 32768;
     _boot_stack_top = .;
+    _boot_stack1_bottom = .;
+    . += 32768;
+    _boot_stack1_top = .;
     _boot_end = .;
 
-    _boot_pgtbl_va     = KERNEL_VBASE + _boot_pgtbl;
-    _boot_stack_top_va = KERNEL_VBASE + _boot_stack_top;
+    _boot_pgtbl_va      = KERNEL_VBASE + _boot_pgtbl;
+    _boot_stack_top_va  = KERNEL_VBASE + _boot_stack_top;
+    _boot_stack1_top_va = KERNEL_VBASE + _boot_stack1_top;
 
     /* High-half kernel: VMA = KERNEL_VBASE + PA */
     . = KERNEL_VBASE + _boot_end;

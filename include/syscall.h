@@ -154,6 +154,7 @@
 #define SYS_getrusage       165
 #define SYS_umask           166
 #define SYS_prctl           167
+#define SYS_getcpu          168
 #define SYS_gettimeofday    169
 #define SYS_adjtimex        171
 #define SYS_getpid          172

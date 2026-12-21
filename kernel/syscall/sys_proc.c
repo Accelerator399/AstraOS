@@ -524,7 +524,9 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         if (cpusetsize == 0 || (cpusetsize & (sizeof(uint64_t) - 1)) != 0) return -EINVAL;
         proc_t *t = (pid == 0) ? p : proc_find(pid);
         if (!t || t->state == PROC_ZOMBIE) return -ESRCH;
-        uint64_t mask = 1ULL;
+        uint32_t online = g_smp_online_mask ? g_smp_online_mask : 1U;
+        uint64_t mask = (uint64_t)(t->cpu_affinity_mask & online);
+        if (mask == 0) mask = (uint64_t)online;
         if (copy_to_user(a2, &mask, sizeof(mask)) < 0) return -EFAULT;
         return (int64_t)sizeof(mask);
     }
@@ -539,7 +541,25 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         uint64_t mask = 0;
         size_t copy_sz = MIN(cpusetsize, sizeof(mask));
         if (copy_from_user(&mask, a2, copy_sz) < 0) return -EFAULT;
-        if ((mask & 1ULL) == 0) return -EINVAL;
+        uint32_t online = g_smp_online_mask ? g_smp_online_mask : 1U;
+        uint32_t allowed = (uint32_t)(mask & (uint64_t)online);
+        if (allowed == 0) return -EINVAL;
+        t->cpu_affinity_mask = allowed;
+        if (t == p && (allowed & (1U << cpu_id())) == 0) {
+            sched_preempt();
+        } else if (t != p && t->on_cpu >= 0 && t->on_cpu != (int)cpu_id() &&
+                   (allowed & (1U << t->on_cpu)) == 0) {
+            t->need_resched = true;
+            arch_send_ipi((uint32_t)t->on_cpu, IPI_RESCHED);
+        }
+        return 0;
+    }
+
+    case SYS_getcpu: {
+        uint32_t cpu = cpu_id();
+        uint32_t node = 0;
+        if (a0 && copy_to_user(a0, &cpu, sizeof(cpu)) < 0) return -EFAULT;
+        if (a1 && copy_to_user(a1, &node, sizeof(node)) < 0) return -EFAULT;
         return 0;
     }
 

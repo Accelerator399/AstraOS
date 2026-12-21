@@ -2,6 +2,7 @@
 #include "ext4.h"
 #include "mm.h"
 #include "proc.h"
+#include "smp.h"
 #include "arch.h"
 #include "syscall.h"
 #include "console.h"
@@ -979,9 +980,34 @@ struct pipe_buf {
     size_t   head;
     size_t   tail;
     size_t   count;
+    size_t   reserved_wr;
+    size_t   reserved_rd;
+    uint32_t io_in_flight;
+    uint32_t wr_waiters;
+    uint32_t rd_waiters;
     uint32_t readers;
     uint32_t writers;
+    bool     defer_free;
 };
+
+static inline void pipe_io_done(pipe_buf_t *p) {
+    if (p->io_in_flight > 0) p->io_in_flight--;
+    if (p->defer_free && p->io_in_flight == 0) {
+        kfree(p->data);
+        kfree(p);
+    }
+}
+
+static inline bool pipe_can_unlock_uaccess(size_t len) {
+    if (g_smp_online_cpus <= 1U || len < 2048U) return false;
+    if (g_rt_timer_earliest_ns != 0 || sched_pm_qos_is_zero()) return false;
+    proc_t *cur = proc_current();
+    return cur && cur->mm && cur->mm->refcount == 1U && klock_is_held();
+}
+
+static inline bool pipe_uaddr_valid(vaddr_t uaddr, size_t len) {
+    return uaddr >= PAGE_SIZE && uaddr < USER_VA_MAX && len <= USER_VA_MAX - uaddr;
+}
 
 int pipe_create(file_t **rfile, file_t **wfile, uint32_t flags) {
     pipe_buf_t *p = (pipe_buf_t *)kzalloc(sizeof(pipe_buf_t));
@@ -1024,7 +1050,7 @@ bool pipe_can_read(pipe_buf_t *p) {
 }
 
 bool pipe_can_write(pipe_buf_t *p) {
-    return !p || p->count < p->cap || p->readers == 0;
+    return !p || p->count + p->reserved_wr < p->cap || p->readers == 0;
 }
 
 size_t pipe_count(pipe_buf_t *p) {
@@ -1046,6 +1072,10 @@ int pipe_set_cap(pipe_buf_t *p, size_t req_cap) {
     if (cap > max_cap) cap = max_cap;
     if (p->count > cap) return -EBUSY;
     if (cap == p->cap) return (int)cap;
+    while (p->io_in_flight > 0) {
+        sched_sleep(p, 100000ULL);
+    }
+    if (p->count > cap) return -EBUSY;
     uint8_t *ndata = (uint8_t *)kmalloc(cap);
     if (!ndata) return -ENOMEM;
     if (p->count > 0) {
@@ -1072,8 +1102,10 @@ uint32_t pipe_poll_mask(file_t *f) {
         if (p->count > 0) m |= 0x0001U; /* POLLIN */
         if (p->writers == 0) m |= 0x0010U; /* POLLHUP */
     } else {
+        size_t used = p->count + p->reserved_wr;
+        size_t avail = (p->cap > used) ? (p->cap - used) : 0;
         if (p->readers == 0) m |= 0x0008U | 0x0004U; /* POLLERR | POLLOUT */
-        else if (p->cap - p->count >= PAGE_SIZE || p->count == 0) m |= 0x0004U; /* POLLOUT */
+        else if (avail >= PAGE_SIZE || used == 0) m |= 0x0004U; /* POLLOUT */
     }
     return m;
 }
@@ -1083,11 +1115,21 @@ static ssize_t pipe_read(file_t *f, void *buf, size_t len) {
     if (!p) return -EBADF;
     if (len == 0) return 0;
 
-    while (p->count == 0) {
-        if (p->writers == 0) return 0; /* EOF */
-        if (f->flags & O_NONBLOCK) return -EAGAIN;
-        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
-        sched_sleep(p, 0);
+    for (;;) {
+        while (p->count == 0) {
+            if (p->writers == 0) return 0; /* EOF */
+            if (f->flags & O_NONBLOCK) return -EAGAIN;
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            sched_sleep(p, 0);
+        }
+        if (p->reserved_rd != 0) {
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            p->rd_waiters++;
+            sched_sleep(&p->reserved_rd, 100000ULL);
+            p->rd_waiters--;
+            continue;
+        }
+        break;
     }
 
     size_t n = MIN(len, p->count);
@@ -1098,13 +1140,14 @@ static ssize_t pipe_read(file_t *f, void *buf, size_t len) {
         memcpy(dst + first, p->data, n - first);
     }
     p->count -= n;
-    if (p->count == 0) {
+    if (p->count == 0 && p->reserved_wr == 0) {
         p->head = 0;
         p->tail = 0;
     } else {
         p->head = (p->head + n) & (p->cap - 1);
     }
-    sched_wake(p);
+    if (n >= 2048U) sched_wake_kick(p);
+    else sched_wake(p);
     return (ssize_t)n;
 }
 
@@ -1113,28 +1156,63 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
     pipe_buf_t *p = f->pipe;
     if (len == 0) return 0;
 
-    while (p->count == 0) {
-        if (p->writers == 0) return 0; /* EOF */
-        if (f->flags & O_NONBLOCK) return -EAGAIN;
-        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
-        sched_sleep(p, 0);
+    for (;;) {
+        while (p->count == 0) {
+            if (p->writers == 0) return 0; /* EOF */
+            if (f->flags & O_NONBLOCK) return -EAGAIN;
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            sched_sleep(p, 0);
+        }
+        if (p->reserved_rd != 0) {
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            p->rd_waiters++;
+            sched_sleep(&p->reserved_rd, 100000ULL);
+            p->rd_waiters--;
+            continue;
+        }
+        break;
     }
 
     size_t n = MIN(len, p->count);
-    size_t first = MIN(n, p->cap - p->head);
-    if (copy_to_user(ubuf, p->data + p->head, first) < 0) return -EFAULT;
-    if (n > first) {
-        if (copy_to_user(ubuf + first, p->data, n - first) < 0) return -EFAULT;
+    if (pipe_can_unlock_uaccess(n)) {
+        if (!pipe_uaddr_valid(ubuf, n)) return -EFAULT;
+        uint8_t *buf = p->data;
+        size_t cap = p->cap;
+        size_t head = p->head;
+        size_t first = MIN(n, cap - head);
+        p->reserved_rd = n;
+        p->io_in_flight++;
+        klock_release();
+        int urc = arch_uaccess_copy((void *)(uintptr_t)ubuf, buf + head, first);
+        if (urc == 0 && n > first) {
+            urc = arch_uaccess_copy((void *)(uintptr_t)(ubuf + first), buf, n - first);
+        }
+        klock_acquire();
+        p->reserved_rd = 0;
+        if (p->rd_waiters > 0) sched_wake(&p->reserved_rd);
+        if (p->defer_free) {
+            pipe_io_done(p);
+            return (urc < 0) ? -EFAULT : (ssize_t)n;
+        }
+        pipe_io_done(p);
+        if (urc < 0) return -EFAULT;
+    } else {
+        size_t first = MIN(n, p->cap - p->head);
+        if (copy_to_user(ubuf, p->data + p->head, first) < 0) return -EFAULT;
+        if (n > first) {
+            if (copy_to_user(ubuf + first, p->data, n - first) < 0) return -EFAULT;
+        }
     }
 
     p->count -= n;
-    if (p->count == 0) {
+    if (p->count == 0 && p->reserved_wr == 0) {
         p->head = 0;
         p->tail = 0;
     } else {
         p->head = (p->head + n) & (p->cap - 1);
     }
-    sched_wake(p);
+    if (n >= 2048U) sched_wake_kick(p);
+    else sched_wake(p);
     return (ssize_t)n;
 }
 
@@ -1143,11 +1221,21 @@ ssize_t pipe_peek(file_t *f, void *buf, size_t len) {
     pipe_buf_t *p = f->pipe;
     if (len == 0) return 0;
 
-    while (p->count == 0) {
-        if (p->writers == 0) return 0; /* EOF */
-        if (f->flags & O_NONBLOCK) return -EAGAIN;
-        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
-        sched_sleep(p, 0);
+    for (;;) {
+        while (p->count == 0) {
+            if (p->writers == 0) return 0; /* EOF */
+            if (f->flags & O_NONBLOCK) return -EAGAIN;
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            sched_sleep(p, 0);
+        }
+        if (p->reserved_rd != 0) {
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            p->rd_waiters++;
+            sched_sleep(&p->reserved_rd, 100000ULL);
+            p->rd_waiters--;
+            continue;
+        }
+        break;
     }
 
     size_t n = MIN(len, p->count);
@@ -1173,20 +1261,31 @@ static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
             if (g_current) proc_send_signal(g_current, SIGPIPE);
             return -EPIPE;
         }
-        if (p->count >= p->cap) {
+        if (p->reserved_wr != 0) {
+            if (proc_has_deliverable_signal(g_current)) {
+                return written > 0 ? (ssize_t)written : -ERESTARTSYS;
+            }
+            p->wr_waiters++;
+            sched_sleep(&p->reserved_wr, 100000ULL);
+            p->wr_waiters--;
+            continue;
+        }
+        size_t used = p->count + p->reserved_wr;
+        if (used >= p->cap) {
             if (f->flags & O_NONBLOCK) {
                 return written > 0 ? (ssize_t)written : -EAGAIN;
             }
             if (written > 0) return (ssize_t)written;
             if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            sched_wake_kick(p);
             sched_sleep(p, 0);
             continue;
         }
-        if (p->count == 0) {
+        if (p->count == 0 && p->reserved_wr == 0 && p->reserved_rd == 0) {
             p->head = 0;
             p->tail = 0;
         }
-        size_t space = p->cap - p->count;
+        size_t space = p->cap - used;
         size_t chunk = MIN(len - written, space);
         size_t first = MIN(chunk, p->cap - p->tail);
         memcpy(p->data + p->tail, src + written, first);
@@ -1196,7 +1295,8 @@ static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
         p->tail = (p->tail + chunk) & (p->cap - 1);
         p->count += chunk;
         written += chunk;
-        sched_wake(p);
+        if (chunk >= 2048U) sched_wake_kick(p);
+        else sched_wake(p);
     }
     return (ssize_t)written;
 }
@@ -1216,34 +1316,83 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
             if (g_current) proc_send_signal(g_current, SIGPIPE);
             return -EPIPE;
         }
-        if (p->count >= p->cap) {
+        if (p->reserved_wr != 0) {
+            if (proc_has_deliverable_signal(g_current)) {
+                return written > 0 ? (ssize_t)written : -ERESTARTSYS;
+            }
+            p->wr_waiters++;
+            sched_sleep(&p->reserved_wr, 100000ULL);
+            p->wr_waiters--;
+            continue;
+        }
+        size_t used = p->count + p->reserved_wr;
+        if (used >= p->cap) {
             if (f->flags & O_NONBLOCK) {
                 return written > 0 ? (ssize_t)written : -EAGAIN;
             }
             if (written > 0) return (ssize_t)written;
             if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            sched_wake_kick(p);
             sched_sleep(p, 0);
             continue;
         }
-        if (p->count == 0) {
+        if (p->count == 0 && p->reserved_wr == 0 && p->reserved_rd == 0) {
             p->head = 0;
             p->tail = 0;
         }
-        size_t space = p->cap - p->count;
+        size_t space = p->cap - used;
         size_t chunk = MIN(len - written, space);
-        size_t first = MIN(chunk, p->cap - p->tail);
-        if (copy_from_user(p->data + p->tail, ubuf + written, first) < 0) {
-            return written > 0 ? (ssize_t)written : -EFAULT;
+        if (chunk >= p->cap && p->cap >= 16384U && pipe_can_unlock_uaccess(chunk)) {
+            chunk = p->cap >> 1; /* Double-buffer pipeline for dual-core bw_pipe */
         }
-        if (chunk > first) {
-            if (copy_from_user(p->data, ubuf + written + first, chunk - first) < 0) {
+        if (pipe_can_unlock_uaccess(chunk)) {
+            if (!pipe_uaddr_valid(ubuf + written, chunk)) {
                 return written > 0 ? (ssize_t)written : -EFAULT;
+            }
+            uint8_t *buf = p->data;
+            size_t cap = p->cap;
+            size_t tail = p->tail;
+            size_t first = MIN(chunk, cap - tail);
+            p->reserved_wr = chunk;
+            p->io_in_flight++;
+            klock_release();
+            int urc = arch_uaccess_copy(buf + tail, (const void *)(uintptr_t)(ubuf + written), first);
+            if (urc == 0 && chunk > first) {
+                urc = arch_uaccess_copy(buf, (const void *)(uintptr_t)(ubuf + written + first), chunk - first);
+            }
+            klock_acquire();
+            p->reserved_wr = 0;
+            if (p->wr_waiters > 0) sched_wake(&p->reserved_wr);
+            if (p->defer_free) {
+                pipe_io_done(p);
+                if (written > 0) return (ssize_t)written;
+                if (urc < 0) return -EFAULT;
+                if (g_current) proc_send_signal(g_current, SIGPIPE);
+                return -EPIPE;
+            }
+            pipe_io_done(p);
+            if (urc < 0) return written > 0 ? (ssize_t)written : -EFAULT;
+            if (p->readers == 0) {
+                if (written > 0) return (ssize_t)written;
+                if (g_current) proc_send_signal(g_current, SIGPIPE);
+                return -EPIPE;
+            }
+        } else {
+            size_t first = MIN(chunk, p->cap - p->tail);
+            if (copy_from_user(p->data + p->tail, ubuf + written, first) < 0) {
+                return written > 0 ? (ssize_t)written : -EFAULT;
+            }
+            if (chunk > first) {
+                if (copy_from_user(p->data, ubuf + written + first, chunk - first) < 0) {
+                    return written > 0 ? (ssize_t)written : -EFAULT;
+                }
             }
         }
         p->tail = (p->tail + chunk) & (p->cap - 1);
         p->count += chunk;
         written += chunk;
-        sched_wake(p);
+        if (chunk >= 2048U) sched_wake_kick(p);
+        else sched_wake(p);
     }
     return (ssize_t)written;
 }
@@ -1257,9 +1406,15 @@ static void pipe_close(file_t *f) {
         if (p->readers > 0) p->readers--;
     }
     sched_wake(p);
+    if (p->wr_waiters > 0) sched_wake(&p->reserved_wr);
+    if (p->rd_waiters > 0) sched_wake(&p->reserved_rd);
     if (p->readers == 0 && p->writers == 0) {
-        kfree(p->data);
-        kfree(p);
+        if (p->io_in_flight > 0) {
+            p->defer_free = true;
+        } else {
+            kfree(p->data);
+            kfree(p);
+        }
     }
     f->pipe = NULL;
 }

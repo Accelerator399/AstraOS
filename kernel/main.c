@@ -418,9 +418,9 @@ void contest_runner_main(void) {
 }
 
 void kmain(uint64_t arg0, uint64_t arg1) {
-    (void)arg0;
     (void)arg1;
 
+    smp_init_bsp(arg0);
     arch_early_init();
     console_init();
     print_banner();
@@ -492,6 +492,11 @@ void kmain(uint64_t arg0, uint64_t arg1) {
     /* 5. Initialize Process Subsystem & EEVDF Scheduler */
     sched_init();
     proc_init();
+
+    /* 6. Bring up secondary CPU for dual-core SMP execution */
+    klock_acquire();
+    smp_start_secondaries();
+    klock_release();
 
     /* Enter scheduler loop (never returns) */
     sched_run();

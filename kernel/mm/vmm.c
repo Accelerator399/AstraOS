@@ -893,7 +893,11 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             memcpy(pa_to_va(new_pa), pa_to_va(old_pa), PAGE_SIZE);
             *pte = arch_make_pte(new_pa, new_flags);
             pmm_ref_dec(old_pa);
-            arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
+            if (mm->refcount > 1U) {
+                arch_tlb_flush_mm_va(mm->pgtbl_pa, page_va);
+            } else {
+                arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
+            }
             g_stats.cow_page_copies++;
             return 0;
         }

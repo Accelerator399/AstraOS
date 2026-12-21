@@ -14,6 +14,7 @@
 .equ CSR_PWCH,      0x1d
 .equ CSR_STLBPS,    0x1e
 .equ CSR_SAVE0,     0x30
+.equ CSR_SAVE1,     0x31
 .equ CSR_TLBRENTRY, 0x88
 .equ CSR_TLBRSAVE,  0x8b
 .equ CSR_TLBREHI,   0x8e
@@ -24,10 +25,14 @@
 .section .text.boot, "ax"
 .global _start
 _start:
-    /* Only CPU 0 boots; park other CPUs */
+    /* CPU 0 boots BSP; CPU 1 waits for release if started at _start; park CPU >= 2 */
     csrrd   $t0, 0x20           /* CSR_CPUID */
     andi    $t0, $t0, 0x1ff
-    bnez    $t0, _park_cpu
+    beqz    $t0, _bsp_boot
+    li.w    $t1, 1
+    beq     $t0, $t1, _la_secondary_wait
+    b       _park_cpu
+_bsp_boot:
 
     /* Configure DMW0 (0x8000... uncached MMIO, PLV0) */
     li.d    $t0, 0x8000000000000001
@@ -87,6 +92,70 @@ _start:
     la.abs  $t0, _start_high
     jirl    $zero, $t0, 0
 
+.balign 8
+.global _la_smp_go
+_la_smp_go:
+    .dword  0
+.global _la_smp_cpu1_ptr
+_la_smp_cpu1_ptr:
+    .dword  0
+
+_la_secondary_wait:
+    la.local $t0, _la_smp_go
+1:
+    ld.d    $t1, $t0, 0
+    dbar    0
+    beqz    $t1, 1b
+
+.global _la_secondary_start
+_la_secondary_start:
+    /* Configure DMW0 (0x8000... uncached MMIO, PLV0) */
+    li.d    $t0, 0x8000000000000001
+    csrwr   $t0, CSR_DMW0
+
+    /* Configure DMW1 (0x9000... cached RAM, PLV0) */
+    li.d    $t0, 0x9000000000000011
+    csrwr   $t0, CSR_DMW1
+
+    /* Temporary DMW2 (0x0000... cached, PLV0) during DA->PG switch */
+    li.d    $t0, 0x0000000000000011
+    csrwr   $t0, CSR_DMW2
+
+    /* Configure 3-level 4 KiB page walker */
+    li.w    $t0, 0x13E4D52C
+    csrwr   $t0, CSR_PWCL
+    move    $t0, $zero
+    csrwr   $t0, CSR_PWCH
+
+    /* STLBPS = 12 (4 KiB), TLBREHI.PS = 12 */
+    li.w    $t0, 12
+    csrwr   $t0, CSR_STLBPS
+    li.w    $t0, 12
+    csrwr   $t0, CSR_TLBREHI
+
+    /* ASID = 0, PGDL = _zero_pt_pa, PGDH = _zero_pt_pa */
+    move    $t0, $zero
+    csrwr   $t0, CSR_ASID
+    la.local $t0, _zero_pt_pa
+    csrwr   $t0, CSR_PGDL
+    la.local $t0, _zero_pt_pa
+    csrwr   $t0, CSR_PGDH
+
+    /* Set TLBRENTRY to physical address of la_tlb_refill */
+    la.local $t0, la_tlb_refill
+    csrwr   $t0, CSR_TLBRENTRY
+
+    /* Flush all TLB entries */
+    invtlb  0x0, $zero, $zero
+
+    /* Enable Paging in CRMD: PG=1, DA=0, IE=0, PLV=0, DATF=1, DATM=1 => 0xB0 */
+    li.w    $t0, 0xb0
+    csrwr   $t0, CSR_CRMD
+
+    /* Jump to high-half DMW1 address _la_secondary_high */
+    la.abs  $t0, _la_secondary_high
+    jirl    $zero, $t0, 0
+
 _park_cpu:
     idle    0
     b       _park_cpu
@@ -143,9 +212,11 @@ _start_high:
     addi.d  $t0, $t0, 8
     b       2b
 3:
-    /* Clear SAVE0 (0 means currently in kernel mode) */
+    /* Clear SAVE0 (0 means currently in kernel mode); SAVE1 = &g_cpus[0] */
     move    $t0, $zero
     csrwr   $t0, CSR_SAVE0
+    la.abs  $t0, g_cpus
+    csrwr   $t0, CSR_SAVE1
 
     /* Enable FPU (CSR_EUEN.FPE = 1) */
     li.w    $t0, 1
@@ -159,6 +230,39 @@ _start_high:
 4:
     idle    0
     b       4b
+
+.global _la_secondary_high
+_la_secondary_high:
+    /* Clear temporary DMW2 so low VA uses PGDL paging */
+    move    $t0, $zero
+    csrwr   $t0, CSR_DMW2
+    invtlb  0x0, $zero, $zero
+
+    /* Set up secondary boot stack (DMW1 high-half) */
+    la.abs  $sp, _boot_stack1_top
+    li.d    $t0, 0x9000000000000000
+    or      $sp, $sp, $t0
+
+    /* Clear SAVE0 (kernel mode); SAVE1 = &g_cpus[1] */
+    move    $t0, $zero
+    csrwr   $t0, CSR_SAVE0
+    la.abs  $t0, _la_smp_cpu1_ptr
+    li.d    $t1, 0x9000000000000000
+    or      $t0, $t0, $t1
+    ld.d    $t0, $t0, 0
+    csrwr   $t0, CSR_SAVE1
+
+    /* Enable FPU (CSR_EUEN.FPE = 1) */
+    li.w    $t0, 1
+    csrwr   $t0, CSR_EUEN
+
+    /* Enter C secondary boot path kmain_secondary(1) */
+    li.w    $a0, 1
+    bl      kmain_secondary
+
+5:
+    idle    0
+    b       5b
 
 /*
  * General Exception / Interrupt / Syscall Entry Vector (4 KiB aligned)
@@ -200,8 +304,8 @@ _la_fast_hit:
     la.local $t0, g_rt_timer_earliest_ns
     ld.d    $t0, $t0, 0
     bnez    $t0, _la_fast_bail
-    la.local $t0, g_current
-    ld.d    $t1, $t0, 0
+    csrrd   $t0, CSR_SAVE1
+    ld.d    $t1, $t0, 0             /* cpu_this()->current */
     beqz    $t1, _la_fast_bail
     ld.wu   $t2, $t1, 12            /* tracer_pid */
     bnez    $t2, _la_fast_bail
@@ -359,6 +463,29 @@ arch_return_to_user:
     move    $sp, $a0
     b       la_trap_ret
 
+/*
+ * void la_cpu_idle(void)
+ * Race-free idle wait: enables CRMD.IE and executes `idle 0`.
+ * If any IRQ/IPI fires between `la_idle_begin` and `la_idle_end`, la_trap_handler
+ * advances tf->era to `la_idle_end` so a wakeup arriving right before `idle 0`
+ * can never be lost!
+ */
+.global la_cpu_idle
+.global la_idle_begin
+.global la_idle_end
+la_cpu_idle:
+    csrrd   $t0, CSR_CRMD
+    ori     $t0, $t0, 0x4           /* CRMD.IE = 1 */
+la_idle_begin:
+    csrwr   $t0, CSR_CRMD
+    idle    0
+la_idle_end:
+    csrrd   $t0, CSR_CRMD
+    li.w    $t1, ~0x4
+    and     $t0, $t0, $t1           /* CRMD.IE = 0 */
+    csrwr   $t0, CSR_CRMD
+    jr      $ra
+
 /* void arch_context_switch(context_t *old_ctx, context_t *new_ctx) */
 .global arch_context_switch
 arch_context_switch:
@@ -482,8 +609,8 @@ arch_fpu_restore:
 arch_uaccess_copy:
     beqz    $a2, .L_uac_zero
     la.local $t0, .L_uac_fault
-    la.local $t8, g_uaccess_fixup_pc
-    st.d    $t0, $t8, 0
+    csrrd   $t8, CSR_SAVE1
+    st.d    $t0, $t8, 16            /* cpu_this()->uaccess_fixup_pc */
 
     li.d    $t2, 32
     bltu    $a2, $t2, .L_uac_small
@@ -648,14 +775,14 @@ arch_uaccess_copy:
     bnez    $a2, .L_uac_tail_loop
 
 .L_uac_ok:
-    st.d    $zero, $t8, 0
+    st.d    $zero, $t8, 16
 .L_uac_zero:
     move    $a0, $zero
     jr      $ra
 
 .L_uac_fault:
-    la.local $t8, g_uaccess_fixup_pc
-    st.d    $zero, $t8, 0
+    csrrd   $t8, CSR_SAVE1
+    st.d    $zero, $t8, 16
     li.d    $a0, -14
     jr      $ra
 
@@ -669,8 +796,8 @@ arch_uaccess_copy:
 arch_uaccess_strncpy:
     beqz    $a2, .L_uas_full
     la.local $t0, .L_uas_fault
-    la.local $t8, g_uaccess_fixup_pc
-    st.d    $t0, $t8, 0
+    csrrd   $t8, CSR_SAVE1
+    st.d    $t0, $t8, 16
     move    $a3, $zero
 .L_uas_loop:
     ld.bu   $t2, $a1, 0
@@ -680,16 +807,16 @@ arch_uaccess_strncpy:
     addi.d  $a0, $a0, 1
     addi.d  $a3, $a3, 1
     bltu    $a3, $a2, .L_uas_loop
-    st.d    $zero, $t8, 0
+    st.d    $zero, $t8, 16
 .L_uas_full:
     li.d    $a0, -1
     jr      $ra
 .L_uas_nul:
-    st.d    $zero, $t8, 0
+    st.d    $zero, $t8, 16
     move    $a0, $a3
     jr      $ra
 .L_uas_fault:
-    la.local $t8, g_uaccess_fixup_pc
-    st.d    $zero, $t8, 0
+    csrrd   $t8, CSR_SAVE1
+    st.d    $zero, $t8, 16
     li.d    $a0, -14
     jr      $ra

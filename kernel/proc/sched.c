@@ -29,15 +29,19 @@
 
 _Static_assert(BM_WORDS <= 32, "BM_WORDS exceeds 32-bit summary mask");
 
-static context_t g_sched_ctx;
 static bool      g_rr_mode = false;
 static int       g_rr_cursor = 0;
 static int       g_rt_cursor = 0;
 static uint64_t  g_min_vruntime = 0;
-static uint64_t  g_next_timer_ns = 0;
+#define g_next_timer_ns (cpu_this()->next_timer_ns)
 uint64_t         g_rt_timer_earliest_ns = 0;
 static int32_t   g_pm_qos_zero_refs = 0;
 static uint64_t  g_sleep_seq = 0;
+static volatile int g_rt_poller_cpu = -1;
+
+#if defined(ARCH_LOONGARCH64)
+extern void la_cpu_idle(void);
+#endif
 
 static uint64_t  g_bm_runnable[BM_WORDS];
 static uint64_t  g_bm_rt_runnable[BM_WORDS];
@@ -184,7 +188,7 @@ void sched_sync_proc(proc_t *p) {
                 }
             }
         }
-        g_rt_timer_earliest_ns = earliest;
+        __atomic_store_n(&g_rt_timer_earliest_ns, earliest, __ATOMIC_RELEASE);
     }
 
     void *new_chan = is_sleeping ? p->wait_chan : NULL;
@@ -293,10 +297,14 @@ void sched_init(void) {
     g_min_vruntime = 0;
     g_rr_cursor = 0;
     g_rt_cursor = 0;
-    g_next_timer_ns = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        g_cpus[i].next_timer_ns = 0;
+        g_cpus[i].prev_task = NULL;
+    }
     g_rt_timer_earliest_ns = 0;
     g_pm_qos_zero_refs = 0;
     g_sleep_seq = 0;
+    g_rt_poller_cpu = -1;
     g_rr_mode = false;
     memset(g_bm_runnable, 0, sizeof(g_bm_runnable));
     memset(g_bm_rt_runnable, 0, sizeof(g_bm_rt_runnable));
@@ -326,6 +334,29 @@ void sched_init(void) {
     memset(g_grp_cnt, 0, sizeof(g_grp_cnt));
     g_active_groups = 0;
     arch_fpu_reset();
+}
+
+void sched_finalize_prev(void) {
+    cpu_local_t *cpu = cpu_this();
+    proc_t *prev = cpu->prev_task;
+    if (prev) {
+        cpu->prev_task = NULL;
+        __atomic_store_n(&prev->on_cpu, (int8_t)-1, __ATOMIC_RELEASE);
+        if (prev->state == PROC_RUNNABLE && g_smp_online_cpus > 1U) {
+            int other_id = cpu->cpu_id ^ 1;
+            cpu_local_t *other = &g_cpus[other_id];
+            if (__atomic_load_n(&other->online, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&other->idle, __ATOMIC_ACQUIRE) &&
+                (prev->cpu_affinity_mask & (1U << other_id))) {
+                arch_send_ipi(other_id, IPI_RESCHED);
+            }
+        }
+    }
+}
+
+static inline bool proc_can_run_on(const proc_t *p, int cid) {
+    return (p->on_cpu < 0 || p->on_cpu == cid) &&
+           ((p->cpu_affinity_mask & (1U << cid)) != 0U);
 }
 
 void sched_set_mode_rr(bool rr_mode) {
@@ -367,7 +398,7 @@ bool sched_has_other_runnable(const proc_t *self) {
     return true;
 }
 
-void sched_enqueue(proc_t *p) {
+static void sched_enqueue_ex(proc_t *p, bool sync_wake) {
     if (!p) return;
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
@@ -402,7 +433,38 @@ void sched_enqueue(proc_t *p) {
             sched_rearm_timer(now, false);
         }
     }
+    if (g_smp_online_cpus > 1U) {
+        int cid = cpu_id();
+        int other_id = cid ^ 1;
+        cpu_local_t *other = &g_cpus[other_id];
+        if (__atomic_load_n(&other->online, __ATOMIC_ACQUIRE) &&
+            (p->cpu_affinity_mask & (1U << other_id))) {
+            if (__atomic_load_n(&other->idle, __ATOMIC_ACQUIRE)) {
+                bool cur_running = (g_current != NULL && g_current->state == PROC_RUNNING);
+                bool must_kick = !(p->cpu_affinity_mask & (1U << cid)) ||
+                                 (g_runnable_cnt >= 2U) ||
+                                 (!sync_wake && cur_running) ||
+                                 (p->sched_priority > 0 &&
+                                  ((cur_running && g_current->sched_priority == 0) ||
+                                   g_rt_runnable_cnt >= 2U));
+                if (must_kick) {
+                    arch_send_ipi(other_id, IPI_RESCHED);
+                }
+            } else if (other->current && p->sched_priority > other->current->sched_priority) {
+                other->current->need_resched = true;
+                arch_send_ipi(other_id, IPI_RESCHED);
+            }
+        }
+    }
     if (was_irq) arch_enable_irq();
+}
+
+void sched_enqueue(proc_t *p) {
+    sched_enqueue_ex(p, false);
+}
+
+void sched_enqueue_sync(proc_t *p) {
+    sched_enqueue_ex(p, true);
 }
 
 static void sched_rearm_timer(uint64_t now_ns, bool force) {
@@ -648,10 +710,19 @@ void sched_tick(uint64_t now_ns) {
             g_current->need_resched = true;
         }
     }
+    if (g_smp_online_cpus > 1U && g_runnable_cnt > 0U) {
+        int other_id = cpu_id() ^ 1;
+        cpu_local_t *other = &g_cpus[other_id];
+        if (__atomic_load_n(&other->online, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&other->idle, __ATOMIC_ACQUIRE)) {
+            arch_send_ipi(other_id, IPI_RESCHED);
+        }
+    }
     sched_rearm_timer(now_ns, true);
 }
 
 static proc_t *pick_next_eevdf(proc_t *yield_skip) {
+    int cid = cpu_id();
     /* Strict real-time priority band (SCHED_FIFO / SCHED_RR: priority 1..99) */
     if (__builtin_expect(g_rt_runnable_cnt > 0, 0)) {
         proc_t *best_rt = NULL;
@@ -659,7 +730,7 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
         int best_rt_prio = 0;
         int best_rt_dist = MAX_PROCS + 1;
         bool skip_is_rt = (yield_skip && yield_skip->state == PROC_RUNNABLE &&
-                           yield_skip->sched_priority > 0);
+                           yield_skip->sched_priority > 0 && proc_can_run_on(yield_skip, cid));
         uint32_t sm = g_sm_rt_runnable;
         while (sm) {
             int w = astra_ctz64((uint64_t)sm);
@@ -671,6 +742,7 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
                 int idx = (w << 6) + b;
                 proc_t *p = &g_procs[idx];
                 if (p->state != PROC_RUNNABLE || p->sched_priority <= 0) continue;
+                if (!proc_can_run_on(p, cid)) continue;
                 if (skip_is_rt && p == yield_skip) continue;
                 int dist = (idx - g_rt_cursor + MAX_PROCS) % MAX_PROCS;
                 if (p->sched_priority > best_rt_prio ||
@@ -700,15 +772,13 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
     if (__builtin_expect(runnable_cnt == 1U, 1)) {
         int w0 = astra_ctz64((uint64_t)g_sm_runnable);
         proc_t *single = &g_procs[(w0 << 6) + astra_ctz64(g_bm_runnable[w0])];
+        if (!proc_can_run_on(single, cid)) return NULL;
         if (single->vruntime > g_min_vruntime) g_min_vruntime = single->vruntime;
         g_stats.sched_eevdf_picks++;
         return single;
     }
 
-    /* O(1) 2-task exact weighted EEVDF fast path (0 loops, 0 divisions):
-     * For two tasks with weights w0, w1 > 0: if v0 < v1 then v0 <= avg_v < v1
-     * strictly, so p0 is always the unique eligible task; only tie-break v0 == v1
-     * via vdeadline. Voluntary yield_skip selects the peer directly. */
+    /* O(1) 2-task exact weighted EEVDF fast path (0 loops, 0 divisions) */
     if (runnable_cnt == 2U && !g_rr_mode) {
         uint32_t sm = g_sm_runnable;
         int w0 = astra_ctz64((uint64_t)sm);
@@ -725,6 +795,19 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
         }
         proc_t *p0 = &g_procs[idx0];
         proc_t *p1 = &g_procs[idx1];
+        bool ok0 = proc_can_run_on(p0, cid);
+        bool ok1 = proc_can_run_on(p1, cid);
+        if (!ok0 && !ok1) return NULL;
+        if (ok0 && !ok1) {
+            if (p0->vruntime > g_min_vruntime) g_min_vruntime = p0->vruntime;
+            g_stats.sched_eevdf_picks++;
+            return p0;
+        }
+        if (ok1 && !ok0) {
+            if (p1->vruntime > g_min_vruntime) g_min_vruntime = p1->vruntime;
+            g_stats.sched_eevdf_picks++;
+            return p1;
+        }
         uint64_t v0 = p0->vruntime;
         uint64_t v1 = p1->vruntime;
         uint64_t min_v = (v0 < v1) ? v0 : v1;
@@ -757,7 +840,9 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
                 int b = astra_ctz64(m);
                 m &= m - 1;
                 int idx = (w << 6) + b;
-                if (yield_skip && &g_procs[idx] == yield_skip) continue;
+                proc_t *p = &g_procs[idx];
+                if (!proc_can_run_on(p, cid)) continue;
+                if (yield_skip && p == yield_skip) continue;
                 int dist = (idx - g_rr_cursor + MAX_PROCS) % MAX_PROCS;
                 if (dist < best_dist) {
                     best_dist = dist;
@@ -769,10 +854,14 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
             g_rr_cursor = (best_idx + 1) % MAX_PROCS;
             return &g_procs[best_idx];
         }
-        return yield_skip;
+        return (yield_skip && yield_skip->state == PROC_RUNNABLE && proc_can_run_on(yield_skip, cid))
+               ? yield_skip : NULL;
     }
 
     uint64_t min_v = ~0ULL;
+    uint32_t eligible_cnt = 0;
+    bool uniform_ok = (g_active_groups <= 1U && runnable_cnt > 8U);
+    proc_t *min_p = NULL;
     uint32_t sm = g_sm_runnable;
     while (sm) {
         int w = astra_ctz64((uint64_t)sm);
@@ -781,11 +870,34 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
         while (m) {
             int b = astra_ctz64(m);
             m &= m - 1;
-            uint64_t v = g_procs[(w << 6) + b].vruntime;
-            if (v < min_v) min_v = v;
+            proc_t *p = &g_procs[(w << 6) + b];
+            if (!proc_can_run_on(p, cid)) continue;
+            eligible_cnt++;
+            if (p->vruntime < min_v) min_v = p->vruntime;
+            if (uniform_ok) {
+                if (p->weight != NICE0_WEIGHT ||
+                    (p->slice_ns != 0 && p->slice_ns != DEFAULT_SLICE_NS)) {
+                    uniform_ok = false;
+                } else if (p != yield_skip) {
+                    if (!min_p || p->vruntime < min_p->vruntime ||
+                        (p->vruntime == min_p->vruntime && p->pid < min_p->pid)) {
+                        min_p = p;
+                    }
+                }
+            }
         }
     }
+    if (eligible_cnt == 0) return NULL;
     if (min_v > g_min_vruntime) g_min_vruntime = min_v;
+    if (uniform_ok) {
+        g_stats.sched_eevdf_picks++;
+        if (min_p) {
+            min_p->vdeadline = min_p->vruntime + DEFAULT_SLICE_NS;
+            return min_p;
+        }
+        return (yield_skip && yield_skip->state == PROC_RUNNABLE && proc_can_run_on(yield_skip, cid))
+               ? yield_skip : NULL;
+    }
 
     uint64_t sum_w = 0;
     uint64_t sum_wv = 0;
@@ -798,6 +910,7 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
             int b = astra_ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
+            if (!proc_can_run_on(p, cid)) continue;
             uint32_t ew = effective_weight(p);
             uint64_t dv = p->vruntime - min_v;
             if (dv > (1ULL << 42)) dv = (1ULL << 42);
@@ -818,6 +931,7 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
             int b = astra_ctz64(m);
             m &= m - 1;
             proc_t *p = &g_procs[(w << 6) + b];
+            if (!proc_can_run_on(p, cid)) continue;
             uint64_t slice = (p->io_boost && runnable_cnt <= 8U)
                            ? BOOST_SLICE_NS
                            : (p->slice_ns ? p->slice_ns : DEFAULT_SLICE_NS);
@@ -840,23 +954,33 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
     g_stats.sched_eevdf_picks++;
     if (best) return best;
     if (fallback) return fallback;
-    return yield_skip;
+    return (yield_skip && yield_skip->state == PROC_RUNNABLE && proc_can_run_on(yield_skip, cid))
+           ? yield_skip : NULL;
 }
 
-/* Direct task-to-task context switch (IRQs must be disabled).
- * Falls back to g_sched_ctx only when no runnable task exists (idle). */
+/* Direct task-to-task context switch (IRQs disabled, g_klock held).
+ * Falls back to cpu->sched_ctx only when no runnable task exists (idle). */
 static void sched_switch_out(proc_t *p, uint64_t now, proc_t *yield_skip) {
-    if (g_next_timer_ns == 0 || now >= g_next_timer_ns ||
+    cpu_local_t *cpu = cpu_this();
+    if (cpu->next_timer_ns == 0 || now >= cpu->next_timer_ns ||
         (g_rt_timer_earliest_ns != 0 && now >= g_rt_timer_earliest_ns)) {
         wakeup_timers(now);
     }
     proc_t *next = pick_next_eevdf(yield_skip);
     if (!next) {
-        arch_context_switch(&p->ctx, &g_sched_ctx);
+        if (g_smp_online_cpus > 1U) {
+            arch_fpu_flush(p);
+        }
+        cpu->prev_task = p;
+        cpu->current = NULL;
+        arch_context_switch(&p->ctx, &cpu->sched_ctx);
+        sched_finalize_prev();
         return;
     }
     if (next == p) {
         p->state = PROC_RUNNING;
+        __atomic_store_n(&p->on_cpu, (int8_t)cpu->cpu_id, __ATOMIC_RELEASE);
+        p->last_cpu = (int8_t)cpu->cpu_id;
         sched_sync_proc(p);
         if (p->vdeadline <= p->vruntime) {
             update_vdeadline(p);
@@ -866,8 +990,12 @@ static void sched_switch_out(proc_t *p, uint64_t now, proc_t *yield_skip) {
         return;
     }
 
-    g_current = next;
+    if (g_smp_online_cpus > 1U) arch_fpu_flush(p);
+    cpu->prev_task = p;
+    cpu->current = next;
     next->state = PROC_RUNNING;
+    __atomic_store_n(&next->on_cpu, (int8_t)cpu->cpu_id, __ATOMIC_RELEASE);
+    next->last_cpu = (int8_t)cpu->cpu_id;
     sched_sync_proc(next);
     if (next->vdeadline <= next->vruntime) {
         update_vdeadline(next);
@@ -877,15 +1005,15 @@ static void sched_switch_out(proc_t *p, uint64_t now, proc_t *yield_skip) {
     g_stats.sched_switches++;
 
     uint64_t slack = (g_rt_timer_earliest_ns != 0) ? 0ULL : 20000ULL;
-    bool need_rearm = (g_next_timer_ns == 0 || g_next_timer_ns <= now ||
-                       (g_next_timer_ns > now + 1020000ULL && sched_has_other_runnable(next)) ||
+    bool need_rearm = (cpu->next_timer_ns == 0 || cpu->next_timer_ns <= now ||
+                       (cpu->next_timer_ns > now + 1020000ULL && sched_has_other_runnable(next)) ||
                        __builtin_expect((next->itimer_expire_ns[1] | next->itimer_expire_ns[2]) != 0, 0));
     if (!need_rearm && p->state == PROC_SLEEPING && p->sleep_until_ns &&
-        p->sleep_until_ns + slack < g_next_timer_ns) {
+        p->sleep_until_ns + slack < cpu->next_timer_ns) {
         need_rearm = true;
     }
     if (!need_rearm && g_rt_timer_earliest_ns != 0 &&
-        g_rt_timer_earliest_ns < g_next_timer_ns) {
+        g_rt_timer_earliest_ns < cpu->next_timer_ns) {
         need_rearm = true;
     }
     if (need_rearm) {
@@ -897,6 +1025,7 @@ static void sched_switch_out(proc_t *p, uint64_t now, proc_t *yield_skip) {
     }
     arch_fpu_activate(next);
     arch_context_switch(&p->ctx, &next->ctx);
+    sched_finalize_prev();
 }
 
 static void sched_resched_common(bool voluntary) {
@@ -1050,7 +1179,7 @@ void sched_stop(void) {
     if (was_irq) arch_enable_irq();
 }
 
-void sched_wake_n(void *chan, int max_wake) {
+static void sched_wake_n_ex(void *chan, int max_wake, bool sync_wake) {
     if (!chan) return;
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
@@ -1072,7 +1201,7 @@ void sched_wake_n(void *chan, int max_wake) {
             p->sleep_until_ns = 0;
             p->io_boost = true;
             g_stats.sched_io_boosts++;
-            sched_enqueue(p);
+            sched_enqueue_ex(p, sync_wake);
             woken++;
             if ((max_wake > 0 && woken >= max_wake) || g_chan_waiters[h] == 0) {
                 if (was_irq) arch_enable_irq();
@@ -1107,7 +1236,7 @@ void sched_wake_n(void *chan, int max_wake) {
                     p->sleep_until_ns = 0;
                     p->io_boost = true;
                     g_stats.sched_io_boosts++;
-                    sched_enqueue(p);
+                    sched_enqueue_ex(p, sync_wake);
                     woken++;
                     if ((max_wake > 0 && woken >= max_wake) || g_chan_waiters[h] == 0) {
                         if (was_irq) arch_enable_irq();
@@ -1120,8 +1249,16 @@ void sched_wake_n(void *chan, int max_wake) {
     if (was_irq) arch_enable_irq();
 }
 
+void sched_wake_n(void *chan, int max_wake) {
+    sched_wake_n_ex(chan, max_wake, true);
+}
+
 void sched_wake(void *chan) {
-    sched_wake_n(chan, 0);
+    sched_wake_n_ex(chan, 0, true);
+}
+
+void sched_wake_kick(void *chan) {
+    sched_wake_n_ex(chan, 0, false);
 }
 
 int sched_futex_wake(void *chan, int max_wake) {
@@ -1146,7 +1283,7 @@ int sched_futex_wake(void *chan, int max_wake) {
             p->sleep_timed_out = false;
             p->futex_woken = true;
             if (boost) p->io_boost = true;
-            sched_enqueue(p);
+            sched_enqueue_ex(p, true);
             woken++;
             if (woken >= max_wake || g_chan_waiters[h] == 0) break;
         }
@@ -1202,8 +1339,17 @@ int sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req) {
 }
 
 void sched_run(void) {
+    cpu_local_t *cpu = cpu_this();
+    arch_disable_irq();
+    klock_acquire();
     for (;;) {
-        arch_disable_irq();
+        sched_finalize_prev();
+        cpu->current = NULL;
+        cpu->idle = 0U;
+        if (__builtin_expect(__atomic_load_n(&cpu->tlb_flush_all, __ATOMIC_ACQUIRE) != 0U, 0)) {
+            __atomic_store_n(&cpu->tlb_flush_all, 0U, __ATOMIC_RELEASE);
+            arch_tlb_flush_local_all();
+        }
         uint64_t now = arch_time_ns();
         wakeup_timers(now);
         proc_t *next = pick_next_eevdf(NULL);
@@ -1212,40 +1358,95 @@ void sched_run(void) {
             if (target != 0 && target <= now) {
                 continue;
             }
-            /* Hybrid halt-poll idle:
-             * - For RT/low-latency timers (cyclictest intervals 1.0..4.5 ms): C0-poll up to
-             *   5 ms to eliminate QEMU ppoll() wakeup overshoot; for longer sleeps, yield via
-             *   wfi/idle until 2 ms before deadline and C0-poll the short final tail.
-             * - For normal non-RT timers: C0-poll only up to 250 us and yield via wfi/idle. */
+            /* Hybrid halt-poll idle (SMP-aware):
+             * - For RT/low-latency timers: at most ONE idle CPU C0-polls up to 5 ms;
+             *   the other idle CPU parks cleanly (100 ms) so it NEVER triggers a 5 us timer storm!
+             * - For normal non-RT workloads: if the other CPU is busy running a task, park
+             *   this idle vCPU with a 1 s timer so single-threaded benchmarks have 0% jitter! */
             bool low_lat = (g_pm_qos_zero_refs > 0 || g_rt_timer_earliest_ns != 0);
-            uint64_t poll_cap = low_lat ? 5000000ULL : 250000ULL;
-            if (target != 0 && (target - now) <= poll_cap) {
-                while (arch_time_ns() < target) {
-                    asm volatile("" ::: "memory");
+            bool other_busy = (g_smp_online_cpus > 1U &&
+                               !__atomic_load_n(&g_cpus[cpu->cpu_id ^ 1].idle, __ATOMIC_ACQUIRE));
+            uint64_t poll_cap = low_lat ? 5000000ULL : (other_busy ? 0ULL : 250000ULL);
+            if (target != 0 && poll_cap > 0 && (target - now) <= poll_cap) {
+                int expected = -1;
+                if (g_smp_online_cpus <= 1U ||
+                    __atomic_compare_exchange_n(&g_rt_poller_cpu, &expected, cpu->cpu_id,
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    cpu->idle = 1U;
+                    klock_release();
+                    for (;;) {
+                        uint64_t t_now = arch_time_ns();
+                        uint64_t rt_e = __atomic_load_n(&g_rt_timer_earliest_ns, __ATOMIC_ACQUIRE);
+                        uint64_t eff_target = (rt_e != 0 && rt_e < target) ? rt_e : target;
+                        if (t_now >= eff_target) break;
+                        if (__builtin_expect(__atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) != 0U, 0)) {
+                            arch_tlb_service_shootdown();
+                        }
+                        if (__builtin_expect(__atomic_load_n(&g_runnable_cnt, __ATOMIC_RELAXED) > 0U ||
+                                             __atomic_load_n(&cpu->ipi_pending, __ATOMIC_RELAXED) != 0U, 0)) {
+                            break;
+                        }
+                        arch_cpu_relax();
+                    }
+                    if (g_smp_online_cpus > 1U) {
+                        __atomic_store_n(&g_rt_poller_cpu, -1, __ATOMIC_RELEASE);
+                    }
+                    if (low_lat) klock_acquire_rt();
+                    else klock_acquire();
+                    continue;
                 }
-                continue;
             }
             if (low_lat && target != 0) {
-                uint64_t early = target - 2000000ULL;
-                if (early > now + 100000000ULL) early = now + 100000000ULL;
-                g_next_timer_ns = early;
-                arch_timer_set_next(early - now);
+                bool poller_active = (g_smp_online_cpus > 1U &&
+                                      __atomic_load_n(&g_rt_poller_cpu, __ATOMIC_ACQUIRE) >= 0);
+                if (poller_active || (g_smp_online_cpus > 1U && !other_busy && cpu->cpu_id != 0)) {
+                    cpu->next_timer_ns = now + 100000000ULL;
+                    arch_timer_set_next(100000000ULL);
+                } else {
+                    uint64_t early = (target > now + 2000000ULL) ? (target - 2000000ULL) : (now + 5000ULL);
+                    if (early > now + 100000000ULL) early = now + 100000000ULL;
+                    cpu->next_timer_ns = early;
+                    arch_timer_set_next(early - now);
+                }
+            } else if (other_busy && !low_lat) {
+                cpu->next_timer_ns = now + 1000000000ULL;
+                arch_timer_set_next(1000000000ULL);
             } else {
-                /* Dynamic one-shot high-resolution wakeup timer for sleeping tasks */
                 sched_rearm_timer(now, true);
             }
-            /* No runnable process right now: enable interrupts and wait for timer tick */
-            arch_enable_irq();
+            cpu->idle = 1U;
+            klock_release();
 #if defined(ARCH_RISCV64)
-            asm volatile("wfi");
+            /* RV64 WFI wakes on any sie-enabled pending interrupt even with SIE=0 (zero lost-wakeup window!) */
+            if (!__atomic_load_n(&cpu->ipi_pending, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&g_runnable_cnt, __ATOMIC_ACQUIRE) == 0U) {
+                asm volatile("wfi" ::: "memory");
+            }
+            arch_enable_irq();
+            arch_disable_irq();
 #elif defined(ARCH_LOONGARCH64)
-            asm volatile("idle 0");
+            if (!__atomic_load_n(&cpu->ipi_pending, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&g_runnable_cnt, __ATOMIC_ACQUIRE) == 0U) {
+                la_cpu_idle();
+            }
 #endif
+            if (__atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) != 0U) {
+                arch_tlb_service_shootdown();
+            }
+            if (__atomic_load_n(&g_rt_timer_earliest_ns, __ATOMIC_RELAXED) != 0ULL) {
+                klock_acquire_rt();
+            } else {
+                klock_acquire();
+            }
             continue;
         }
 
-        g_current = next;
+        cpu->current = next;
         next->state = PROC_RUNNING;
+        __atomic_store_n(&next->on_cpu, (int8_t)cpu->cpu_id, __ATOMIC_RELEASE);
+        next->last_cpu = (int8_t)cpu->cpu_id;
         sched_sync_proc(next);
         if (next->vdeadline <= next->vruntime) {
             update_vdeadline(next);
@@ -1255,9 +1456,9 @@ void sched_run(void) {
         next->need_resched = false;
         g_stats.sched_switches++;
 
-        if (g_next_timer_ns == 0 || g_next_timer_ns <= run_now ||
-            (g_rt_timer_earliest_ns != 0 && g_rt_timer_earliest_ns < g_next_timer_ns) ||
-            (g_next_timer_ns > run_now + 1020000ULL && sched_has_other_runnable(next)) ||
+        if (cpu->next_timer_ns == 0 || cpu->next_timer_ns <= run_now ||
+            (g_rt_timer_earliest_ns != 0 && g_rt_timer_earliest_ns < cpu->next_timer_ns) ||
+            (cpu->next_timer_ns > run_now + 1020000ULL && sched_has_other_runnable(next)) ||
             __builtin_expect((next->itimer_expire_ns[1] | next->itimer_expire_ns[2]) != 0, 0)) {
             sched_rearm_timer(run_now, false);
         }
@@ -1266,7 +1467,6 @@ void sched_run(void) {
             arch_pgtbl_switch(next->mm->pgtbl_pa);
         }
         arch_fpu_activate(next);
-        arch_context_switch(&g_sched_ctx, &next->ctx);
-        g_current = NULL;
+        arch_context_switch(&cpu->sched_ctx, &next->ctx);
     }
 }

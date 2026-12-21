@@ -2,6 +2,7 @@
 #include "fs.h"
 #include "mm.h"
 #include "proc.h"
+#include "smp.h"
 #include "string.h"
 #include "errno.h"
 
@@ -233,6 +234,14 @@ struct ksocket {
     size_t         rx_cnt;
     bool           rx_grow_capped;
 
+    /* SMP unlocked bulk-copy pinning & disjoint ring reservations */
+    uint32_t       io_in_flight;
+    size_t         rx_reserved_wr;
+    size_t         rx_reserved_rd;
+    uint32_t       rx_wr_waiters;
+    uint32_t       rx_rd_waiters;
+    bool           defer_free;
+
     /* Datagram metadata queue (lazily allocated for DGRAM/SEQPACKET/NETLINK) */
     kdgram_meta_t *dg_q;
     int            dg_head;
@@ -308,8 +317,29 @@ static bool ip6_is_v4mapped(const uint8_t a[16], uint32_t *out_ip4) {
     return true;
 }
 
+static inline bool sock_can_unlock_uaccess(size_t len, size_t min_len) {
+    if (g_smp_online_cpus <= 1U || len < min_len) return false;
+    if (g_rt_timer_earliest_ns != 0) return false;
+    proc_t *p = proc_current();
+    return p && p->mm && p->mm->refcount == 1U && klock_is_held();
+}
+
+static inline bool sock_uaddr_valid(uint64_t uaddr, size_t len) {
+    return uaddr >= PAGE_SIZE && uaddr < USER_VA_MAX && len <= USER_VA_MAX - uaddr;
+}
+
+static void sock_io_done(ksocket_t *s) {
+    if (s->io_in_flight > 0) s->io_in_flight--;
+    if (s->io_in_flight == 0 && s->defer_free) {
+        if (s->rx_buf) { kfree(s->rx_buf); s->rx_buf = NULL; }
+        if (s->dg_q)   { kfree(s->dg_q);   s->dg_q = NULL; }
+        kfree(s);
+    }
+}
+
 static int sock_grow_stream_rx(ksocket_t *s) {
     if (!s || sock_is_dgram_mode(s) || s->rx_grow_capped) return 0;
+    if (s->io_in_flight > 0) return -EBUSY;
     size_t max_cap = sock_stream_max_cap(s);
     if (s->rx_cap >= max_cap) return 0;
     size_t target = max_cap;
@@ -621,24 +651,49 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
     if (rc < 0) return rc;
     if (len > dst->rx_cap) return -EMSGSIZE;
 
+    while (dst->rx_reserved_wr != 0) {
+        if (dst->closed || dst->defer_free) return block_if_full ? -EPIPE : (ssize_t)len;
+        if (nonblock && block_if_full) return -EAGAIN;
+        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+        dst->rx_wr_waiters++;
+        dst->io_in_flight++;
+        sched_sleep(&dst->rx_reserved_wr, 100000ULL);
+        dst->rx_wr_waiters--;
+        bool gone = dst->closed || dst->defer_free;
+        sock_io_done(dst);
+        if (gone) return block_if_full ? -EPIPE : (ssize_t)len;
+    }
+
     if (block_if_full) {
-        while (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
-            if (dst->closed) return -EPIPE;
+        while (dst->dg_cnt >= DGRAM_Q_CAP ||
+               dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap ||
+               dst->rx_reserved_wr != 0) {
+            if (dst->closed || dst->defer_free) return -EPIPE;
             if (nonblock) return -EAGAIN;
             if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
-            sched_wake(dst);
+            sched_wake_kick(dst);
+            dst->io_in_flight++;
             sched_sleep(src ? (void *)src : (void *)dst, 1000000ULL);
+            bool gone = dst->closed || dst->defer_free;
+            sock_io_done(dst);
+            if (gone) return -EPIPE;
         }
-    } else if (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
-        /* Give single-CPU receiver a turn to drain, then drop cleanly like Linux loopback UDP */
-        sched_wake(dst);
+    } else if (dst->dg_cnt >= DGRAM_Q_CAP ||
+               dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap) {
+        /* Give receiver a turn to drain, then drop cleanly like Linux loopback UDP */
+        sched_wake_kick(dst);
+        dst->io_in_flight++;
         sched_yield();
-        if (dst->closed || dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+        bool gone = dst->closed || dst->defer_free;
+        sock_io_done(dst);
+        if (gone || dst->dg_cnt >= DGRAM_Q_CAP ||
+            dst->rx_cnt + dst->rx_reserved_wr + len > dst->rx_cap ||
+            dst->rx_reserved_wr != 0) {
             return (ssize_t)len;
         }
     }
 
-    if (dst->dg_cnt == 0) {
+    if (dst->dg_cnt == 0 && dst->rx_reserved_wr == 0 && dst->rx_reserved_rd == 0) {
         dst->dg_head = 0;
         dst->dg_tail = 0;
         dst->rx_head = 0;
@@ -647,7 +702,36 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
     }
 
     uint32_t off = (uint32_t)dst->rx_tail;
-    if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
+    if (from_user && sock_can_unlock_uaccess(len, 512U)) {
+        if (!sock_uaddr_valid(ptr, len)) return -EFAULT;
+        uint8_t *rbuf = dst->rx_buf;
+        size_t rcap = dst->rx_cap;
+        size_t tail = dst->rx_tail;
+        size_t first = MIN(len, rcap - tail);
+        dst->rx_reserved_wr = len;
+        dst->io_in_flight++;
+        klock_release();
+        int urc = arch_uaccess_copy(rbuf + tail, (const void *)(uintptr_t)ptr, first);
+        if (urc == 0 && len > first) {
+            urc = arch_uaccess_copy(rbuf, (const void *)(uintptr_t)(ptr + first), len - first);
+        }
+        klock_acquire();
+        dst->rx_reserved_wr = 0;
+        if (dst->rx_wr_waiters > 0) sched_wake(&dst->rx_reserved_wr);
+        if (dst->closed || dst->defer_free) {
+            sock_io_done(dst);
+            return block_if_full ? -EPIPE : (ssize_t)len;
+        }
+        if (urc < 0) {
+            sock_io_done(dst);
+            return -EFAULT;
+        }
+        dst->rx_tail = (dst->rx_tail + len) & (dst->rx_cap - 1);
+        dst->rx_cnt += len;
+        sock_io_done(dst);
+    } else {
+        if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
+    }
 
     kdgram_meta_t *m = &dst->dg_q[dst->dg_tail];
     m->offset = off;
@@ -683,7 +767,8 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
     }
     dst->dg_tail = (dst->dg_tail + 1) & (DGRAM_Q_CAP - 1);
     dst->dg_cnt++;
-    sched_wake(dst);
+    if (len >= 512U) sched_wake_kick(dst);
+    else sched_wake(dst);
     return (ssize_t)len;
 }
 
@@ -693,43 +778,84 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
     bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
     uint64_t deadline = (s->rcvtimeo_ns > 0) ? (arch_time_ns() + s->rcvtimeo_ns) : 0;
 
-    while (s->dg_cnt == 0) {
-        if (s->closed || s->shut_rd) {
-            if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
-            if (out_dglen) *out_dglen = 0;
-            return 0;
+    for (;;) {
+        while (s->dg_cnt == 0) {
+            if (s->closed || s->shut_rd) {
+                if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
+                if (out_dglen) *out_dglen = 0;
+                return 0;
+            }
+            if (s->type == SOCK_SEQPACKET && (s->peer_closed || (s->peer && s->peer->closed))) {
+                if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
+                if (out_dglen) *out_dglen = 0;
+                return 0;
+            }
+            if (nb) return -EAGAIN;
+            if (deadline) {
+                uint64_t now = arch_time_ns();
+                if (now >= deadline) return -EAGAIN;
+            }
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            uint64_t sleep_ns = 0;
+            if (deadline) {
+                uint64_t now = arch_time_ns();
+                sleep_ns = (deadline > now) ? (deadline - now) : 1;
+            }
+            sched_sleep(s, sleep_ns);
         }
-        if (s->type == SOCK_SEQPACKET && (s->peer_closed || (s->peer && s->peer->closed))) {
-            if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
-            if (out_dglen) *out_dglen = 0;
-            return 0;
+        if (s->rx_reserved_rd != 0) {
+            if (s->closed || s->shut_rd) return 0;
+            if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+            s->rx_rd_waiters++;
+            sched_sleep(&s->rx_reserved_rd, 100000ULL);
+            s->rx_rd_waiters--;
+            continue;
         }
-        if (nb) return -EAGAIN;
-        if (deadline) {
-            uint64_t now = arch_time_ns();
-            if (now >= deadline) return -EAGAIN;
-        }
-        if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
-        uint64_t sleep_ns = 0;
-        if (deadline) {
-            uint64_t now = arch_time_ns();
-            sleep_ns = (deadline > now) ? (deadline - now) : 1;
-        }
-        sched_sleep(s, sleep_ns);
+        break;
     }
 
     const kdgram_meta_t *mp = &s->dg_q[s->dg_head];
     uint32_t m_off = mp->offset;
     uint32_t m_len = mp->len;
+    kdgram_meta_t meta_copy;
+    if (out_meta) meta_copy = *mp;
     size_t cpy = MIN(len, (size_t)m_len);
-    if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
+
+    if (cpy > 0 && to_user && !(flags & MSG_PEEK) && sock_can_unlock_uaccess(cpy, 512U)) {
+        if (!sock_uaddr_valid(ptr, cpy)) return -EFAULT;
+        uint8_t *rbuf = s->rx_buf;
+        size_t rcap = s->rx_cap;
+        size_t first = MIN(cpy, rcap - (size_t)m_off);
+        s->rx_reserved_rd = m_len;
+        s->io_in_flight++;
+        klock_release();
+        int urc = arch_uaccess_copy((void *)(uintptr_t)ptr, rbuf + m_off, first);
+        if (urc == 0 && cpy > first) {
+            urc = arch_uaccess_copy((void *)(uintptr_t)(ptr + first), rbuf, cpy - first);
+        }
+        klock_acquire();
+        s->rx_reserved_rd = 0;
+        if (s->rx_rd_waiters > 0) sched_wake(&s->rx_reserved_rd);
+        if (s->closed || s->defer_free) {
+            sock_io_done(s);
+            if (urc < 0) return -EFAULT;
+            if (out_meta) *out_meta = meta_copy;
+            if (out_dglen) *out_dglen = m_len;
+            return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
+        }
+        if (urc < 0) {
+            sock_io_done(s);
+            return -EFAULT;
+        }
+        sock_io_done(s);
+    } else if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
         return -EFAULT;
     }
-    if (out_meta) *out_meta = *mp;
+    if (out_meta) *out_meta = meta_copy;
     if (out_dglen) *out_dglen = m_len;
     if (!(flags & MSG_PEEK)) {
         s->dg_cnt--;
-        if (s->dg_cnt == 0) {
+        if (s->dg_cnt == 0 && s->rx_reserved_wr == 0) {
             s->dg_head = 0;
             s->dg_tail = 0;
             s->rx_head = 0;
@@ -740,7 +866,10 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
             s->rx_cnt -= m_len;
             s->dg_head = (s->dg_head + 1) & (DGRAM_Q_CAP - 1);
         }
-        if (s->peer) sched_wake(s->peer);
+        if (s->peer) {
+            if (m_len >= 512U) sched_wake_kick(s->peer);
+            else sched_wake(s->peer);
+        }
     }
     return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
 }
@@ -776,16 +905,54 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
             }
             sched_sleep(s, sleep_ns);
         }
+        if (s->rx_reserved_rd != 0) {
+            if (s->closed || s->shut_rd) return total > 0 ? (ssize_t)total : 0;
+            if (proc_has_deliverable_signal(g_current)) return total > 0 ? (ssize_t)total : -ERESTARTSYS;
+            s->rx_rd_waiters++;
+            sched_sleep(&s->rx_reserved_rd, 100000ULL);
+            s->rx_rd_waiters--;
+            continue;
+        }
 
         size_t n = MIN(len - total, s->rx_cnt);
-        if (ring_copy_out(s, s->rx_head, to_user, ptr + total, n) < 0) {
-            return total > 0 ? (ssize_t)total : -EFAULT;
+        if (to_user && !(flags & MSG_PEEK) && sock_can_unlock_uaccess(n, 512U)) {
+            if (!sock_uaddr_valid(ptr + total, n)) {
+                return total > 0 ? (ssize_t)total : -EFAULT;
+            }
+            uint8_t *rbuf = s->rx_buf;
+            size_t rcap = s->rx_cap;
+            size_t head = s->rx_head;
+            size_t first = MIN(n, rcap - head);
+            s->rx_reserved_rd = n;
+            s->io_in_flight++;
+            klock_release();
+            int urc = arch_uaccess_copy((void *)(uintptr_t)(ptr + total), rbuf + head, first);
+            if (urc == 0 && n > first) {
+                urc = arch_uaccess_copy((void *)(uintptr_t)(ptr + total + first), rbuf, n - first);
+            }
+            klock_acquire();
+            s->rx_reserved_rd = 0;
+            if (s->rx_rd_waiters > 0) sched_wake(&s->rx_reserved_rd);
+            if (s->closed || s->defer_free) {
+                sock_io_done(s);
+                if (urc < 0) return total > 0 ? (ssize_t)total : -EFAULT;
+                return (ssize_t)(total + n);
+            }
+            if (urc < 0) {
+                sock_io_done(s);
+                return total > 0 ? (ssize_t)total : -EFAULT;
+            }
+            sock_io_done(s);
+        } else {
+            if (ring_copy_out(s, s->rx_head, to_user, ptr + total, n) < 0) {
+                return total > 0 ? (ssize_t)total : -EFAULT;
+            }
         }
         if (flags & MSG_PEEK) {
             return (ssize_t)n;
         }
         s->rx_cnt -= n;
-        if (s->rx_cnt == 0) {
+        if (s->rx_cnt == 0 && s->rx_reserved_wr == 0) {
             s->rx_head = 0;
             s->rx_tail = 0;
         } else {
@@ -793,7 +960,8 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
         }
         total += n;
         if (s->peer) {
-            if (s->rx_cnt == 0) sched_wake(s->peer);
+            if (n >= 512U) sched_wake_kick(s->peer);
+            else if (s->rx_cnt == 0) sched_wake(s->peer);
             else sched_wake_n(s->peer, 1);
         }
         if (!waitall || total >= len) return (ssize_t)total;
@@ -814,10 +982,27 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
     size_t written = 0;
 
     while (written < len) {
-        if (dst->closed || dst->shut_rd || s->shut_wr || s->peer_closed) {
+        if (s->closed || s->shut_wr || s->peer_closed || s->peer != dst ||
+            dst->closed || dst->defer_free || dst->shut_rd) {
             return written > 0 ? (ssize_t)written : -EPIPE;
         }
-        if (dst->rx_cnt >= dst->rx_cap) {
+        if (dst->rx_reserved_wr != 0) {
+            if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
+            if (proc_has_deliverable_signal(g_current)) {
+                return written > 0 ? (ssize_t)written : -ERESTARTSYS;
+            }
+            dst->rx_wr_waiters++;
+            dst->io_in_flight++;
+            sched_sleep(&dst->rx_reserved_wr, 100000ULL);
+            dst->rx_wr_waiters--;
+            bool gone = dst->closed || dst->defer_free;
+            sock_io_done(dst);
+            if (gone) return written > 0 ? (ssize_t)written : -EPIPE;
+            continue;
+        }
+        size_t avail = (dst->rx_cap > dst->rx_cnt + dst->rx_reserved_wr)
+                     ? (dst->rx_cap - dst->rx_cnt - dst->rx_reserved_wr) : 0;
+        if (avail == 0) {
             if (!dst->rx_grow_capped && dst->rx_cap < sock_stream_max_cap(dst) &&
                 sock_grow_stream_rx(dst) == 0) {
                 continue;
@@ -830,7 +1015,7 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
             if (proc_has_deliverable_signal(g_current)) {
                 return written > 0 ? (ssize_t)written : -ERESTARTSYS;
             }
-            sched_wake(dst);
+            sched_wake_kick(dst);
             uint64_t sleep_ns = 0;
             if (deadline) {
                 uint64_t now = arch_time_ns();
@@ -839,16 +1024,49 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
             sched_sleep(s, sleep_ns);
             continue;
         }
-        if (dst->rx_cnt == 0) {
+        if (dst->rx_cnt == 0 && dst->rx_reserved_wr == 0 && dst->rx_reserved_rd == 0) {
             dst->rx_head = 0;
             dst->rx_tail = 0;
         }
-        size_t chunk = MIN(len - written, dst->rx_cap - dst->rx_cnt);
-        if (ring_copy_in(dst, from_user, ptr + written, chunk) < 0) {
-            return written > 0 ? (ssize_t)written : -EFAULT;
+        size_t chunk = MIN(len - written, avail);
+        if (from_user && sock_can_unlock_uaccess(chunk, 512U)) {
+            if (!sock_uaddr_valid(ptr + written, chunk)) {
+                return written > 0 ? (ssize_t)written : -EFAULT;
+            }
+            uint8_t *rbuf = dst->rx_buf;
+            size_t rcap = dst->rx_cap;
+            size_t tail = dst->rx_tail;
+            size_t first = MIN(chunk, rcap - tail);
+            dst->rx_reserved_wr = chunk;
+            dst->io_in_flight++;
+            klock_release();
+            int urc = arch_uaccess_copy(rbuf + tail, (const void *)(uintptr_t)(ptr + written), first);
+            if (urc == 0 && chunk > first) {
+                urc = arch_uaccess_copy(rbuf, (const void *)(uintptr_t)(ptr + written + first), chunk - first);
+            }
+            klock_acquire();
+            dst->rx_reserved_wr = 0;
+            if (dst->rx_wr_waiters > 0) sched_wake(&dst->rx_reserved_wr);
+            if (dst->closed || dst->defer_free || dst->shut_rd ||
+                s->closed || s->shut_wr || s->peer_closed || s->peer != dst) {
+                sock_io_done(dst);
+                return written > 0 ? (ssize_t)written : -EPIPE;
+            }
+            if (urc < 0) {
+                sock_io_done(dst);
+                return written > 0 ? (ssize_t)written : -EFAULT;
+            }
+            dst->rx_tail = (dst->rx_tail + chunk) & (dst->rx_cap - 1);
+            dst->rx_cnt += chunk;
+            sock_io_done(dst);
+        } else {
+            if (ring_copy_in(dst, from_user, ptr + written, chunk) < 0) {
+                return written > 0 ? (ssize_t)written : -EFAULT;
+            }
         }
         written += chunk;
-        sched_wake(dst);
+        if (chunk >= 512U) sched_wake_kick(dst);
+        else sched_wake(dst);
     }
     return (ssize_t)written;
 }
@@ -1112,6 +1330,8 @@ void ksocket_close(ksocket_t *s) {
     if (s->type == SOCK_DGRAM) g_udp_table_gen++;
     s->closed = true;
     sched_wake(s);
+    if (s->rx_wr_waiters > 0) sched_wake(&s->rx_reserved_wr);
+    if (s->rx_rd_waiters > 0) sched_wake(&s->rx_reserved_rd);
     if (s->peer) {
         ksocket_t *peer = s->peer;
         s->peer = NULL;
@@ -1132,6 +1352,10 @@ void ksocket_close(ksocket_t *s) {
         s->accept_q = NULL;
     }
     s->accept_cnt = 0;
+    if (s->io_in_flight > 0) {
+        s->defer_free = true;
+        return;
+    }
     if (s->rx_buf) { kfree(s->rx_buf); s->rx_buf = NULL; }
     if (s->dg_q)   { kfree(s->dg_q);   s->dg_q = NULL; }
     kfree(s);

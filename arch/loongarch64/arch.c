@@ -15,6 +15,14 @@ extern void la_trap_vector(void);
 #define LA_LS7A_RTC_PA   0x100D0100ULL
 #define TICK_INTERVAL_NS 1000000ULL  /* 1 ms high-res tick (1000 Hz) */
 
+/* LoongArch64 IOCSR IPI / Mail registers */
+#define LA_IOCSR_IPI_STATUS  0x1000U
+#define LA_IOCSR_IPI_EN      0x1004U
+#define LA_IOCSR_IPI_SET     0x1008U
+#define LA_IOCSR_IPI_CLEAR   0x100cU
+#define LA_IOCSR_IPI_SEND    0x1040U
+#define LA_IOCSR_MAIL_SEND   0x1048U
+
 /* LoongArch64 PTE bits (for hardware LDPTE) */
 #define LA_PTE_V    (1ULL << 0)
 #define LA_PTE_D    (1ULL << 1)   /* Dirty / Writable (0 => PME on write!) */
@@ -30,21 +38,26 @@ extern void la_trap_vector(void);
 
 static uint64_t la_freq_hz = 100000000ULL;
 static uint64_t boot_ticks = 0;
-static paddr_t  current_pgdl = 0;
 
-volatile uintptr_t g_uaccess_fixup_pc = 0;
-static proc_t *g_fpu_owner = NULL;
-static bool    la_fpu_enabled = true;
-
-/* Hardware ASID allocation table (1..la_asid_max; 0 reserved for _zero_pt_pa) */
-#define LA_ASID_HT_SIZE 2048U
+/* Hardware ASID allocation table (per-CPU; 1..la_asid_max; 0 reserved for _zero_pt_pa) */
+#define LA_ASID_HT_SIZE SMP_ASID_HT_SZ
 #define LA_ASID_HT_MASK (LA_ASID_HT_SIZE - 1U)
-#define LA_ASID_CAP     1023U
-static paddr_t  la_asid_pa[LA_ASID_HT_SIZE];
-static uint16_t la_asid_id[LA_ASID_HT_SIZE];
-static uint16_t la_asid_max  = LA_ASID_CAP;
-static uint16_t la_asid_next = 1;
-static uint16_t la_cur_asid  = 0;
+#define LA_ASID_CAP     SMP_ASID_CAP
+static uint16_t la_asid_max = LA_ASID_CAP;
+
+static inline uint32_t iocsr_read32(uint32_t reg) {
+    uint32_t val;
+    asm volatile("iocsrrd.w %0, %1" : "=r"(val) : "r"(reg));
+    return val;
+}
+
+static inline void iocsr_write32(uint32_t val, uint32_t reg) {
+    asm volatile("iocsrwr.w %0, %1" :: "r"(val), "r"(reg) : "memory");
+}
+
+static inline void iocsr_write64(uint64_t val, uint32_t reg) {
+    asm volatile("iocsrwr.d %0, %1" :: "r"(val), "r"(reg) : "memory");
+}
 
 static inline uint32_t la_asid_hash(paddr_t pa) {
     uint64_t x = pa >> 12;
@@ -52,49 +65,49 @@ static inline uint32_t la_asid_hash(paddr_t pa) {
     return (uint32_t)(x & LA_ASID_HT_MASK);
 }
 
-static uint16_t la_asid_lookup(paddr_t pa) {
+static uint16_t la_asid_lookup_cpu(cpu_local_t *cpu, paddr_t pa) {
     uint32_t idx = la_asid_hash(pa);
     for (uint32_t step = 0; step < LA_ASID_HT_SIZE; step++) {
-        paddr_t k = la_asid_pa[idx];
-        if (k == pa) return la_asid_id[idx];
+        paddr_t k = cpu->asid_pa[idx];
+        if (k == pa) return cpu->asid_id[idx];
         if (k == 0) return 0;
         idx = (idx + 1U) & LA_ASID_HT_MASK;
     }
     return 0;
 }
 
-static void la_asid_insert(paddr_t pa, uint16_t id) {
+static void la_asid_insert_cpu(cpu_local_t *cpu, paddr_t pa, uint16_t id) {
     uint32_t idx = la_asid_hash(pa);
     for (uint32_t step = 0; step < LA_ASID_HT_SIZE; step++) {
-        if (la_asid_pa[idx] == 0 || la_asid_pa[idx] == pa) {
-            la_asid_pa[idx] = pa;
-            la_asid_id[idx] = id;
+        if (cpu->asid_pa[idx] == 0 || cpu->asid_pa[idx] == pa) {
+            cpu->asid_pa[idx] = pa;
+            cpu->asid_id[idx] = id;
             return;
         }
         idx = (idx + 1U) & LA_ASID_HT_MASK;
     }
 }
 
-static uint16_t la_asid_remove(paddr_t pa) {
+static uint16_t la_asid_remove_cpu(cpu_local_t *cpu, paddr_t pa) {
     uint32_t idx = la_asid_hash(pa);
     for (uint32_t step = 0; step < LA_ASID_HT_SIZE; step++) {
-        paddr_t k = la_asid_pa[idx];
+        paddr_t k = cpu->asid_pa[idx];
         if (k == 0) return 0;
         if (k == pa) {
-            uint16_t old_id = la_asid_id[idx];
+            uint16_t old_id = cpu->asid_id[idx];
             uint32_t hole = idx;
             uint32_t cur = (hole + 1U) & LA_ASID_HT_MASK;
-            while (la_asid_pa[cur] != 0) {
-                uint32_t home = la_asid_hash(la_asid_pa[cur]);
+            while (cpu->asid_pa[cur] != 0) {
+                uint32_t home = la_asid_hash(cpu->asid_pa[cur]);
                 if (((cur - home) & LA_ASID_HT_MASK) >= ((cur - hole) & LA_ASID_HT_MASK)) {
-                    la_asid_pa[hole] = la_asid_pa[cur];
-                    la_asid_id[hole] = la_asid_id[cur];
+                    cpu->asid_pa[hole] = cpu->asid_pa[cur];
+                    cpu->asid_id[hole] = cpu->asid_id[cur];
                     hole = cur;
                 }
                 cur = (cur + 1U) & LA_ASID_HT_MASK;
             }
-            la_asid_pa[hole] = 0;
-            la_asid_id[hole] = 0;
+            cpu->asid_pa[hole] = 0;
+            cpu->asid_id[hole] = 0;
             return old_id;
         }
         idx = (idx + 1U) & LA_ASID_HT_MASK;
@@ -102,16 +115,17 @@ static uint16_t la_asid_remove(paddr_t pa) {
     return 0;
 }
 
-static uint16_t la_asid_get(paddr_t root_pa) {
-    uint16_t id = la_asid_lookup(root_pa);
+static uint16_t la_asid_get_cpu(cpu_local_t *cpu, paddr_t root_pa) {
+    uint16_t id = la_asid_lookup_cpu(cpu, root_pa);
     if (id != 0) return id;
-    if (la_asid_next > la_asid_max) {
+    if (cpu->asid_next > la_asid_max) {
         asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
-        memset(la_asid_pa, 0, sizeof(la_asid_pa));
-        la_asid_next = 1;
+        memset(cpu->asid_pa, 0, sizeof(cpu->asid_pa));
+        memset(cpu->asid_dirty, 0, sizeof(cpu->asid_dirty));
+        cpu->asid_next = 1;
     }
-    id = la_asid_next++;
-    la_asid_insert(root_pa, id);
+    id = cpu->asid_next++;
+    la_asid_insert_cpu(cpu, root_pa, id);
     return id;
 }
 
@@ -156,8 +170,10 @@ void arch_early_init(void) {
         la_freq_hz = 100000000ULL;
     }
     boot_ticks = read_rdtime();
-    current_pgdl = (paddr_t)(uintptr_t)_zero_pt_pa;
-    la_cur_asid = 0;
+    cpu_local_t *cpu = cpu_this();
+    cpu->cur_pgtbl_pa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    cpu->cur_asid = 0;
+    cpu->la_fpu_enabled = true;
     uint32_t asidbits = (uint32_t)((CSR_READ(0x18) >> 16) & 0xFFU);
     if (asidbits >= 1 && asidbits <= 10) {
         uint32_t m = (1U << asidbits) - 1U;
@@ -285,10 +301,123 @@ void arch_init_trap(void) {
 }
 
 void arch_init_timer(void) {
-    /* Enable Timer interrupt LIE.TI (bit 11) in ECFG (0x4), with VS=0 (all traps go to EENTRY) */
-    CSR_WRITE(0x4, (1ULL << 11));
+    /* Enable all IOCSR IPI vectors and LIE.TI (11) | LIE.IPI (12) in ECFG (0x4) */
+    iocsr_write32(0xFFFFFFFFU, LA_IOCSR_IPI_EN);
+    iocsr_write32(0xFFFFFFFFU, LA_IOCSR_IPI_CLEAR);
+    CSR_WRITE(0x4, (1ULL << 11) | (1ULL << 12));
     CSR_WRITE(0x44, 1ULL); /* Clear any pending timer IRQ */
     arch_timer_set_next(TICK_INTERVAL_NS);
+}
+
+/* ==================== LoongArch64 SMP & IPI HAL ==================== */
+
+extern uint64_t _la_smp_go;
+extern uint64_t _la_smp_cpu1_ptr;
+extern void _la_secondary_start(void);
+extern char la_idle_begin[];
+extern char la_idle_end[];
+
+void arch_smp_boot_secondary(int cpu_idx) {
+    if (cpu_idx != 1) return;
+    volatile uint64_t *ptr_va = (volatile uint64_t *)pa_to_va((paddr_t)(uintptr_t)&_la_smp_cpu1_ptr);
+    volatile uint64_t *go_va  = (volatile uint64_t *)pa_to_va((paddr_t)(uintptr_t)&_la_smp_go);
+    *ptr_va = (uint64_t)(uintptr_t)&g_cpus[1];
+    __sync_synchronize();
+    *go_va = 1ULL;
+    __sync_synchronize();
+
+    /* Wake secondary CPU via Loongson IOCSR MAIL_SEND (MBUF0) + IPI_SEND */
+    uint64_t entry_pa = (uint64_t)(uintptr_t)&_la_secondary_start;
+    uint64_t hi = (1ULL << 31) | ((uint64_t)cpu_idx << 16) | (1ULL << 2) | (entry_pa & 0xFFFFFFFF00000000ULL);
+    uint64_t lo = (1ULL << 31) | ((uint64_t)cpu_idx << 16) | (0ULL << 2) | (entry_pa << 32);
+    iocsr_write64(hi, LA_IOCSR_MAIL_SEND);
+    iocsr_write64(lo, LA_IOCSR_MAIL_SEND);
+    iocsr_write32((1U << 31) | ((uint32_t)cpu_idx << 16) | 0U, LA_IOCSR_IPI_SEND);
+}
+
+void arch_smp_finish_boot(void) {
+    /* Nothing to undo on LA64; secondary already cleared its own DMW2 */
+}
+
+void arch_init_secondary(int cpu_idx) {
+    cpu_local_t *cpu = &g_cpus[cpu_idx];
+    cpu->cur_pgtbl_pa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    cpu->cur_asid = 0;
+    cpu->asid_next = 1;
+    cpu->la_fpu_enabled = true;
+    arch_init_trap();
+    arch_init_timer();
+}
+
+void arch_send_ipi(int target_cpu, uint32_t reason) {
+    if (target_cpu < 0 || target_cpu >= MAX_CPUS) return;
+    if (!__atomic_load_n(&g_cpus[target_cpu].online, __ATOMIC_ACQUIRE)) return;
+    __atomic_fetch_or(&g_cpus[target_cpu].ipi_pending, reason, __ATOMIC_ACQ_REL);
+    iocsr_write32((1U << 31) | ((uint32_t)target_cpu << 16) | 0U, LA_IOCSR_IPI_SEND);
+}
+
+void arch_tlb_service_shootdown(void) {
+    cpu_local_t *cpu = cpu_this();
+    uint32_t req = __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE);
+    if (req == TLB_REQ_NONE) return;
+    paddr_t pa = cpu->tlb_req_pa;
+    vaddr_t va = cpu->tlb_req_va;
+    if (req == TLB_REQ_ALL) {
+        asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
+    } else if (req == TLB_REQ_DROP_MM) {
+        paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
+        if (cpu->cur_pgtbl_pa == pa) {
+            cpu->cur_pgtbl_pa = zpa;
+            cpu->cur_asid = 0;
+            CSR_WRITE(0x18, 0ULL); /* CSR_ASID = 0 */
+            CSR_WRITE(0x19, zpa);  /* CSR_PGDL = _zero_pt_pa */
+        }
+        asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
+    } else if (req == TLB_REQ_MM) {
+        uint16_t a = (pa == cpu->cur_pgtbl_pa) ? cpu->cur_asid : la_asid_lookup_cpu(cpu, pa);
+        if (a != 0) {
+            asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)a) : "memory");
+        }
+    } else if (req == TLB_REQ_VA) {
+        uint16_t a = (pa == cpu->cur_pgtbl_pa) ? cpu->cur_asid : la_asid_lookup_cpu(cpu, pa);
+        if (a != 0) {
+            asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)a), "r"(va) : "memory");
+        }
+    }
+    __atomic_store_n(&cpu->tlb_req, TLB_REQ_NONE, __ATOMIC_RELEASE);
+}
+
+void arch_tlb_flush_local_all(void) {
+    cpu_local_t *cpu = cpu_this();
+    asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
+    memset(cpu->asid_dirty, 0, sizeof(cpu->asid_dirty));
+}
+
+static inline void la_tlb_invalidate_other(uint32_t req, paddr_t root_pa, vaddr_t va) {
+    if (__builtin_expect(g_smp_online_cpus <= 1U, 1)) return;
+    cpu_local_t *self = cpu_this();
+    cpu_local_t *other = &g_cpus[self->cpu_id ^ 1];
+    if (!__atomic_load_n(&other->online, __ATOMIC_ACQUIRE)) return;
+    if (req == TLB_REQ_ALL) {
+        if (__atomic_load_n(&other->idle, __ATOMIC_ACQUIRE) && other->current == NULL) {
+            __atomic_store_n(&other->tlb_flush_all, 1U, __ATOMIC_RELEASE);
+        } else {
+            smp_tlb_shootdown_other(TLB_REQ_ALL, 0, 0);
+        }
+        return;
+    }
+    if (other->cur_pgtbl_pa == root_pa) {
+        if (__atomic_load_n(&other->idle, __ATOMIC_ACQUIRE) && other->current == NULL) {
+            __atomic_store_n(&other->tlb_flush_all, 1U, __ATOMIC_RELEASE);
+        } else {
+            smp_tlb_shootdown_other(req, root_pa, va);
+        }
+    } else {
+        uint16_t oa = la_asid_lookup_cpu(other, root_pa);
+        if (oa != 0) {
+            other->asid_dirty[oa] = 1;
+        }
+    }
 }
 
 void arch_enable_irq(void) {
@@ -331,16 +460,13 @@ static inline uint64_t la_pte_to_tlbelo(pte_t pte) {
 
 void arch_tlb_flush_all(void) {
     asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
+    la_tlb_invalidate_other(TLB_REQ_ALL, 0, 0);
 }
 
 void arch_tlb_flush_va(vaddr_t va) {
-    /*
-     * QEMU 9.2.1 LoongArch64 invalidate_tlb() passes cpu_mmu_index() (0 in PLV0)
-     * as the idxmap bitmask to tlb_flush_range_by_mmuidx(), flushing zero
-     * SoftMMU mmuidxs on tlbwr. Always use invtlb 0x5 for invalidations of
-     * previously-valid mappings so QEMU SoftMMU is reliably flushed.
-     */
-    asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)la_cur_asid), "r"(va) : "memory");
+    cpu_local_t *cpu = cpu_this();
+    asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)cpu->cur_asid), "r"(va) : "memory");
+    la_tlb_invalidate_other(TLB_REQ_VA, cpu->cur_pgtbl_pa, va);
 }
 
 void arch_tlb_flush_mm(paddr_t root_pa) {
@@ -349,51 +475,54 @@ void arch_tlb_flush_mm(paddr_t root_pa) {
         arch_tlb_flush_all();
         return;
     }
-    uint16_t a = (root_pa == current_pgdl) ? la_cur_asid : la_asid_lookup(root_pa);
+    cpu_local_t *cpu = cpu_this();
+    uint16_t a = (root_pa == cpu->cur_pgtbl_pa) ? cpu->cur_asid : la_asid_lookup_cpu(cpu, root_pa);
     if (a != 0 || root_pa == zpa) {
         asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)a) : "memory");
     }
+    la_tlb_invalidate_other(TLB_REQ_MM, root_pa, 0);
 }
 
 void arch_tlb_flush_mm_va(paddr_t root_pa, vaddr_t va) {
-    if (root_pa == current_pgdl) {
+    cpu_local_t *cpu = cpu_this();
+    if (root_pa == cpu->cur_pgtbl_pa) {
         arch_tlb_flush_va(va);
         return;
     }
-    uint16_t a = la_asid_lookup(root_pa);
+    uint16_t a = la_asid_lookup_cpu(cpu, root_pa);
     if (a != 0) {
         asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)a), "r"(va) : "memory");
     }
+    la_tlb_invalidate_other(TLB_REQ_VA, root_pa, va);
 }
 
+/* Local-only TLB update for demand faults / RO->RW in-place upgrades / spurious faults.
+ * Cross-CPU shootdowns are NOT required for permission upgrades or invalid->valid fills
+ * (peer CPUs with a stale invalid/RO entry simply trap and refresh locally). */
 void arch_tlb_update_va(paddr_t root_pa, vaddr_t va, pte_t even_pte, pte_t odd_pte) {
-    if (root_pa != current_pgdl) {
-        arch_tlb_flush_mm_va(root_pa, va);
+    cpu_local_t *cpu = cpu_this();
+    if (root_pa != cpu->cur_pgtbl_pa) {
+        uint16_t a = la_asid_lookup_cpu(cpu, root_pa);
+        if (a != 0) {
+            asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)a), "r"(va) : "memory");
+        }
         return;
     }
     CSR_WRITE(0x11, va & ~0x1FFFULL); /* CSR_TLBEHI */
     asm volatile("tlbsrch" ::: "memory");
     uint64_t idx = CSR_READ(0x10);    /* CSR_TLBIDX */
-    if (idx & (1ULL << 31)) return;   /* NE=1: not in TLB */
-    asm volatile("tlbrd" ::: "memory");
-    uint64_t old_lo = (va & 0x1000ULL) ? CSR_READ(0x13) : CSR_READ(0x12);
-    if (old_lo & LA_PTE_V) {
-        /*
-         * Previously valid entry (CoW / permission update): QEMU 9.2.1 tlbwr
-         * does not flush user SoftMMU (idxmap=0 bug), so fall back to invtlb 0x5.
-         */
-        asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)la_cur_asid), "r"(va) : "memory");
-        return;
+    if (!(idx & (1ULL << 31))) {
+        asm volatile("tlbrd" ::: "memory");
+        uint64_t old_lo = (va & 0x1000ULL) ? CSR_READ(0x13) : CSR_READ(0x12);
+        if (old_lo & LA_PTE_V) {
+            asm volatile("invtlb 0x5, %0, %1" :: "r"((uint64_t)cpu->cur_asid), "r"(va) : "memory");
+        } else {
+            CSR_WRITE(0x12, la_pte_to_tlbelo(even_pte)); /* CSR_TLBELO0 */
+            CSR_WRITE(0x13, la_pte_to_tlbelo(odd_pte));  /* CSR_TLBELO1 */
+            CSR_WRITE(0x10, (idx & 0xFFFFULL) | (12ULL << 24)); /* PS=12, NE=0 -> E=1 */
+            asm volatile("tlbwr" ::: "memory");
+        }
     }
-    /*
-     * Demand-load fault (old_lo.V == 0): SoftMMU has no cached translation for
-     * va (and buddy half is unchanged or also previously invalid), so O(1)
-     * in-place tlbwr safely updates STLB with zero SoftMMU flush!
-     */
-    CSR_WRITE(0x12, la_pte_to_tlbelo(even_pte)); /* CSR_TLBELO0 */
-    CSR_WRITE(0x13, la_pte_to_tlbelo(odd_pte));  /* CSR_TLBELO1 */
-    CSR_WRITE(0x10, (idx & 0xFFFFULL) | (12ULL << 24)); /* PS=12, NE=0 -> E=1 */
-    asm volatile("tlbwr" ::: "memory");
 }
 
 void arch_icache_flush(void) {
@@ -429,12 +558,24 @@ static void free_pgtbl_level(paddr_t pa, int level) {
 void arch_pgtbl_destroy(paddr_t root_pa) {
     paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
     if (!root_pa || root_pa == zpa) return;
-    if (current_pgdl == root_pa) {
+    cpu_local_t *cpu = cpu_this();
+    if (cpu->cur_pgtbl_pa == root_pa) {
         arch_pgtbl_switch(zpa);
     }
-    uint16_t old_asid = la_asid_remove(root_pa);
+    uint16_t old_asid = la_asid_remove_cpu(cpu, root_pa);
     if (old_asid != 0) {
         asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)old_asid) : "memory");
+    }
+    if (g_smp_online_cpus > 1U) {
+        cpu_local_t *other = &g_cpus[cpu->cpu_id ^ 1];
+        if (__atomic_load_n(&other->online, __ATOMIC_ACQUIRE)) {
+            uint16_t oa = la_asid_remove_cpu(other, root_pa);
+            if (other->cur_pgtbl_pa == root_pa) {
+                smp_tlb_shootdown_other(TLB_REQ_DROP_MM, root_pa, 0);
+            } else if (oa != 0) {
+                other->asid_dirty[oa] = 1;
+            }
+        }
     }
     free_pgtbl_level(root_pa, 2);
 }
@@ -442,16 +583,21 @@ void arch_pgtbl_destroy(paddr_t root_pa) {
 void arch_pgtbl_switch(paddr_t root_pa) {
     paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
     if (!root_pa) root_pa = zpa;
-    uint16_t asid = (root_pa == zpa) ? 0 : la_asid_get(root_pa);
-    if (root_pa == current_pgdl && asid == la_cur_asid) return;
-    current_pgdl = root_pa;
-    la_cur_asid = asid;
+    cpu_local_t *cpu = cpu_this();
+    uint16_t asid = (root_pa == zpa) ? 0 : la_asid_get_cpu(cpu, root_pa);
+    if (asid != 0 && cpu->asid_dirty[asid]) {
+        cpu->asid_dirty[asid] = 0;
+        asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)asid) : "memory");
+    }
+    if (root_pa == cpu->cur_pgtbl_pa && asid == cpu->cur_asid) return;
+    cpu->cur_pgtbl_pa = root_pa;
+    cpu->cur_asid = asid;
     CSR_WRITE(0x18, (uint64_t)asid); /* CSR_ASID */
     CSR_WRITE(0x19, root_pa);        /* CSR_PGDL */
 }
 
 paddr_t arch_pgtbl_current(void) {
-    return current_pgdl;
+    return cpu_this()->cur_pgtbl_pa;
 }
 
 bool arch_pte_is_valid(pte_t pte) {
@@ -729,34 +875,51 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
 }
 
 void arch_fpu_activate(struct proc *p) {
-    bool want = (p != NULL && g_fpu_owner == p);
-    if (want != la_fpu_enabled) {
+    cpu_local_t *cpu = cpu_this();
+    bool want = (p != NULL && cpu->fpu_owner == p && p->fpu_cpu == cpu->cpu_id);
+    if (want != cpu->la_fpu_enabled) {
         CSR_WRITE(0x2, want ? 1ULL : 0ULL); /* CSR_EUEN.FPE */
-        la_fpu_enabled = want;
+        cpu->la_fpu_enabled = want;
     }
 }
 
 void arch_fpu_flush(struct proc *p) {
-    if (p && g_fpu_owner == p) {
+    cpu_local_t *cpu = cpu_this();
+    if (p && cpu->fpu_owner == p && p->fpu_cpu == cpu->cpu_id) {
         arch_fpu_save(p->fpu_state);
-        la_fpu_enabled = true;
+        cpu->fpu_owner = NULL;
+        p->fpu_cpu = -1;
+        CSR_WRITE(0x2, 0ULL);
+        cpu->la_fpu_enabled = false;
     }
 }
 
 void arch_fpu_drop(struct proc *p) {
-    if (p && g_fpu_owner == p) {
-        g_fpu_owner = NULL;
-        if (la_fpu_enabled) {
+    if (!p) return;
+    if (p->fpu_cpu >= 0 && p->fpu_cpu < MAX_CPUS) {
+        if (g_cpus[p->fpu_cpu].fpu_owner == p) {
+            g_cpus[p->fpu_cpu].fpu_owner = NULL;
+        }
+        p->fpu_cpu = -1;
+    }
+    cpu_local_t *cpu = cpu_this();
+    if (cpu->fpu_owner == p) {
+        cpu->fpu_owner = NULL;
+        if (cpu->la_fpu_enabled) {
             CSR_WRITE(0x2, 0ULL);
-            la_fpu_enabled = false;
+            cpu->la_fpu_enabled = false;
         }
     }
 }
 
 void arch_fpu_reset(void) {
-    g_fpu_owner = NULL;
+    cpu_local_t *cpu = cpu_this();
+    if (cpu->fpu_owner) {
+        cpu->fpu_owner->fpu_cpu = -1;
+        cpu->fpu_owner = NULL;
+    }
     CSR_WRITE(0x2, 0ULL);
-    la_fpu_enabled = false;
+    cpu->la_fpu_enabled = false;
 }
 
 void arch_init_user_tf(trapframe_t *tf, vaddr_t entry, vaddr_t user_sp, vaddr_t kernel_sp) {
@@ -780,11 +943,14 @@ _Static_assert(offsetof(proc_t, has_saved_sigmask) == 24, "proc_t.has_saved_sigm
 _Static_assert(offsetof(proc_t, syscall_restart) == 25, "proc_t.syscall_restart offset");
 _Static_assert(offsetof(proc_t, need_resched) == 26, "proc_t.need_resched offset");
 _Static_assert(offsetof(proc_t, _hot_pad) == 27, "proc_t._hot_pad offset");
+_Static_assert(offsetof(cpu_local_t, current) == 0, "cpu_local_t.current offset");
+_Static_assert(offsetof(cpu_local_t, kstack_top) == 8, "cpu_local_t.kstack_top offset");
+_Static_assert(offsetof(cpu_local_t, uaccess_fixup_pc) == 16, "cpu_local_t.uaccess_fixup_pc offset");
+_Static_assert(offsetof(cpu_local_t, scratch_sp) == 24, "cpu_local_t.scratch_sp offset");
 
-void la_trap_handler(trapframe_t *tf) {
+static void la_trap_handler_locked(trapframe_t *tf, bool from_user) {
     uint64_t estat = tf->estat;
     uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
-    bool from_user = (tf->prmd & 0x3) == 3;
 
     if (from_user && g_current) {
         g_current->tf = tf;
@@ -796,6 +962,12 @@ void la_trap_handler(trapframe_t *tf) {
             CSR_WRITE(0x44, 1ULL); /* Clear TI via CSR_TICLR */
             g_stats.timer_irqs++;
             sched_tick(arch_time_ns());
+            if (from_user && g_current && g_current->need_resched) {
+                g_current->need_resched = false;
+                sched_preempt();
+            }
+        }
+        if (estat & (1ULL << 12)) { /* Resched IPI */
             if (from_user && g_current && g_current->need_resched) {
                 g_current->need_resched = false;
                 sched_preempt();
@@ -832,12 +1004,20 @@ void la_trap_handler(trapframe_t *tf) {
 
     /* Lazy FPU activation: FPD (0xF = Floating-Point instruction Disabled) */
     if (ecode == 0xF && from_user && g_current) {
-        if (g_fpu_owner && g_fpu_owner != g_current) {
-            arch_fpu_save(g_fpu_owner->fpu_state);
+        cpu_local_t *cpu = cpu_this();
+        if (g_current->fpu_cpu >= 0 && g_current->fpu_cpu != cpu->cpu_id) {
+            if (g_cpus[g_current->fpu_cpu].fpu_owner == g_current) {
+                g_cpus[g_current->fpu_cpu].fpu_owner = NULL;
+            }
+        }
+        if (cpu->fpu_owner && cpu->fpu_owner != g_current) {
+            arch_fpu_save(cpu->fpu_owner->fpu_state);
+            cpu->fpu_owner->fpu_cpu = -1;
         }
         arch_fpu_restore(g_current->fpu_state);
-        g_fpu_owner = g_current;
-        la_fpu_enabled = true;
+        cpu->fpu_owner = g_current;
+        g_current->fpu_cpu = (int8_t)cpu->cpu_id;
+        cpu->la_fpu_enabled = true;
         return;
     }
 
@@ -899,6 +1079,72 @@ void la_trap_handler(trapframe_t *tf) {
         return;
     }
 
-    kpanic("Unhandled kernel trap on LA64: ecode=0x%x estat=0x%lx badv=%p era=%p sp=%p",
-           ecode, estat, (void *)tf->badv, (void *)tf->era, (void *)tf->regs[3]);
+    kpanic("Unhandled kernel trap on LA64 cpu=%d: ecode=0x%x estat=0x%lx badv=%p era=%p sp=%p",
+           cpu_id(), ecode, estat, (void *)tf->badv, (void *)tf->era, (void *)tf->regs[3]);
+}
+
+void la_trap_handler(trapframe_t *tf) {
+    uint64_t estat = tf->estat;
+    uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
+    bool from_user = (tf->prmd & 0x3) == 3;
+    cpu_local_t *cpu = cpu_this();
+
+    /* Lock-free fast IPI handling (TLB shootdowns & idle wakeups) */
+    if (ecode == 0 && (estat & (1ULL << 12))) {
+        uint32_t ipi_st = iocsr_read32(LA_IOCSR_IPI_STATUS);
+        if (ipi_st) {
+            iocsr_write32(ipi_st, LA_IOCSR_IPI_CLEAR);
+        }
+        uint32_t reasons = __atomic_exchange_n(&cpu->ipi_pending, 0U, __ATOMIC_ACQ_REL);
+        if (reasons & IPI_STOP) {
+            for (;;) asm volatile("idle 0");
+        }
+        if ((reasons & IPI_TLB) || __atomic_load_n(&cpu->tlb_req, __ATOMIC_ACQUIRE) != 0U) {
+            arch_tlb_service_shootdown();
+        }
+        /* If no timer interrupt is also pending, check if we can skip g_klock */
+        if (!(estat & (1ULL << 11))) {
+            if (!from_user) {
+                if (!cpu->klock_held && !cpu->current &&
+                    tf->era >= (uintptr_t)la_idle_begin && tf->era < (uintptr_t)la_idle_end) {
+                    tf->era = (uintptr_t)la_idle_end;
+                }
+                return;
+            }
+            if (!(reasons & IPI_RESCHED) &&
+                !(cpu->current && (cpu->current->need_resched || cpu->current->sig_pending))) {
+                return;
+            }
+        }
+    }
+
+    /* Idle kernel timer interrupt (from la_cpu_idle in sched_run): push timer out & exit idle */
+    if (ecode == 0 && (estat & (1ULL << 11)) && !from_user && !cpu->klock_held && !cpu->current) {
+        CSR_WRITE(0x44, 1ULL);
+        uint64_t idle_ns = (g_rt_timer_earliest_ns == 0 && !sched_pm_qos_is_zero())
+                         ? 1000000000ULL : 100000000ULL;
+        arch_timer_set_next(idle_ns);
+        cpu->next_timer_ns = arch_time_ns() + idle_ns;
+        if (tf->era >= (uintptr_t)la_idle_begin && tf->era < (uintptr_t)la_idle_end) {
+            tf->era = (uintptr_t)la_idle_end;
+        }
+        return;
+    }
+
+    bool took_klock = false;
+    if (from_user || !cpu->klock_held) {
+        bool is_rt_trap = (cpu->current && cpu->current->sched_priority > 0) ||
+                          (ecode == 0 && (estat & ((1ULL << 11) | (1ULL << 12))) &&
+                           __atomic_load_n(&g_rt_timer_earliest_ns, __ATOMIC_RELAXED) != 0ULL);
+        if (__builtin_expect(is_rt_trap, 0)) {
+            klock_acquire_rt();
+        } else {
+            klock_acquire();
+        }
+        took_klock = true;
+    }
+    la_trap_handler_locked(tf, from_user);
+    if (took_klock) {
+        klock_release();
+    }
 }

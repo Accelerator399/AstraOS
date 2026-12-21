@@ -27,6 +27,9 @@ SECTIONS
     _boot_stack_bottom = .;
     . += 32768;
     _boot_stack_top = .;
+    _boot_stack1_bottom = .;
+    . += 32768;
+    _boot_stack1_top = .;
     _boot_end = .;
 
     /* High-half DMW1 kernel: VMA = 0x9000000000000000 + PA */

@@ -14,7 +14,6 @@
  */
 
 proc_t  g_procs[MAX_PROCS];
-proc_t *g_current = NULL;
 uint32_t g_pid_max = 32768;
 pid_t g_next_pid = 1;
 static pid_t g_pid_highwater = 0;
@@ -131,18 +130,20 @@ static pid_t alloc_pid(void) {
 
 /* Trampoline entry for newly forked/spawned user tasks */
 static void proc_user_trampoline(void) {
+    sched_finalize_prev();
     proc_t *p = g_current;
     ASSERT(p != NULL && p->tf != NULL);
     if (p->mm && p->mm->pgtbl_pa != arch_pgtbl_current()) {
         arch_pgtbl_switch(p->mm->pgtbl_pa);
     }
     arch_fpu_activate(p);
+    klock_release();
     arch_return_to_user(p->tf);
 }
 
-/* Kernel thread trampoline for PID 1 contest runner */
+/* Kernel thread trampoline for PID 1 contest runner (runs under g_klock with IRQs disabled) */
 static void kernel_init_trampoline(void) {
-    arch_enable_irq();
+    sched_finalize_prev();
     contest_runner_main();
     kprintf("[AstraOS] Runner finished; powering off.\n");
     arch_shutdown();
@@ -231,7 +232,9 @@ proc_t *proc_alloc(void) {
                 proc_t *z = &g_procs[idx];
                 if (z != g_current) {
                     if (z->state == PROC_ZOMBIE && z->ppid == 0) {
-                        proc_reap(z);
+                        if (__atomic_load_n(&z->on_cpu, __ATOMIC_ACQUIRE) < 0) {
+                            proc_reap(z);
+                        }
                     } else {
                         detached_clear(idx);
                     }
@@ -267,6 +270,10 @@ proc_t *proc_alloc(void) {
         }
         p->pid = new_pid;
         pid_cache_set(p);
+        p->on_cpu = -1;
+        p->fpu_cpu = -1;
+        p->last_cpu = -1;
+        p->cpu_affinity_mask = 0xFFFFFFFFU;
         p->proc_gen = g_next_proc_gen++;
         p->has_ctty = true;
         p->cap_effective   = 0x1FFFFFFFFFFULL;
@@ -298,6 +305,20 @@ proc_t *proc_alloc(void) {
 
 static void proc_reap(proc_t *p) {
     if (!p || p == g_current) return;
+    /* Ensure task is no longer executing on another CPU before freeing its kstack/mm */
+    while (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
+        int oc = p->on_cpu;
+        if (oc == cpu_id()) return;
+        p->cpu_affinity_mask = 0;
+        p->sig_pending |= (1ULL << (SIGKILL - 1));
+        p->need_resched = true;
+        arch_send_ipi(oc, IPI_RESCHED);
+        klock_release();
+        for (int spin = 0; spin < 64 && __atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) >= 0; spin++) {
+            arch_cpu_relax();
+        }
+        klock_acquire();
+    }
     int idx = (int)(p - g_procs);
     pid_t old_pid  = p->pid;
     pid_t old_tgid = p->tgid;
@@ -599,6 +620,7 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     child->sysvsem_id = (flags & CLONE_SYSVSEM) ? parent->sysvsem_id : (uint32_t)child->pid;
     child->io_id      = (flags & CLONE_IO)      ? parent->io_id      : (uint32_t)child->pid;
     child->sched_group = parent->sched_group;
+    child->cpu_affinity_mask = parent->cpu_affinity_mask;
     child->umask = parent->umask;
     child->uid   = parent->uid;
     child->euid  = parent->euid;
@@ -727,7 +749,7 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
         parent->io_boost = false;
         parent->need_resched = true;
     }
-    sched_enqueue(child);
+    sched_enqueue_sync(child);
     if (is_vfork) {
         while (child->pid == cpid &&
                child->state != PROC_UNUSED &&
@@ -916,6 +938,13 @@ void proc_exit(int exit_status, bool group_exit) {
                 int idx = (w << 6) + b;
                 proc_t *t = &g_procs[idx];
                 if (t != p && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE && t->tgid == p->tgid) {
+                    if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) >= 0) {
+                        /* Running on the other CPU: kick with SIGKILL so it exits itself deadlock-free */
+                        t->sig_pending |= (1ULL << (SIGKILL - 1));
+                        t->need_resched = true;
+                        arch_send_ipi(t->on_cpu, IPI_RESCHED);
+                        continue;
+                    }
                     arch_fpu_drop(t);
                     t->exit_code = exit_status;
                     t->state = PROC_ZOMBIE;
@@ -1023,8 +1052,8 @@ void proc_exit(int exit_status, bool group_exit) {
     mm_struct_t *mm = p->mm;
     p->mm = NULL;
     if (mm) {
-        /* Keep active page table when sibling threads still share mm to avoid redundant TLB/ASID switches */
-        if (mm->refcount <= 1) {
+        /* Switch off page table when last owner or in SMP to avoid leaving stale root_pa on idle CPU */
+        if (mm->refcount <= 1 || g_smp_online_cpus > 1U) {
             arch_pgtbl_switch(0);
         }
         mm_unref(mm);
@@ -1338,7 +1367,45 @@ int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns) {
 }
 
 void proc_kill_all_except(pid_t keep_pid) {
+    /* Pass 1: prevent ANY victim task from being scheduled again, and kick any running victim */
     uint64_t sm = g_proc_used_sm;
+    while (sm) {
+        int w = astra_ctz64(sm);
+        sm &= sm - 1;
+        uint64_t m = g_proc_used_bm[w];
+        while (m) {
+            int b = astra_ctz64(m);
+            m &= m - 1;
+            proc_t *p = &g_procs[(w << 6) + b];
+            if (p->state == PROC_UNUSED || p->pid == keep_pid) continue;
+            p->cpu_affinity_mask = 0;
+            p->sig_pending |= (1ULL << (SIGKILL - 1));
+            p->need_resched = true;
+            if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) < 0 && p->state != PROC_ZOMBIE) {
+                p->state = PROC_ZOMBIE;
+                sched_sync_proc(p);
+            }
+        }
+    }
+    /* Pass 2: evict any victim still running on the other CPU */
+    if (g_smp_online_cpus > 1U) {
+        int other = cpu_id() ^ 1;
+        for (int tries = 0; tries < 10000; tries++) {
+            proc_t *rp = g_cpus[other].current;
+            if (!rp || rp->pid == keep_pid || __atomic_load_n(&rp->on_cpu, __ATOMIC_ACQUIRE) < 0) {
+                break;
+            }
+            rp->cpu_affinity_mask = 0;
+            rp->sig_pending |= (1ULL << (SIGKILL - 1));
+            rp->need_resched = true;
+            arch_send_ipi(other, IPI_RESCHED);
+            klock_release();
+            for (int spin = 0; spin < 128; spin++) arch_cpu_relax();
+            klock_acquire();
+        }
+    }
+    /* Pass 3: reap every victim safely */
+    sm = g_proc_used_sm;
     while (sm) {
         int w = astra_ctz64(sm);
         sm &= sm - 1;
@@ -1405,6 +1472,11 @@ int proc_send_signal_val(proc_t *p, int sig, int32_t si_code, pid_t sender_pid, 
         p->stop_sig      = 0;
         p->stop_reported = false;
         sched_enqueue(p);
+    } else if (p->state == PROC_RUNNING && p->on_cpu >= 0 && p->on_cpu != cpu_id()) {
+        if (proc_has_deliverable_signal(p)) {
+            p->need_resched = true;
+            arch_send_ipi(p->on_cpu, IPI_RESCHED);
+        }
     }
     if (was_irq) arch_enable_irq();
     return 0;
@@ -1434,6 +1506,11 @@ int proc_send_signal_addr(proc_t *p, int sig, int32_t si_code, uint64_t addr) {
             p->wait_chan_cnt = 0;
             p->sleep_until_ns = 0;
             sched_enqueue(p);
+        }
+    } else if (p->state == PROC_RUNNING && p->on_cpu >= 0 && p->on_cpu != cpu_id()) {
+        if (proc_has_deliverable_signal(p)) {
+            p->need_resched = true;
+            arch_send_ipi(p->on_cpu, IPI_RESCHED);
         }
     }
     if (was_irq) arch_enable_irq();

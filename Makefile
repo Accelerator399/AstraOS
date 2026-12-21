@@ -22,6 +22,7 @@ LDFLAGS := -nostdlib -z max-page-size=4096
 
 CORE_SRCS := \
 	kernel/main.c \
+	kernel/smp.c \
 	kernel/console.c \
 	kernel/string.c \
 	kernel/mm/pmm.c \

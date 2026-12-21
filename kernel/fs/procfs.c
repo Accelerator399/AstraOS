@@ -234,13 +234,19 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
             "Committed_AS:       4096 kB\n",
             total_kb, free_kb, free_kb, total_kb);
     }
-    case PROC_CPUINFO:
-        return (size_t)ksnprintf(buf, cap,
-            "processor\t: 0\n"
-            "isa\t\t: %s\n"
-            "model name\t: AstraOS Dual-Arch Virtual CPU\n"
-            "BogoMIPS\t: 1000.00\n\n",
-            ARCH_NAME);
+    case PROC_CPUINFO: {
+        size_t pos = 0;
+        uint32_t ncpu = g_smp_online_cpus ? g_smp_online_cpus : 1U;
+        for (uint32_t c = 0; c < ncpu && pos + 64 < cap; c++) {
+            pos += (size_t)ksnprintf(buf + pos, cap - pos,
+                "processor\t: %u\n"
+                "isa\t\t: %s\n"
+                "model name\t: AstraOS Dual-Arch Virtual CPU\n"
+                "BogoMIPS\t: 1000.00\n\n",
+                c, ARCH_NAME);
+        }
+        return pos;
+    }
     case PROC_UPTIME: {
         uint64_t ns = arch_time_ns();
         uint64_t sec = ns / 1000000000ULL;
@@ -250,16 +256,30 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
     case PROC_MOUNTS:
     case PROC_PID_MOUNTS:
         return vfs_dump_mounts(buf, cap);
-    case PROC_STAT:
-        return (size_t)ksnprintf(buf, cap,
-            "cpu  100 0 50 1000 0 0 0 0 0 0\n"
-            "cpu0 100 0 50 1000 0 0 0 0 0 0\n"
+    case PROC_STAT: {
+        size_t pos = 0;
+        uint32_t ncpu = g_smp_online_cpus ? g_smp_online_cpus : 1U;
+        uint32_t running = 0;
+        for (uint32_t c = 0; c < ncpu; c++) {
+            if (g_cpus[c].current != NULL) running++;
+        }
+        if (running == 0) running = 1;
+        pos += (size_t)ksnprintf(buf + pos, cap - pos,
+            "cpu  %u 0 %u %u 0 0 0 0 0 0\n",
+            100U * ncpu, 50U * ncpu, 1000U * ncpu);
+        for (uint32_t c = 0; c < ncpu && pos + 64 < cap; c++) {
+            pos += (size_t)ksnprintf(buf + pos, cap - pos,
+                "cpu%u 100 0 50 1000 0 0 0 0 0 0\n", c);
+        }
+        pos += (size_t)ksnprintf(buf + pos, cap - pos,
             "ctxt %lu\n"
             "btime 1765900000\n"
             "processes %lu\n"
-            "procs_running 1\n"
+            "procs_running %u\n"
             "procs_blocked 0\n",
-            g_stats.sched_switches, g_stats.procs_created);
+            g_stats.sched_switches, g_stats.procs_created, running);
+        return pos;
+    }
     case PROC_CMDLINE:
         return (size_t)ksnprintf(buf, cap, "console=ttyS0 root=/dev/vda rw\n");
     case PROC_FILESYSTEMS:
@@ -284,6 +304,7 @@ static size_t procfs_generate(vnode_t *vn, char *buf, size_t cap) {
     case PROC_CONFIG:
         return (size_t)ksnprintf(buf, cap,
             "CONFIG_64BIT=y\n"
+            "CONFIG_SMP=y\n"
             "CONFIG_MMU=y\n"
             "CONFIG_POSIX_TIMERS=y\n"
             "CONFIG_POSIX_MQUEUE=y\n"

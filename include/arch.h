@@ -189,7 +189,6 @@ void     arch_init_user_tf(trapframe_t *tf, vaddr_t entry, vaddr_t user_sp, vadd
 void     arch_return_to_user(trapframe_t *tf) __attribute__((noreturn));
 
 /* Safe user-memory access (SUM-enabled on RV64, direct on LA64) + fixup fastpath */
-extern volatile uintptr_t g_uaccess_fixup_pc;
 void     arch_user_access_begin(void);
 void     arch_user_access_end(void);
 int      arch_uaccess_copy(void *dst, const void *src, size_t len);
@@ -204,5 +203,8 @@ int      arch_blk_init(void);
 #elif defined(ARCH_LOONGARCH64)
 #define ARCH_ELF_MACHINE 258 /* EM_LOONGARCH */
 #endif
+
+#include "smp.h"
+#define g_uaccess_fixup_pc (cpu_this()->uaccess_fixup_pc)
 
 #endif /* ASTRA_ARCH_H */

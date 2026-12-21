@@ -68,27 +68,50 @@ _start:
 .align 3
 _start_high_ptr:
     .dword  _start_high
+_rv_secondary_high_ptr:
+    .dword  _rv_secondary_high
 
 .align 2
 _boot_claimed:
     .word   0
 
+.global _rv_secondary_start
+_rv_secondary_start:
+    /* Entered from OpenSBI HSM hart_start(hartid, _rv_secondary_start, &g_cpus[1])
+     * a0 = hartid, a1 = &g_cpus[1], MMU off, IRQs off */
+    mv      s0, a0
+    mv      s1, a1
+
+    /* Enable Sv39 paging using _boot_pgtbl (identity map L2[2] still present) */
+    la      t0, _boot_pgtbl
+    srli    t0, t0, 12
+    li      t1, 8
+    slli    t1, t1, 60
+    or      t0, t0, t1
+    csrw    satp, t0
+    sfence.vma zero, zero
+
+    /* Jump to high-half virtual address _rv_secondary_high */
+    ld      t0, _rv_secondary_high_ptr
+    jr      t0
+
 _park_hart:
     wfi
     j       _park_hart
 
+.section .rodata
+.balign 8
+.global _rv_secondary_start_pa
+_rv_secondary_start_pa:
+    .quad   _rv_secondary_start
+
 .section .text
 .global _start_high
 _start_high:
-    /* Set up high-half boot stack */
+    /* Set up high-half boot stack for CPU 0 */
     la      sp, _boot_stack_top_va
 
-    /* Clear identity mapping L2[2] now that we are in high-half */
-    la      t1, _boot_pgtbl_va
-    sd      zero, (2 * 8)(t1)
-    sfence.vma zero, zero
-
-    /* Zero BSS */
+    /* Zero BSS (NOTE: keep L2[2] identity map until arch_smp_finish_boot!) */
     la      t0, _bss_start
     la      t1, _bss_end
 2:
@@ -97,7 +120,8 @@ _start_high:
     addi    t0, t0, 8
     j       2b
 3:
-    /* Clear sscratch (0 means currently in kernel mode) */
+    /* Set tp = &g_cpus[0] and sscratch = 0 (kernel mode) */
+    la      tp, g_cpus
     csrw    sscratch, zero
 
     /* Enable FPU (FS = Initial = 1 << 13) and persistent SUM (1 << 18) in sstatus */
@@ -114,25 +138,47 @@ _start_high:
     wfi
     j       4b
 
+.global _rv_secondary_high
+_rv_secondary_high:
+    /* Set up high-half boot stack for CPU 1 */
+    la      sp, _boot_stack1_top_va
+    /* tp = &g_cpus[1] (passed in s1 via OpenSBI HSM opaque arg) */
+    mv      tp, s1
+    csrw    sscratch, zero
+
+    /* Enable FPU (FS = Initial = 1 << 13) and persistent SUM (1 << 18) in sstatus */
+    li      t0, (1 << 13) | (1 << 18)
+    csrs    sstatus, t0
+
+    li      a0, 1
+    call    kmain_secondary
+5:
+    wfi
+    j       5b
+
 /*
- * Trap vector: handles both user-mode traps and kernel-mode traps.
+ * Trap vector: handles both user-mode traps and kernel-mode traps (SMP-safe).
  * Convention:
- *   When in U-mode, sscratch holds the top of the current task's kernel stack.
- *   When in S-mode, sscratch is 0.
+ *   When in S-mode: tp = &g_cpus[cpu_id], sscratch = 0.
+ *   When in U-mode: tp = user_tp,         sscratch = &g_cpus[cpu_id].
+ *   cpu_local_t offsets: +0=current, +8=kstack_top, +16=uaccess_fixup_pc, +24=scratch_sp.
  */
 .align 4
 .global rv_trap_vector
 rv_trap_vector:
-    csrrw   sp, sscratch, sp
-    bnez    sp, _from_user
-    /* Trap came from S-mode: restore kernel sp and leave sscratch = 0 */
-    csrrw   sp, sscratch, sp
-    j       _save_tf
+    csrrw   tp, sscratch, tp
+    bnez    tp, _from_user
+    /* Trap came from S-mode: restore kernel tp and leave sscratch = 0 */
+    csrrw   tp, sscratch, tp
+    j       _save_tf_kernel
 
 _from_user:
-    /* sp is now kernel_sp, sscratch holds user_sp.
-     * Leaf-syscall fast path for getppid(173), getpid(172), gettid(178):
-     * saves only t0 on miss; on hit avoids 31-reg trapframe, C dispatch, and sstatus write. */
+    /* tp is now &g_cpus[cpu_id], sscratch holds user_tp, sp holds user_sp */
+    sd      sp, 24(tp)              /* cpu->scratch_sp = user_sp */
+    ld      sp, 8(tp)               /* sp = cpu->kstack_top */
+
+    /* Leaf-syscall fast path for getppid(173), getpid(172), gettid(178):
+     * lock-free per-CPU shortcut avoiding 31-reg trapframe, C dispatch, and sstatus write. */
     addi    sp, sp, -32
     sd      t0, 0(sp)
     addi    t0, a7, -173
@@ -143,7 +189,7 @@ _from_user:
     beqz    t0, _rv_fast_hit
     ld      t0, 0(sp)
     addi    sp, sp, 32
-    j       _save_tf
+    j       _save_tf_user
 
 _rv_fast_hit:
     sd      t1, 8(sp)
@@ -154,8 +200,7 @@ _rv_fast_hit:
     la      t0, g_rt_timer_earliest_ns
     ld      t0, 0(t0)
     bnez    t0, _rv_fast_bail
-    la      t0, g_current
-    ld      t1, 0(t0)
+    ld      t1, 0(tp)               /* t1 = cpu->current */
     beqz    t1, _rv_fast_bail
     lwu     t2, 12(t1)              /* tracer_pid */
     bnez    t2, _rv_fast_bail
@@ -183,8 +228,8 @@ _rv_fast_hit:
     ld      t0, 0(sp)
     ld      t1, 8(sp)
     ld      t2, 16(sp)
-    addi    sp, sp, 32
-    csrrw   sp, sscratch, sp        /* sp = user_sp, sscratch = kernel_sp */
+    ld      sp, 24(tp)              /* restore user_sp */
+    csrrw   tp, sscratch, tp        /* restore user_tp, sscratch = &g_cpus[cpu_id] */
     sret
 
 _rv_fast_bail:
@@ -193,14 +238,11 @@ _rv_fast_bail:
     ld      t2, 16(sp)
     addi    sp, sp, 32
 
-_save_tf:
+_save_tf_user:
     /* Allocate trapframe_t (37 * 8 = 296 bytes, align to 16 => 304 bytes) */
     addi    sp, sp, -304
-
     sd      x1,   (1*8)(sp)
-    /* x2 (sp) saved below */
     sd      x3,   (3*8)(sp)
-    sd      x4,   (4*8)(sp)
     sd      x5,   (5*8)(sp)
     sd      x6,   (6*8)(sp)
     sd      x7,   (7*8)(sp)
@@ -228,14 +270,48 @@ _save_tf:
     sd      x29, (29*8)(sp)
     sd      x30, (30*8)(sp)
     sd      x31, (31*8)(sp)
+    ld      t0,  24(tp)             /* saved user_sp */
+    sd      t0,  (2*8)(sp)
+    csrrw   t0,  sscratch, zero     /* t0 = saved user_tp, sscratch = 0 */
+    sd      t0,  (4*8)(sp)
+    j       _save_tf_csrs
 
-    /* Determine original sp: if sscratch != 0, it's user_sp; else kernel sp + 304 */
-    csrrw   t0, sscratch, zero   /* t0 = saved user_sp (or 0 if S-mode), sscratch = 0 */
-    bnez    t0, 1f
-    addi    t0, sp, 304
-1:
-    sd      t0, (2*8)(sp)        /* tf->regs[2] = original sp */
+_save_tf_kernel:
+    addi    sp, sp, -304
+    sd      x1,   (1*8)(sp)
+    sd      x3,   (3*8)(sp)
+    sd      x4,   (4*8)(sp)         /* kernel tp */
+    sd      x5,   (5*8)(sp)
+    sd      x6,   (6*8)(sp)
+    sd      x7,   (7*8)(sp)
+    sd      x8,   (8*8)(sp)
+    sd      x9,   (9*8)(sp)
+    sd      x10, (10*8)(sp)
+    sd      x11, (11*8)(sp)
+    sd      x12, (12*8)(sp)
+    sd      x13, (13*8)(sp)
+    sd      x14, (14*8)(sp)
+    sd      x15, (15*8)(sp)
+    sd      x16, (16*8)(sp)
+    sd      x17, (17*8)(sp)
+    sd      x18, (18*8)(sp)
+    sd      x19, (19*8)(sp)
+    sd      x20, (20*8)(sp)
+    sd      x21, (21*8)(sp)
+    sd      x22, (22*8)(sp)
+    sd      x23, (23*8)(sp)
+    sd      x24, (24*8)(sp)
+    sd      x25, (25*8)(sp)
+    sd      x26, (26*8)(sp)
+    sd      x27, (27*8)(sp)
+    sd      x28, (28*8)(sp)
+    sd      x29, (29*8)(sp)
+    sd      x30, (30*8)(sp)
+    sd      x31, (31*8)(sp)
+    addi    t0,  sp, 304            /* original kernel sp */
+    sd      t0,  (2*8)(sp)
 
+_save_tf_csrs:
     csrr    t0, sepc
     sd      t0, (32*8)(sp)
     csrr    t0, sstatus
@@ -262,11 +338,13 @@ rv_trap_ret:
     csrw    sstatus, t0
 1:
 
-    /* If returning to U-mode (SPP == 0), set sscratch = tf->kernel_sp */
+    /* If returning to U-mode (SPP == 0), update cpu->kstack_top, set sscratch = tp, restore user tp */
     andi    t1, t0, (1 << 8)
     bnez    t1, _ret_to_kernel
     ld      t0, (36*8)(sp)
-    csrw    sscratch, t0
+    sd      t0, 8(tp)            /* cpu->kstack_top = tf->kernel_sp */
+    csrw    sscratch, tp
+    ld      x4, (4*8)(sp)        /* restore user tp */
     j       _restore_regs
 
 _ret_to_kernel:
@@ -275,7 +353,7 @@ _ret_to_kernel:
 _restore_regs:
     ld      x1,   (1*8)(sp)
     ld      x3,   (3*8)(sp)
-    ld      x4,   (4*8)(sp)
+    /* x4 (tp) handled above: restored for U-mode, preserved for S-mode */
     ld      x5,   (5*8)(sp)
     ld      x6,   (6*8)(sp)
     ld      x7,   (7*8)(sp)
@@ -439,8 +517,7 @@ arch_fpu_restore:
 arch_uaccess_copy:
     beqz    a2, .L_uac_zero
     la      t0, .L_uac_fault
-    la      t1, g_uaccess_fixup_pc
-    sd      t0, 0(t1)
+    sd      t0, 16(tp)              /* cpu->uaccess_fixup_pc */
 
     li      t2, 32
     bltu    a2, t2, .L_uac_small
@@ -604,14 +681,13 @@ arch_uaccess_copy:
     bnez    a2, .L_uac_tail_loop
 
 .L_uac_ok:
-    sd      zero, 0(t1)
+    sd      zero, 16(tp)
 .L_uac_zero:
     li      a0, 0
     ret
 
 .L_uac_fault:
-    la      t1, g_uaccess_fixup_pc
-    sd      zero, 0(t1)
+    sd      zero, 16(tp)
     li      a0, -14
     ret
 
@@ -625,8 +701,7 @@ arch_uaccess_copy:
 arch_uaccess_strncpy:
     beqz    a2, .L_uas_full
     la      t0, .L_uas_fault
-    la      t1, g_uaccess_fixup_pc
-    sd      t0, 0(t1)
+    sd      t0, 16(tp)
     li      a3, 0
 .L_uas_loop:
     lbu     t2, 0(a1)
@@ -636,16 +711,15 @@ arch_uaccess_strncpy:
     addi    a0, a0, 1
     addi    a3, a3, 1
     bltu    a3, a2, .L_uas_loop
-    sd      zero, 0(t1)
+    sd      zero, 16(tp)
 .L_uas_full:
     li      a0, -1
     ret
 .L_uas_nul:
-    sd      zero, 0(t1)
+    sd      zero, 16(tp)
     mv      a0, a3
     ret
 .L_uas_fault:
-    la      t1, g_uaccess_fixup_pc
-    sd      zero, 0(t1)
+    sd      zero, 16(tp)
     li      a0, -14
     ret

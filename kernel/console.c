@@ -4,12 +4,14 @@
 
 #define DMESG_BUF_SIZE 16384
 
-static char     dmesg_buf[DMESG_BUF_SIZE];
-static size_t   dmesg_head = 0;
-static size_t   dmesg_len  = 0;
-static uint64_t g_console_user_bytes = 0;
+static char        dmesg_buf[DMESG_BUF_SIZE];
+static size_t      dmesg_head = 0;
+static size_t      dmesg_len  = 0;
+static uint64_t    g_console_user_bytes = 0;
+static kspinlock_t g_console_lock;
 
 void console_init(void) {
+    kspin_init(&g_console_lock);
     dmesg_head = 0;
     dmesg_len = 0;
     g_console_user_bytes = 0;
@@ -25,24 +27,34 @@ static void dmesg_record(char c) {
     if (dmesg_len < DMESG_BUF_SIZE) dmesg_len++;
 }
 
-void console_putc(char c) {
+static void console_putc_unlocked(char c) {
     dmesg_record(c);
     arch_putc(c);
 }
 
+void console_putc(char c) {
+    kspin_lock(&g_console_lock);
+    console_putc_unlocked(c);
+    kspin_unlock(&g_console_lock);
+}
+
 void console_write(const char *s, size_t len) {
+    kspin_lock(&g_console_lock);
     g_console_user_bytes += len;
     for (size_t i = 0; i < len; i++) {
         arch_putc(s[i]);
     }
+    kspin_unlock(&g_console_lock);
 }
 
 size_t dmesg_read(char *buf, size_t max_len) {
+    kspin_lock(&g_console_lock);
     size_t n = MIN(dmesg_len, max_len);
     size_t start = (dmesg_head + DMESG_BUF_SIZE - dmesg_len) % DMESG_BUF_SIZE;
     for (size_t i = 0; i < n; i++) {
         buf[i] = dmesg_buf[(start + i) % DMESG_BUF_SIZE];
     }
+    kspin_unlock(&g_console_lock);
     return n;
 }
 
@@ -55,7 +67,7 @@ typedef struct fmt_out {
 
 static void out_char(fmt_out_t *o, char c) {
     if (o->to_console) {
-        console_putc(c);
+        console_putc_unlocked(c);
     } else if (o->buf && o->pos + 1 < o->cap) {
         o->buf[o->pos] = c;
     }
@@ -179,11 +191,13 @@ static int kvformat(fmt_out_t *o, const char *fmt, __builtin_va_list ap) {
 }
 
 int kprintf(const char *fmt, ...) {
+    kspin_lock(&g_console_lock);
     fmt_out_t o = { .buf = NULL, .cap = 0, .pos = 0, .to_console = true };
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
     int r = kvformat(&o, fmt, ap);
     __builtin_va_end(ap);
+    kspin_unlock(&g_console_lock);
     return r;
 }
 
@@ -198,12 +212,17 @@ int ksnprintf(char *buf, size_t size, const char *fmt, ...) {
 
 void kpanic(const char *fmt, ...) {
     arch_disable_irq();
-    kprintf("\n[AstraOS PANIC] ");
+    if (g_smp_online_cpus > 1U) {
+        arch_send_ipi(cpu_id() ^ 1, IPI_STOP);
+    }
+    kspin_init(&g_console_lock); /* Bypass lock so panic always prints */
     fmt_out_t o = { .buf = NULL, .cap = 0, .pos = 0, .to_console = true };
+    const char *hdr = "\n[AstraOS PANIC] ";
+    while (*hdr) console_putc_unlocked(*hdr++);
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
     kvformat(&o, fmt, ap);
     __builtin_va_end(ap);
-    kprintf("\n");
+    console_putc_unlocked('\n');
     arch_shutdown();
 }

@@ -222,6 +222,10 @@ typedef struct proc {
     uint64_t     utime_ns;
     uint64_t     stime_ns;
     bool         io_boost;       /* True when woken from short I/O or pipe wait */
+    int8_t       on_cpu;         /* -1 if not running on any CPU, else 0..MAX_CPUS-1 */
+    int8_t       fpu_cpu;        /* -1 if FPU regs not cached on any CPU, else CPU id */
+    int8_t       last_cpu;       /* Last CPU this task ran on (cache affinity hint) */
+    uint32_t     cpu_affinity_mask; /* Allowed CPU bitmask (default: all online CPUs) */
 
     /* Limits */
     struct rlimit rlimits[16];
@@ -236,7 +240,7 @@ typedef struct proc {
     linux_siginfo_t ptrace_siginfo;
 } proc_t;
 
-extern proc_t *g_current;
+#define g_current (cpu_this()->current)
 extern proc_t  g_procs[MAX_PROCS];
 extern uint32_t g_pid_max;
 extern pid_t   g_next_pid;
@@ -269,9 +273,11 @@ void    proc_ptrace_syscall_stop(trapframe_t *tf, bool is_exit);
 
 /* EEVDF Scheduler */
 void    sched_init(void);
+void    sched_finalize_prev(void);
 void    sched_sync_proc(proc_t *p);
 uint64_t proc_itimer_now_ns(const proc_t *p, int which, uint64_t wall_now);
 void    sched_enqueue(proc_t *p);
+void    sched_enqueue_sync(proc_t *p);
 void    sched_preempt(void);
 void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
@@ -281,6 +287,7 @@ void    sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns);
 void    sched_stop(void);
 void    sched_wake(void *chan);
 void    sched_wake_n(void *chan, int max_wake);
+void    sched_wake_kick(void *chan);
 int     sched_futex_wake(void *chan, int max_wake);
 int     sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req);
 void    sched_tick(uint64_t now_ns);
