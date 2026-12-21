@@ -30,8 +30,8 @@ static uint64_t g_proc_used_sm = 0;
 static uint64_t g_detached_bm[PROC_BM_WORDS];
 static uint64_t g_detached_sm = 0;
 
-/* 16-slot kernel stack freelist slab for fast fork/pthread_create/exit recycling */
-#define KSTACK_SLAB_CAP 16
+/* 64-slot kernel stack freelist slab for fast fork/pthread_create/exit recycling */
+#define KSTACK_SLAB_CAP 64
 static paddr_t g_kstack_slab[KSTACK_SLAB_CAP];
 static int     g_kstack_slab_cnt = 0;
 
@@ -67,7 +67,7 @@ static inline paddr_t kstack_alloc_pa(void) {
 }
 
 static inline void kstack_free_pa(paddr_t pa) {
-    if (g_kstack_slab_cnt < KSTACK_SLAB_CAP) {
+    if (g_kstack_slab_cnt < KSTACK_SLAB_CAP && pmm_free_pages_count() > 4096) {
         g_kstack_slab[g_kstack_slab_cnt++] = pa;
         return;
     }
@@ -724,6 +724,11 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     child->io_boost = true;
     if (!is_vfork && !(flags & CLONE_THREAD)) {
         /* Child runs first on fork() via io_boost shorter slice without inflating parent->vruntime */
+        parent->io_boost = false;
+        parent->need_resched = true;
+    } else if (!is_vfork && (flags & CLONE_THREAD) && sched_runnable_count() >= 24U) {
+        /* Throttle unjoined thread-creation bursts so spawned threads run, exit, and recycle
+         * kernel stacks/VMAs instead of piling up hundreds of live tasks. */
         parent->io_boost = false;
         parent->need_resched = true;
     }

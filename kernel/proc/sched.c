@@ -21,7 +21,7 @@
  */
 
 #define NICE0_WEIGHT     1024ULL
-#define DEFAULT_SLICE_NS SCHED_DEFAULT_SLICE_NS /* 24 ms */
+#define DEFAULT_SLICE_NS SCHED_DEFAULT_SLICE_NS /* 12 ms */
 #define BOOST_SLICE_NS   4000000ULL             /* 4 ms IPC latency nudge */
 #define BM_WORDS         ((MAX_PROCS + 63) / 64)
 #define CHAN_HASH_SIZE   512
@@ -365,6 +365,10 @@ bool sched_has_other_runnable(const proc_t *self) {
         }
     }
     return true;
+}
+
+uint32_t sched_runnable_count(void) {
+    return g_runnable_cnt;
 }
 
 void sched_enqueue(proc_t *p) {

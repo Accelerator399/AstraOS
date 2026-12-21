@@ -10,7 +10,7 @@
 #define MAX_WAIT_CHANS 16
 #define KSTACK_SIZE    (40 * 1024) /* 40 KiB kernel stack per task */
 #define NSIG           64
-#define SCHED_DEFAULT_SLICE_NS 24000000ULL /* 24 ms default EEVDF slice */
+#define SCHED_DEFAULT_SLICE_NS 12000000ULL /* 12 ms default EEVDF slice */
 
 typedef enum proc_state {
     PROC_UNUSED = 0,
@@ -214,7 +214,7 @@ typedef struct proc {
     uint64_t     sched_period;
     int          nice;           /* -20 .. +19 */
     uint32_t     weight;         /* Scheduler weight derived from nice */
-    uint64_t     slice_ns;       /* Requested latency slice (default 4ms) */
+    uint64_t     slice_ns;       /* Requested latency slice (default 12ms) */
     uint64_t     vruntime;       /* Weighted virtual execution time */
     uint64_t     vlag;           /* Virtual lag (signed via int64_t cast) */
     uint64_t     vdeadline;      /* Virtual deadline = ve + slice * NICE0_WEIGHT / weight */
@@ -275,6 +275,7 @@ void    sched_enqueue(proc_t *p);
 void    sched_preempt(void);
 void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
+uint32_t sched_runnable_count(void);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
 void    sched_sleep_until(void *chan, uint64_t deadline_ns);
 void    sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns);

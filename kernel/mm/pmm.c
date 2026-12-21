@@ -372,9 +372,36 @@ void pmm_free_page(paddr_t pa) {
 }
 
 void pmm_free_pages(paddr_t pa, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        pmm_free_page(pa + ((uint64_t)i << PAGE_SHIFT));
+    if (!pa || count == 0) return;
+    if (count == 1) {
+        pmm_free_page(pa);
+        return;
     }
+    /* Return contiguous multi-page runs directly to the region bitmap instead of
+     * scattering them into the single-page LIFO hot stack, keeping contiguous
+     * blocks (e.g. kernel stacks) immediately reusable without draining. */
+    size_t idx = 0;
+    mem_region_t *r = find_region(pa, &idx);
+    if (!r || idx + count > r->num_pages) {
+        for (size_t i = 0; i < count; i++) {
+            pmm_free_page(pa + ((uint64_t)i << PAGE_SHIFT));
+        }
+        return;
+    }
+    size_t first_freed = r->num_pages;
+    for (size_t i = 0; i < count; i++) {
+        size_t p = idx + i;
+        if (!bmp_get(r->bitmap, p) || r->refcnt[p] == 0) continue;
+        r->refcnt[p] = 0;
+        bmp_clr(r->bitmap, p);
+        r->free_cnt++;
+        if (bmp_get(r->exec_bmp, p)) {
+            if (p > r->exec_hint) r->exec_hint = p;
+        } else if (p < first_freed) {
+            first_freed = p;
+        }
+    }
+    if (first_freed < r->hint) r->hint = first_freed;
 }
 
 void pmm_ref_inc(paddr_t pa) {

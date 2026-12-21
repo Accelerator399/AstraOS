@@ -1372,6 +1372,93 @@ static ssize_t do_recvmsg_one(ksocket_t *s, vaddr_t umh, uint32_t flags) {
     return total;
 }
 
+static ksocket_t *sock_find_inet_listener(int domain, int type, uint16_t port, bool is_v4) {
+    for (int i = 0; i <= g_max_sock_slot; i++) {
+        ksocket_t *cand = g_socks[i];
+        if (!cand || cand->closed || !cand->listening || cand->type != type) continue;
+        if (cand->local_port != port) continue;
+        if (domain == AF_INET) {
+            if (cand->domain == AF_INET || (cand->domain == AF_INET6 && !cand->v6only)) {
+                return cand;
+            }
+        } else {
+            if (cand->domain == AF_INET6 || (is_v4 && cand->domain == AF_INET)) {
+                return cand;
+            }
+        }
+    }
+    return NULL;
+}
+
+static inline bool sock_listener_matches(const ksocket_t *srv, int srv_slot,
+                                         int domain, int type, uint16_t port, bool is_v4) {
+    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv) return false;
+    if (srv->closed || !srv->listening || srv->local_port != port || srv->type != type) return false;
+    if (domain == AF_INET) {
+        return srv->domain == AF_INET || (srv->domain == AF_INET6 && !srv->v6only);
+    }
+    return srv->domain == AF_INET6 || (is_v4 && srv->domain == AF_INET);
+}
+
+static int sock_connect_wait_listener(proc_t *p, ksocket_t *s, int domain,
+                                      uint16_t port, bool is_v4, ksocket_t **srv_out) {
+    *srv_out = NULL;
+    uint64_t retry_dl = 0;
+    int cleanup_yields = 0;
+
+    for (int tries = 0; tries < 64; tries++) {
+        ksocket_t *srv = sock_find_inet_listener(domain, s->type, port, is_v4);
+        if (!srv) {
+            if (s->nonblock || !sched_has_other_runnable(p)) {
+                return -ECONNREFUSED;
+            }
+            if (proc_has_deliverable_signal(p)) return -EINTR;
+            uint64_t now = arch_time_ns();
+            if (!retry_dl) retry_dl = now + 300000000ULL; /* 300 ms */
+            if (now >= retry_dl) return -ECONNREFUSED;
+            sched_yield();
+            continue;
+        }
+
+        /* If the listener owner is currently runnable (e.g. tearing down an old session
+         * or cycling its listen socket before re-entering accept/select), yield briefly.
+         * If it closes/replaces the listener during yield, retry lookup instead of failing. */
+        if (!s->nonblock && srv->accept_cnt == 0 &&
+            srv->listener_pid > 0 && srv->listener_pid != p->pid &&
+            cleanup_yields < 16) {
+            int srv_slot = srv->slot;
+            pid_t srv_pid = srv->listener_pid;
+            bool listener_changed = false;
+            while (cleanup_yields < 16) {
+                proc_t *sp = proc_find(srv_pid);
+                if (!sp || sp->state != PROC_RUNNABLE) break;
+                if (proc_has_deliverable_signal(p)) return -EINTR;
+                uint64_t now = arch_time_ns();
+                if (!retry_dl) retry_dl = now + 300000000ULL;
+                if (now >= retry_dl) break;
+                cleanup_yields++;
+                sched_yield();
+                if (!sock_listener_matches(srv, srv_slot, domain, s->type, port, is_v4)) {
+                    listener_changed = true;
+                    break;
+                }
+                if (srv->accept_cnt != 0) break;
+            }
+            if (listener_changed ||
+                !sock_listener_matches(srv, srv_slot, domain, s->type, port, is_v4)) {
+                continue;
+            }
+        }
+
+        if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) {
+            return -ECONNREFUSED;
+        }
+        *srv_out = srv;
+        return 0;
+    }
+    return -ECONNREFUSED;
+}
+
 int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                          uint64_t a3, uint64_t a4, uint64_t a5, bool *handled) {
     proc_t *p = proc_current();
@@ -1666,44 +1753,8 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (s->connected) return -EISCONN;
 
             ksocket_t *srv = NULL;
-            uint64_t retry_dl = 0;
-            for (int tries = 0; tries < 16; tries++) {
-                for (int i = 0; i <= g_max_sock_slot; i++) {
-                    ksocket_t *cand = g_socks[i];
-                    if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
-                    if (cand->local_port != port) continue;
-                    if (cand->domain == AF_INET || (cand->domain == AF_INET6 && !cand->v6only)) {
-                        srv = cand;
-                        break;
-                    }
-                }
-                if (srv || s->nonblock || !sched_has_other_runnable(p)) break;
-                if (proc_has_deliverable_signal(p)) return -EINTR;
-                uint64_t now = arch_time_ns();
-                if (!retry_dl) retry_dl = now + 60000000ULL;
-                if (now >= retry_dl) break;
-                sched_yield();
-            }
-            if (!srv) return -ECONNREFUSED;
-            if (!s->nonblock && srv->accept_cnt == 0 && srv->listener_pid > 0 && srv->listener_pid != p->pid) {
-                int srv_slot = srv->slot;
-                pid_t srv_pid = srv->listener_pid;
-                for (int y = 0; y < 4; y++) {
-                    proc_t *sp = proc_find(srv_pid);
-                    if (!sp || sp->state != PROC_RUNNABLE) break;
-                    sched_yield();
-                    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                        srv->closed || !srv->listening || srv->local_port != port ||
-                        srv->type != s->type || srv->accept_cnt != 0) {
-                        break;
-                    }
-                }
-                if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                    srv->closed || !srv->listening) {
-                    return -ECONNREFUSED;
-                }
-            }
-            if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
+            int wrc = sock_connect_wait_listener(p, s, AF_INET, port, true, &srv);
+            if (wrc < 0) return wrc;
 
             sock_autobind_inet(s);
             ksocket_t *srv_side = sock_alloc(srv->domain, srv->type, srv->protocol, false);
@@ -1759,44 +1810,8 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             if (s->connected) return -EISCONN;
 
             ksocket_t *srv = NULL;
-            uint64_t retry_dl = 0;
-            for (int tries = 0; tries < 16; tries++) {
-                for (int i = 0; i <= g_max_sock_slot; i++) {
-                    ksocket_t *cand = g_socks[i];
-                    if (!cand || cand->closed || !cand->listening || cand->type != s->type) continue;
-                    if (cand->local_port != port) continue;
-                    if (cand->domain == AF_INET6 || (is_v4 && cand->domain == AF_INET)) {
-                        srv = cand;
-                        break;
-                    }
-                }
-                if (srv || s->nonblock || !sched_has_other_runnable(p)) break;
-                if (proc_has_deliverable_signal(p)) return -EINTR;
-                uint64_t now = arch_time_ns();
-                if (!retry_dl) retry_dl = now + 60000000ULL;
-                if (now >= retry_dl) break;
-                sched_yield();
-            }
-            if (!srv) return -ECONNREFUSED;
-            if (!s->nonblock && srv->accept_cnt == 0 && srv->listener_pid > 0 && srv->listener_pid != p->pid) {
-                int srv_slot = srv->slot;
-                pid_t srv_pid = srv->listener_pid;
-                for (int y = 0; y < 4; y++) {
-                    proc_t *sp = proc_find(srv_pid);
-                    if (!sp || sp->state != PROC_RUNNABLE) break;
-                    sched_yield();
-                    if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                        srv->closed || !srv->listening || srv->local_port != port ||
-                        srv->type != s->type || srv->accept_cnt != 0) {
-                        break;
-                    }
-                }
-                if (srv_slot < 0 || srv_slot >= MAX_SOCKETS || g_socks[srv_slot] != srv ||
-                    srv->closed || !srv->listening) {
-                    return -ECONNREFUSED;
-                }
-            }
-            if (!srv->accept_q || srv->accept_cnt >= ACCEPT_Q_CAP) return -ECONNREFUSED;
+            int wrc = sock_connect_wait_listener(p, s, AF_INET6, port, is_v4, &srv);
+            if (wrc < 0) return wrc;
 
             s->peer_is_v4 = is_v4;
             sock_autobind_inet(s);
