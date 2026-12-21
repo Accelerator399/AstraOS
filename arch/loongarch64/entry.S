@@ -481,8 +481,83 @@ arch_fpu_restore:
 .global arch_uaccess_copy
 arch_uaccess_copy:
     beqz    $a2, .L_uac_zero
-    la.local $t0, .L_uac_fault
     la.local $t8, g_uaccess_fixup_pc
+    li.d    $t2, 256
+    bltu    $a2, $t2, .L_uac_scalar_setup
+    la.local $t0, g_la_has_lasx
+    ld.wu   $t0, $t0, 0
+    beqz    $t0, .L_uac_scalar_setup
+
+    /* 256-bit LASX fault-safe bulk user copy (saves/restores $xr0 + CSR_EUEN) */
+    addi.d  $sp, $sp, -48
+    csrrd   $t6, CSR_EUEN
+    st.d    $t6, $sp, 32
+    ori     $t7, $t6, 0x7
+    csrwr   $t7, CSR_EUEN
+    xvst    $xr0, $sp, 0
+    la.local $t0, .L_uac_lasx_fault
+    st.d    $t0, $t8, 0
+
+    srli.d  $t3, $a2, 8
+    slli.d  $t3, $t3, 8
+    add.d   $t5, $a0, $t3
+    andi    $a2, $a2, 255
+.L_uac_lasx_256:
+    xvld    $xr0, $a1,   0
+    xvst    $xr0, $a0,   0
+    xvld    $xr0, $a1,  32
+    xvst    $xr0, $a0,  32
+    xvld    $xr0, $a1,  64
+    xvst    $xr0, $a0,  64
+    xvld    $xr0, $a1,  96
+    xvst    $xr0, $a0,  96
+    xvld    $xr0, $a1, 128
+    xvst    $xr0, $a0, 128
+    xvld    $xr0, $a1, 160
+    xvst    $xr0, $a0, 160
+    xvld    $xr0, $a1, 192
+    xvst    $xr0, $a0, 192
+    xvld    $xr0, $a1, 224
+    xvst    $xr0, $a0, 224
+    addi.d  $a1, $a1, 256
+    addi.d  $a0, $a0, 256
+    bne     $a0, $t5, .L_uac_lasx_256
+
+    srli.d  $t3, $a2, 5
+    beqz    $t3, .L_uac_lasx_done
+    slli.d  $t3, $t3, 5
+    add.d   $t5, $a0, $t3
+    andi    $a2, $a2, 31
+.L_uac_lasx_32:
+    xvld    $xr0, $a1, 0
+    xvst    $xr0, $a0, 0
+    addi.d  $a1, $a1, 32
+    addi.d  $a0, $a0, 32
+    bne     $a0, $t5, .L_uac_lasx_32
+
+.L_uac_lasx_done:
+    st.d    $zero, $t8, 0
+    xvld    $xr0, $sp, 0
+    ld.d    $t6, $sp, 32
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 48
+    beqz    $a2, .L_uac_zero
+    la.local $t0, .L_uac_fault
+    st.d    $t0, $t8, 0
+    b       .L_uac_small
+
+.L_uac_lasx_fault:
+    xvld    $xr0, $sp, 0
+    ld.d    $t6, $sp, 32
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 48
+    la.local $t8, g_uaccess_fixup_pc
+    st.d    $zero, $t8, 0
+    li.d    $a0, -14
+    jr      $ra
+
+.L_uac_scalar_setup:
+    la.local $t0, .L_uac_fault
     st.d    $t0, $t8, 0
 
     li.d    $t2, 32
@@ -693,3 +768,195 @@ arch_uaccess_strncpy:
     st.d    $zero, $t8, 0
     li.d    $a0, -14
     jr      $ra
+
+/* Boot-time LASX + unaligned probe: tests 256-bit xvxor.v/xvst/xvld at offset +1 */
+.balign 64
+.global la_probe_lasx
+la_probe_lasx:
+    addi.d  $sp, $sp, -48
+    csrrd   $t6, CSR_EUEN
+    st.d    $t6, $sp, 32
+    la.local $t8, g_uaccess_fixup_pc
+    la.local $t0, .L_la_probe_fail
+    st.d    $t0, $t8, 0
+    ori     $t7, $t6, 0x7
+    csrwr   $t7, CSR_EUEN
+    xvst    $xr0, $sp, 0
+    xvxor.v $xr0, $xr0, $xr0
+    xvst    $xr0, $a0, 1            /* Unaligned 32B store to buf+1..32 */
+    xvld    $xr0, $a0, 1
+    xvld    $xr0, $sp, 0
+    st.d    $zero, $t8, 0
+    ld.d    $t6, $sp, 32
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 48
+    li.d    $a0, 1
+    jr      $ra
+.L_la_probe_fail:
+    ld.d    $t6, $sp, 32
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 48
+    li.d    $a0, 0
+    jr      $ra
+
+/* Fast 4 KiB page zeroing: 256-bit LASX xvst when supported, else 128B st.d loop */
+.balign 256
+.global arch_zero_page
+arch_zero_page:
+    la.local $t0, g_la_has_lasx
+    ld.wu   $t0, $t0, 0
+    beqz    $t0, .L_la_zp_scalar
+    addi.d  $sp, $sp, -48
+    csrrd   $t6, CSR_EUEN
+    st.d    $t6, $sp, 32
+    ori     $t7, $t6, 0x7
+    csrwr   $t7, CSR_EUEN
+    xvst    $xr0, $sp, 0
+    xvxor.v $xr0, $xr0, $xr0
+    li.d    $t2, 4096
+    add.d   $t2, $a0, $t2
+.L_la_zp_lasx:
+    xvst    $xr0, $a0,   0
+    xvst    $xr0, $a0,  32
+    xvst    $xr0, $a0,  64
+    xvst    $xr0, $a0,  96
+    xvst    $xr0, $a0, 128
+    xvst    $xr0, $a0, 160
+    xvst    $xr0, $a0, 192
+    xvst    $xr0, $a0, 224
+    addi.d  $a0, $a0, 256
+    bne     $a0, $t2, .L_la_zp_lasx
+    xvld    $xr0, $sp, 0
+    ld.d    $t6, $sp, 32
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 48
+    jr      $ra
+
+.L_la_zp_scalar:
+    li.d    $t2, 4096
+    add.d   $t2, $a0, $t2
+.L_la_zp_sd128:
+    st.d    $zero, $a0,   0
+    st.d    $zero, $a0,   8
+    st.d    $zero, $a0,  16
+    st.d    $zero, $a0,  24
+    st.d    $zero, $a0,  32
+    st.d    $zero, $a0,  40
+    st.d    $zero, $a0,  48
+    st.d    $zero, $a0,  56
+    st.d    $zero, $a0,  64
+    st.d    $zero, $a0,  72
+    st.d    $zero, $a0,  80
+    st.d    $zero, $a0,  88
+    st.d    $zero, $a0,  96
+    st.d    $zero, $a0, 104
+    st.d    $zero, $a0, 112
+    st.d    $zero, $a0, 120
+    addi.d  $a0, $a0, 128
+    bne     $a0, $t2, .L_la_zp_sd128
+    jr      $ra
+
+/* Fast kernel memcpy for n >= 256 using 256-bit LASX xvld/xvst (scalar fallback) */
+.balign 256
+.global arch_fast_memcpy
+arch_fast_memcpy:
+    move    $a3, $a0                /* Save original dst for return */
+    la.local $t0, g_la_has_lasx
+    ld.wu   $t0, $t0, 0
+    beqz    $t0, .L_fmc_scalar
+    addi.d  $sp, $sp, -48
+    csrrd   $t6, CSR_EUEN
+    st.d    $t6, $sp, 32
+    ori     $t7, $t6, 0x7
+    csrwr   $t7, CSR_EUEN
+    xvst    $xr0, $sp, 0
+
+    srli.d  $t3, $a2, 8
+    beqz    $t3, .L_fmc_lasx_32_chk
+    slli.d  $t3, $t3, 8
+    add.d   $t5, $a0, $t3
+    andi    $a2, $a2, 255
+.L_fmc_lasx_256:
+    xvld    $xr0, $a1,   0
+    xvst    $xr0, $a0,   0
+    xvld    $xr0, $a1,  32
+    xvst    $xr0, $a0,  32
+    xvld    $xr0, $a1,  64
+    xvst    $xr0, $a0,  64
+    xvld    $xr0, $a1,  96
+    xvst    $xr0, $a0,  96
+    xvld    $xr0, $a1, 128
+    xvst    $xr0, $a0, 128
+    xvld    $xr0, $a1, 160
+    xvst    $xr0, $a0, 160
+    xvld    $xr0, $a1, 192
+    xvst    $xr0, $a0, 192
+    xvld    $xr0, $a1, 224
+    xvst    $xr0, $a0, 224
+    addi.d  $a1, $a1, 256
+    addi.d  $a0, $a0, 256
+    bne     $a0, $t5, .L_fmc_lasx_256
+
+.L_fmc_lasx_32_chk:
+    srli.d  $t3, $a2, 5
+    beqz    $t3, .L_fmc_lasx_done
+    slli.d  $t3, $t3, 5
+    add.d   $t5, $a0, $t3
+    andi    $a2, $a2, 31
+.L_fmc_lasx_32:
+    xvld    $xr0, $a1, 0
+    xvst    $xr0, $a0, 0
+    addi.d  $a1, $a1, 32
+    addi.d  $a0, $a0, 32
+    bne     $a0, $t5, .L_fmc_lasx_32
+
+.L_fmc_lasx_done:
+    xvld    $xr0, $sp, 0
+    ld.d    $t6, $sp, 32
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 48
+    beqz    $a2, .L_fmc_ret
+.L_fmc_tail_8:
+    li.d    $t3, 8
+    bltu    $a2, $t3, .L_fmc_tail_1
+    ld.d    $t4, $a1, 0
+    st.d    $t4, $a0, 0
+    addi.d  $a1, $a1, 8
+    addi.d  $a0, $a0, 8
+    addi.d  $a2, $a2, -8
+    b       .L_fmc_tail_8
+.L_fmc_tail_1:
+    beqz    $a2, .L_fmc_ret
+    ld.bu   $t4, $a1, 0
+    st.b    $t4, $a0, 0
+    addi.d  $a1, $a1, 1
+    addi.d  $a0, $a0, 1
+    addi.d  $a2, $a2, -1
+    bnez    $a2, .L_fmc_tail_1
+.L_fmc_ret:
+    move    $a0, $a3
+    jr      $ra
+
+.L_fmc_scalar:
+    /* Scalar fallback (8-byte aligned or byte loop) */
+    or      $t2, $a0, $a1
+    andi    $t2, $t2, 7
+    bnez    $t2, .L_fmc_tail_1
+    srli.d  $t3, $a2, 3
+    beqz    $t3, .L_fmc_tail_1
+    slli.d  $t3, $t3, 3
+    add.d   $t5, $a0, $t3
+    andi    $a2, $a2, 7
+.L_fmc_sc8:
+    ld.d    $t4, $a1, 0
+    st.d    $t4, $a0, 0
+    addi.d  $a1, $a1, 8
+    addi.d  $a0, $a0, 8
+    bne     $a0, $t5, .L_fmc_sc8
+    b       .L_fmc_tail_1
+
+.balign 64
+.global arch_copy_page
+arch_copy_page:
+    li.d    $a2, 4096
+    b       arch_fast_memcpy

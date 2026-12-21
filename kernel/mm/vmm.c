@@ -890,7 +890,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
 
             paddr_t new_pa = (new_flags & PTE_FLAG_X) ? pmm_alloc_exec_page() : pmm_alloc_page();
             if (!new_pa) return -ENOMEM;
-            memcpy(pa_to_va(new_pa), pa_to_va(old_pa), PAGE_SIZE);
+            arch_copy_page(pa_to_va(new_pa), pa_to_va(old_pa));
             *pte = arch_make_pte(new_pa, new_flags);
             pmm_ref_dec(old_pa);
             arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
@@ -950,7 +950,8 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                     max_bytes = MIN(PAGE_SIZE, vma->file_size - vma_off);
                 }
             }
-            bool can_ro_cache = (!(vma->prot & VMA_PROT_WRITE) && !is_write &&
+            bool can_ro_cache = (!is_write &&
+                                 (!is_shared_file || !(vma->prot & VMA_PROT_WRITE)) &&
                                  S_ISREG(vma->vn->mode) && vma->vn->ino != 0 &&
                                  max_bytes == PAGE_SIZE &&
                                  foff >= 0 && ((foff & (PAGE_SIZE - 1)) == 0) &&
@@ -992,7 +993,9 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                     got = vma->vn->ops->read(vma->vn, kva, max_bytes, foff);
                     if (got < 0) got = 0;
                 }
-                if ((size_t)got < PAGE_SIZE) {
+                if (got == 0) {
+                    arch_zero_page(kva);
+                } else if ((size_t)got < PAGE_SIZE) {
                     memset((uint8_t *)kva + (size_t)got, 0, PAGE_SIZE - (size_t)got);
                 }
                 if (is_shared_file) {
@@ -1015,13 +1018,15 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
         } else {
             pa = want_exec ? pmm_alloc_exec_page() : pmm_alloc_page();
             if (!pa) return -ENOMEM;
-            memset(pa_to_va(pa), 0, PAGE_SIZE);
+            arch_zero_page(pa_to_va(pa));
             g_stats.demand_zero_faults++;
         }
     }
 
     uint32_t flags = prot_to_pte_flags(vma->prot);
-    if (used_ro_cache && !is_shared_file) flags |= PTE_FLAG_COW;
+    if (used_ro_cache && !is_shared_file) {
+        flags = (flags & ~PTE_FLAG_W) | PTE_FLAG_COW;
+    }
     if (vma->flags & VMA_MAP_SHARED) flags |= PTE_FLAG_SHARED;
     *pte = arch_make_pte(pa, flags);
 
@@ -1050,7 +1055,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                 if (arch_pte_is_valid(pte[k])) break;
                 paddr_t pa_k = pmm_alloc_page();
                 if (!pa_k) break;
-                memset(pa_to_va(pa_k), 0, PAGE_SIZE);
+                arch_zero_page(pa_to_va(pa_k));
                 pte[k] = arch_make_pte(pa_k, flags);
                 filled = k;
             }
@@ -1175,4 +1180,28 @@ int copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen) {
     if (avail < maxlen) return -EFAULT;
     kdst[maxlen - 1] = '\0';
     return -ENAMETOOLONG;
+}
+
+size_t mm_loan_pages(mm_struct_t *mm, vaddr_t va, size_t npages,
+                     paddr_t *out_pas, bool *src_modified) {
+    if (!mm || !mm->pgtbl_pa || npages == 0 || (va & (PAGE_SIZE - 1))) return 0;
+    size_t bytes = npages << PAGE_SHIFT;
+    if (va < PAGE_SIZE || va >= USER_VA_MAX || bytes > USER_VA_MAX - va) return 0;
+    vma_t *vma = mm_find_vma(mm, va);
+    if (!vma || vma->end < va + bytes) return 0;
+    if (!(vma->prot & VMA_PROT_READ) || (vma->flags & VMA_MAP_SHARED)) return 0;
+    return arch_mmu_loan_pages(mm->pgtbl_pa, va, npages, out_pas, src_modified);
+}
+
+int mm_adopt_pages(mm_struct_t *mm, vaddr_t va, size_t npages,
+                   const paddr_t *pas) {
+    if (!mm || !mm->pgtbl_pa || npages == 0 || (va & (PAGE_SIZE - 1))) return -1;
+    size_t bytes = npages << PAGE_SHIFT;
+    if (va < PAGE_SIZE || va >= USER_VA_MAX || bytes > USER_VA_MAX - va) return -1;
+    vma_t *vma = mm_find_vma(mm, va);
+    if (!vma || vma->end < va + bytes) return -1;
+    if (!(vma->prot & VMA_PROT_WRITE) || (vma->prot & VMA_PROT_EXEC)) return -1;
+    if (vma->flags & (VMA_MAP_SHARED | VMA_LOCKED)) return -1;
+    uint32_t pte_flags = (prot_to_pte_flags(vma->prot) & ~PTE_FLAG_W) | PTE_FLAG_COW;
+    return arch_mmu_adopt_pages(mm->pgtbl_pa, va, npages, pas, pte_flags);
 }

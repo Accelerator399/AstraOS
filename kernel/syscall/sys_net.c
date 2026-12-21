@@ -37,6 +37,10 @@
 #define SOCK_UNIX_DGRAM_BUF_CAP  262144U
 #define SOCK_STREAM_BUF_CAP      2097152U
 #define SOCK_DGRAM_BUF_CAP       2097152U
+#define SOCK_ZC_CAP              512U      /* 512 loaned pages = 2 MiB stream zero-copy ring */
+#define SOCK_ZC_MASK             (SOCK_ZC_CAP - 1U)
+#define DG_ZC_POOL_CAP           2048U     /* 2048 loaned pages = 8 MiB UDP zero-copy ring */
+#define DG_ZC_POOL_MASK          (DG_ZC_POOL_CAP - 1U)
 #define DGRAM_Q_CAP           1024
 #define MAX_UDP_PAYLOAD       65507U
 #define MAX_SOCKETS           1024
@@ -169,6 +173,10 @@ struct sock_timeval {
 typedef struct kdgram_meta {
     uint32_t offset;
     uint32_t len;
+    uint32_t rx_bytes;      /* Actual bytes stored in rx_buf (head_len + tail_len when ZC, else len) */
+    uint32_t zc_idx;        /* Starting ring index in dg_zc_pool */
+    uint16_t head_len;      /* Bytes before loaned pages (0 when zc_npages == 0) */
+    uint16_t zc_npages;     /* Number of CoW-loaned interior pages */
     int      src_domain;
     uint16_t src_port;
     bool     src_is_v4;
@@ -233,11 +241,28 @@ struct ksocket {
     size_t         rx_cnt;
     bool           rx_grow_capped;
 
+    /* CoW page-loan zero-copy queue for SOCK_STREAM (always strictly precedes rx_buf!) */
+    paddr_t       *zc_pages;
+    size_t         zc_head;
+    size_t         zc_tail;
+    size_t         zc_cnt;
+    size_t         zc_head_off;
+    uint8_t        zc_dirty_streak;
+    bool           zc_disabled;
+
     /* Datagram metadata queue (lazily allocated for DGRAM/SEQPACKET/NETLINK) */
     kdgram_meta_t *dg_q;
     int            dg_head;
     int            dg_tail;
     int            dg_cnt;
+
+    /* CoW page-loan zero-copy ring for SOCK_DGRAM interior pages */
+    paddr_t       *dg_zc_pool;
+    size_t         dg_zc_head;
+    size_t         dg_zc_tail;
+    size_t         dg_zc_cnt;
+    uint8_t        dg_zc_dirty_streak;
+    bool           dg_zc_disabled;
 
     /* Generation-validated O(1) UDP destination lookup cache */
     struct ksocket *udp_cache_dst;
@@ -259,6 +284,43 @@ static inline bool sock_is_dgram_mode(const ksocket_t *s) {
 
 static inline size_t sock_stream_max_cap(const ksocket_t *s) {
     return (s && s->domain == AF_UNIX) ? SOCK_UNIX_STREAM_BUF_CAP : SOCK_STREAM_BUF_CAP;
+}
+
+static inline size_t sock_zc_bytes(const ksocket_t *s) {
+    return (s->zc_cnt == 0) ? 0 : (s->zc_cnt * PAGE_SIZE - s->zc_head_off);
+}
+
+static inline size_t sock_stream_total_bytes(const ksocket_t *s) {
+    return sock_zc_bytes(s) + s->rx_cnt;
+}
+
+static void sock_zc_release_all(ksocket_t *s) {
+    if (!s) return;
+    if (s->zc_pages) {
+        while (s->zc_cnt > 0) {
+            pmm_ref_dec(s->zc_pages[s->zc_head]);
+            s->zc_head = (s->zc_head + 1U) & SOCK_ZC_MASK;
+            s->zc_cnt--;
+        }
+        kfree(s->zc_pages);
+        s->zc_pages = NULL;
+    }
+    s->zc_head = 0;
+    s->zc_tail = 0;
+    s->zc_cnt = 0;
+    s->zc_head_off = 0;
+    if (s->dg_zc_pool) {
+        while (s->dg_zc_cnt > 0) {
+            pmm_ref_dec(s->dg_zc_pool[s->dg_zc_head]);
+            s->dg_zc_head = (s->dg_zc_head + 1U) & DG_ZC_POOL_MASK;
+            s->dg_zc_cnt--;
+        }
+        kfree(s->dg_zc_pool);
+        s->dg_zc_pool = NULL;
+    }
+    s->dg_zc_head = 0;
+    s->dg_zc_tail = 0;
+    s->dg_zc_cnt = 0;
 }
 
 static inline size_t sock_dgram_max_cap(const ksocket_t *s) {
@@ -621,19 +683,44 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
     if (rc < 0) return rc;
     if (len > dst->rx_cap) return -EMSGSIZE;
 
+    /* Check if this INET/INET6 UDP datagram qualifies for head-copy + interior CoW page-loan ZC */
+    bool zc_cand = false;
+    size_t zc_hlen = 0, zc_npages = 0, zc_tlen = 0;
+    if (from_user && dst->type == SOCK_DGRAM &&
+        (dst->domain == AF_INET || dst->domain == AF_INET6) &&
+        !dst->dg_zc_disabled && len >= 2 * PAGE_SIZE && g_current && g_current->mm) {
+        size_t page_off = (size_t)(ptr & (PAGE_SIZE - 1));
+        size_t hlen = (page_off == 0) ? PAGE_SIZE : (PAGE_SIZE - page_off);
+        if (hlen >= 256 && len > hlen) {
+            size_t rem = len - hlen;
+            size_t np = rem >> PAGE_SHIFT;
+            size_t tl = rem & (PAGE_SIZE - 1);
+            if (np >= 1 && np <= 16) {
+                zc_cand = true;
+                zc_hlen = hlen;
+                zc_npages = np;
+                zc_tlen = tl;
+            }
+        }
+    }
+    size_t rx_need = zc_cand ? (zc_hlen + zc_tlen) : len;
+
     if (block_if_full) {
-        while (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+        while (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + rx_need > dst->rx_cap ||
+               (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
             if (dst->closed) return -EPIPE;
             if (nonblock) return -EAGAIN;
             if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
             sched_wake(dst);
             sched_sleep(src ? (void *)src : (void *)dst, 1000000ULL);
         }
-    } else if (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+    } else if (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + rx_need > dst->rx_cap ||
+               (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
         /* Give single-CPU receiver a turn to drain, then drop cleanly like Linux loopback UDP */
         sched_wake(dst);
         sched_yield();
-        if (dst->closed || dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+        if (dst->closed || dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + rx_need > dst->rx_cap ||
+            (zc_cand && dst->dg_zc_cnt + zc_npages > DG_ZC_POOL_CAP)) {
             return (ssize_t)len;
         }
     }
@@ -644,14 +731,98 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
         dst->rx_head = 0;
         dst->rx_tail = 0;
         dst->rx_cnt  = 0;
+        dst->dg_zc_head = 0;
+        dst->dg_zc_tail = 0;
+        dst->dg_zc_cnt  = 0;
     }
 
     uint32_t off = (uint32_t)dst->rx_tail;
-    if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
+    uint32_t meta_rx_bytes = (uint32_t)len;
+    uint16_t meta_head_len = 0;
+    uint16_t meta_zc_npages = 0;
+    uint32_t meta_zc_idx = 0;
+    bool used_zc = false;
+
+    if (zc_cand) {
+        if (!dst->dg_zc_pool) {
+            dst->dg_zc_pool = (paddr_t *)kmalloc(DG_ZC_POOL_CAP * sizeof(paddr_t));
+        }
+        if (dst->dg_zc_pool) {
+            paddr_t pas[16];
+            bool src_mod = false;
+            size_t got = mm_loan_pages(g_current->mm, (vaddr_t)(ptr + zc_hlen),
+                                       zc_npages, pas, &src_mod);
+            if (src_mod) {
+                if (++dst->dg_zc_dirty_streak >= 4) dst->dg_zc_disabled = true;
+            } else if (got == zc_npages) {
+                dst->dg_zc_dirty_streak = 0;
+            }
+            if (got == zc_npages) {
+                size_t saved_tail = dst->rx_tail;
+                size_t saved_cnt  = dst->rx_cnt;
+                int c1 = ring_copy_in(dst, true, ptr, zc_hlen);
+                int c2 = (c1 == 0 && zc_tlen > 0)
+                         ? ring_copy_in(dst, true, ptr + zc_hlen + (zc_npages << PAGE_SHIFT), zc_tlen)
+                         : 0;
+                if (c1 < 0 || c2 < 0) {
+                    dst->rx_tail = saved_tail;
+                    dst->rx_cnt  = saved_cnt;
+                    for (size_t i = 0; i < got; i++) pmm_ref_dec(pas[i]);
+                    return -EFAULT;
+                }
+                meta_zc_idx = (uint32_t)dst->dg_zc_tail;
+                for (size_t i = 0; i < zc_npages; i++) {
+                    dst->dg_zc_pool[dst->dg_zc_tail] = pas[i];
+                    dst->dg_zc_tail = (dst->dg_zc_tail + 1U) & DG_ZC_POOL_MASK;
+                }
+                dst->dg_zc_cnt += zc_npages;
+                meta_rx_bytes = (uint32_t)(zc_hlen + zc_tlen);
+                meta_head_len = (uint16_t)zc_hlen;
+                meta_zc_npages = (uint16_t)zc_npages;
+                used_zc = true;
+            }
+        }
+    }
+
+    if (!used_zc) {
+        if (dst->rx_cnt + len > dst->rx_cap) {
+            if (!block_if_full) {
+                sched_wake(dst);
+                sched_yield();
+                if (dst->closed || dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+                    return (ssize_t)len;
+                }
+            } else {
+                while (dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+                    if (dst->closed) return -EPIPE;
+                    if (nonblock) return -EAGAIN;
+                    if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
+                    sched_wake(dst);
+                    sched_sleep(src ? (void *)src : (void *)dst, 1000000ULL);
+                }
+            }
+            if (dst->dg_cnt == 0) {
+                dst->dg_head = 0;
+                dst->dg_tail = 0;
+                dst->rx_head = 0;
+                dst->rx_tail = 0;
+                dst->rx_cnt  = 0;
+                dst->dg_zc_head = 0;
+                dst->dg_zc_tail = 0;
+                dst->dg_zc_cnt  = 0;
+            }
+            off = (uint32_t)dst->rx_tail;
+        }
+        if (ring_copy_in(dst, from_user, ptr, len) < 0) return -EFAULT;
+    }
 
     kdgram_meta_t *m = &dst->dg_q[dst->dg_tail];
     m->offset = off;
     m->len = (uint32_t)len;
+    m->rx_bytes = meta_rx_bytes;
+    m->zc_idx = meta_zc_idx;
+    m->head_len = meta_head_len;
+    m->zc_npages = meta_zc_npages;
     if (src) {
         m->src_domain = src->domain;
         m->src_port = src->local_port;
@@ -721,13 +892,75 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
     const kdgram_meta_t *mp = &s->dg_q[s->dg_head];
     uint32_t m_off = mp->offset;
     uint32_t m_len = mp->len;
+    uint32_t m_rx_bytes = mp->rx_bytes;
+    uint16_t m_head_len = mp->head_len;
+    uint16_t m_zc_npages = mp->zc_npages;
+    uint32_t m_zc_idx = mp->zc_idx;
     size_t cpy = MIN(len, (size_t)m_len);
-    if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
-        return -EFAULT;
+    bool adopted = false;
+
+    if (m_zc_npages == 0) {
+        if (cpy > 0 && ring_copy_out(s, m_off, to_user, ptr, cpy) < 0) {
+            return -EFAULT;
+        }
+    } else {
+        size_t zc_bytes = (size_t)m_zc_npages << PAGE_SHIFT;
+        size_t hcpy = MIN(cpy, (size_t)m_head_len);
+        size_t zrem = (cpy > m_head_len) ? MIN(cpy - m_head_len, zc_bytes) : 0;
+        size_t trem = (cpy > (size_t)m_head_len + zc_bytes) ? (cpy - m_head_len - zc_bytes) : 0;
+
+        /* Copy head and tail BEFORE adopting middle pages so -EFAULT leaves queue intact */
+        if (hcpy > 0 && ring_copy_out(s, m_off, to_user, ptr, hcpy) < 0) {
+            return -EFAULT;
+        }
+        if (trem > 0) {
+            size_t tail_off = ((size_t)m_off + m_head_len) & (s->rx_cap - 1);
+            if (ring_copy_out(s, tail_off, to_user, ptr + m_head_len + zc_bytes, trem) < 0) {
+                return -EFAULT;
+            }
+        }
+        if (zrem > 0) {
+            if (zrem == zc_bytes && to_user && !(flags & MSG_PEEK) &&
+                (((ptr + m_head_len) & (PAGE_SIZE - 1)) == 0) && g_current && g_current->mm) {
+                paddr_t pas[16];
+                for (uint16_t i = 0; i < m_zc_npages; i++) {
+                    pas[i] = s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK];
+                }
+                if (mm_adopt_pages(g_current->mm, (vaddr_t)(ptr + m_head_len),
+                                   m_zc_npages, pas) == 0) {
+                    adopted = true;
+                }
+            }
+            if (!adopted) {
+                size_t zdone = 0;
+                for (uint16_t i = 0; i < m_zc_npages && zdone < zrem; i++) {
+                    paddr_t pa = s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK];
+                    size_t ch = MIN(PAGE_SIZE, zrem - zdone);
+                    if (to_user) {
+                        if (copy_to_user((vaddr_t)(ptr + m_head_len + zdone), pa_to_va(pa), ch) < 0) {
+                            return -EFAULT;
+                        }
+                    } else {
+                        memcpy((uint8_t *)(uintptr_t)(ptr + m_head_len + zdone), pa_to_va(pa), ch);
+                    }
+                    zdone += ch;
+                }
+            }
+        }
     }
+
     if (out_meta) *out_meta = *mp;
     if (out_dglen) *out_dglen = m_len;
     if (!(flags & MSG_PEEK)) {
+        if (m_zc_npages > 0) {
+            if (!adopted) {
+                for (uint16_t i = 0; i < m_zc_npages; i++) {
+                    pmm_ref_dec(s->dg_zc_pool[(m_zc_idx + i) & DG_ZC_POOL_MASK]);
+                }
+            }
+            s->dg_zc_head = (s->dg_zc_head + m_zc_npages) & DG_ZC_POOL_MASK;
+            s->dg_zc_cnt -= m_zc_npages;
+        }
         s->dg_cnt--;
         if (s->dg_cnt == 0) {
             s->dg_head = 0;
@@ -735,9 +968,12 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
             s->rx_head = 0;
             s->rx_tail = 0;
             s->rx_cnt  = 0;
+            s->dg_zc_head = 0;
+            s->dg_zc_tail = 0;
+            s->dg_zc_cnt  = 0;
         } else {
-            s->rx_head = (m_off + m_len) & (s->rx_cap - 1);
-            s->rx_cnt -= m_len;
+            s->rx_head = (m_off + m_rx_bytes) & (s->rx_cap - 1);
+            s->rx_cnt -= m_rx_bytes;
             s->dg_head = (s->dg_head + 1) & (DGRAM_Q_CAP - 1);
         }
         if (s->peer) sched_wake(s->peer);
@@ -754,7 +990,7 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
     size_t total = 0;
 
     for (;;) {
-        while (s->rx_cnt == 0) {
+        while (s->zc_cnt == 0 && s->rx_cnt == 0) {
             if (total > 0) return (ssize_t)total;
             if (s->closed || s->shut_rd || s->peer_closed || s->peer_shut_wr ||
                 (s->peer && s->peer->closed)) {
@@ -777,23 +1013,99 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
             sched_sleep(s, sleep_ns);
         }
 
-        size_t n = MIN(len - total, s->rx_cnt);
-        if (ring_copy_out(s, s->rx_head, to_user, ptr + total, n) < 0) {
-            return total > 0 ? (ssize_t)total : -EFAULT;
-        }
         if (flags & MSG_PEEK) {
-            return (ssize_t)n;
+            size_t peeked = 0;
+            size_t zi = s->zc_head;
+            size_t zrem = s->zc_cnt;
+            size_t zoff = s->zc_head_off;
+            while (peeked < len && zrem > 0) {
+                size_t ch = MIN(len - peeked, PAGE_SIZE - zoff);
+                const uint8_t *src = (const uint8_t *)pa_to_va(s->zc_pages[zi]) + zoff;
+                if (to_user) {
+                    if (copy_to_user((vaddr_t)(ptr + peeked), src, ch) < 0) {
+                        return peeked > 0 ? (ssize_t)peeked : -EFAULT;
+                    }
+                } else {
+                    memcpy((uint8_t *)(uintptr_t)(ptr + peeked), src, ch);
+                }
+                peeked += ch;
+                zoff = 0;
+                zi = (zi + 1U) & SOCK_ZC_MASK;
+                zrem--;
+            }
+            if (peeked < len && s->rx_cnt > 0) {
+                size_t n = MIN(len - peeked, s->rx_cnt);
+                if (ring_copy_out(s, s->rx_head, to_user, ptr + peeked, n) < 0) {
+                    return peeked > 0 ? (ssize_t)peeked : -EFAULT;
+                }
+                peeked += n;
+            }
+            return (ssize_t)peeked;
         }
-        s->rx_cnt -= n;
-        if (s->rx_cnt == 0) {
-            s->rx_head = 0;
-            s->rx_tail = 0;
-        } else {
-            s->rx_head = (s->rx_head + n) & (s->rx_cap - 1);
+
+        /* Drain zero-copy loaned pages first (strict FIFO before rx_buf) */
+        while (total < len && s->zc_cnt > 0) {
+            if (to_user && s->zc_head_off == 0 &&
+                (((ptr + total) & (PAGE_SIZE - 1)) == 0) &&
+                (len - total) >= PAGE_SIZE && g_current && g_current->mm) {
+                size_t np = MIN((len - total) >> PAGE_SHIFT, s->zc_cnt);
+                if (np > 64) np = 64;
+                paddr_t pas[64];
+                for (size_t i = 0; i < np; i++) {
+                    pas[i] = s->zc_pages[(s->zc_head + i) & SOCK_ZC_MASK];
+                }
+                if (mm_adopt_pages(g_current->mm, (vaddr_t)(ptr + total), np, pas) == 0) {
+                    s->zc_head = (s->zc_head + np) & SOCK_ZC_MASK;
+                    s->zc_cnt -= np;
+                    if (s->zc_cnt == 0) {
+                        s->zc_head = 0;
+                        s->zc_tail = 0;
+                    }
+                    total += np << PAGE_SHIFT;
+                    continue;
+                }
+            }
+            size_t ch = MIN(len - total, PAGE_SIZE - s->zc_head_off);
+            paddr_t pa = s->zc_pages[s->zc_head];
+            const uint8_t *src = (const uint8_t *)pa_to_va(pa) + s->zc_head_off;
+            if (to_user) {
+                if (copy_to_user((vaddr_t)(ptr + total), src, ch) < 0) {
+                    return total > 0 ? (ssize_t)total : -EFAULT;
+                }
+            } else {
+                memcpy((uint8_t *)(uintptr_t)(ptr + total), src, ch);
+            }
+            total += ch;
+            s->zc_head_off += ch;
+            if (s->zc_head_off >= PAGE_SIZE) {
+                pmm_ref_dec(pa);
+                s->zc_head = (s->zc_head + 1U) & SOCK_ZC_MASK;
+                s->zc_cnt--;
+                s->zc_head_off = 0;
+                if (s->zc_cnt == 0) {
+                    s->zc_head = 0;
+                    s->zc_tail = 0;
+                }
+            }
         }
-        total += n;
+
+        if (total < len && s->rx_cnt > 0) {
+            size_t n = MIN(len - total, s->rx_cnt);
+            if (ring_copy_out(s, s->rx_head, to_user, ptr + total, n) < 0) {
+                return total > 0 ? (ssize_t)total : -EFAULT;
+            }
+            s->rx_cnt -= n;
+            if (s->rx_cnt == 0) {
+                s->rx_head = 0;
+                s->rx_tail = 0;
+            } else {
+                s->rx_head = (s->rx_head + n) & (s->rx_cap - 1);
+            }
+            total += n;
+        }
+
         if (s->peer) {
-            if (s->rx_cnt == 0) sched_wake(s->peer);
+            if (s->zc_cnt == 0 && s->rx_cnt == 0) sched_wake(s->peer);
             else sched_wake_n(s->peer, 1);
         }
         if (!waitall || total >= len) return (ssize_t)total;
@@ -806,8 +1118,6 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
     ksocket_t *dst = s->peer;
     if (!dst || dst->closed || dst->shut_rd || s->peer_closed) return -EPIPE;
     if (len == 0) return 0;
-    int rc = sock_ensure_rx_for(dst, len);
-    if (rc < 0) return rc;
 
     bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0);
     uint64_t deadline = (s->sndtimeo_ns > 0) ? (arch_time_ns() + s->sndtimeo_ns) : 0;
@@ -817,9 +1127,72 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
         if (dst->closed || dst->shut_rd || s->shut_wr || s->peer_closed) {
             return written > 0 ? (ssize_t)written : -EPIPE;
         }
-        if (dst->rx_cnt >= dst->rx_cap) {
+
+        /* Zero-copy CoW page-loan fast path for page-aligned INET/INET6 stream writes */
+        if (from_user && (s->domain == AF_INET || s->domain == AF_INET6) &&
+            !dst->zc_disabled && dst->rx_cnt == 0 &&
+            (((ptr + written) & (PAGE_SIZE - 1)) == 0) &&
+            (len - written) >= 2 * PAGE_SIZE && g_current && g_current->mm) {
+            if (dst->zc_cnt < SOCK_ZC_CAP) {
+                if (!dst->zc_pages) {
+                    dst->zc_pages = (paddr_t *)kmalloc(SOCK_ZC_CAP * sizeof(paddr_t));
+                }
+                if (dst->zc_pages) {
+                    size_t avail_pgs = SOCK_ZC_CAP - dst->zc_cnt;
+                    size_t want_pgs = MIN((len - written) >> PAGE_SHIFT, avail_pgs);
+                    if (want_pgs > 64) want_pgs = 64;
+                    paddr_t pas[64];
+                    bool src_mod = false;
+                    size_t got = mm_loan_pages(g_current->mm, (vaddr_t)(ptr + written),
+                                               want_pgs, pas, &src_mod);
+                    if (src_mod) {
+                        if (++dst->zc_dirty_streak >= 4) dst->zc_disabled = true;
+                    } else if (got > 0) {
+                        dst->zc_dirty_streak = 0;
+                    }
+                    if (got > 0) {
+                        for (size_t i = 0; i < got; i++) {
+                            dst->zc_pages[dst->zc_tail] = pas[i];
+                            dst->zc_tail = (dst->zc_tail + 1U) & SOCK_ZC_MASK;
+                        }
+                        dst->zc_cnt += got;
+                        written += got << PAGE_SHIFT;
+                        sched_wake(dst);
+                        continue;
+                    }
+                }
+            } else {
+                if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
+                if (deadline) {
+                    uint64_t now = arch_time_ns();
+                    if (now >= deadline) return written > 0 ? (ssize_t)written : -EAGAIN;
+                }
+                if (proc_has_deliverable_signal(g_current)) {
+                    return written > 0 ? (ssize_t)written : -ERESTARTSYS;
+                }
+                sched_wake(dst);
+                uint64_t sleep_ns = 0;
+                if (deadline) {
+                    uint64_t now = arch_time_ns();
+                    sleep_ns = (deadline > now) ? (deadline - now) : 1;
+                }
+                sched_sleep(s, sleep_ns);
+                continue;
+            }
+        }
+
+        int rc = sock_ensure_rx_for(dst, len - written);
+        if (rc < 0) return written > 0 ? (ssize_t)written : rc;
+
+        size_t max_cap = dst->rx_grow_capped ? dst->rx_cap : sock_stream_max_cap(dst);
+        size_t total_used = sock_stream_total_bytes(dst);
+        size_t ring_free = dst->rx_cap - dst->rx_cnt;
+        size_t total_free = (max_cap > total_used) ? (max_cap - total_used) : 0;
+        size_t avail = MIN(ring_free, total_free);
+
+        if (avail == 0) {
             if (!dst->rx_grow_capped && dst->rx_cap < sock_stream_max_cap(dst) &&
-                sock_grow_stream_rx(dst) == 0) {
+                ring_free == 0 && total_free > 0 && sock_grow_stream_rx(dst) == 0) {
                 continue;
             }
             if (nb) return written > 0 ? (ssize_t)written : -EAGAIN;
@@ -843,7 +1216,7 @@ static ssize_t stream_write_ex(ksocket_t *s, bool from_user, uint64_t ptr, size_
             dst->rx_head = 0;
             dst->rx_tail = 0;
         }
-        size_t chunk = MIN(len - written, dst->rx_cap - dst->rx_cnt);
+        size_t chunk = MIN(len - written, avail);
         if (ring_copy_in(dst, from_user, ptr + written, chunk) < 0) {
             return written > 0 ? (ssize_t)written : -EFAULT;
         }
@@ -963,7 +1336,7 @@ bool ksocket_can_read(ksocket_t *s) {
         if (s->type == SOCK_SEQPACKET && (s->peer_closed || s->peer_shut_wr || (s->peer && s->peer->closed))) return true;
         return false;
     }
-    return s->rx_cnt > 0 || s->peer_closed || s->peer_shut_wr || (s->peer && s->peer->closed) || s->closed || s->shut_rd;
+    return s->zc_cnt > 0 || s->rx_cnt > 0 || s->peer_closed || s->peer_shut_wr || (s->peer && s->peer->closed) || s->closed || s->shut_rd;
 }
 
 bool ksocket_can_write(ksocket_t *s) {
@@ -975,7 +1348,7 @@ bool ksocket_can_write(ksocket_t *s) {
         return s->peer->dg_cnt < DGRAM_Q_CAP && s->peer->rx_cnt < sock_dgram_max_cap(s->peer);
     }
     size_t max_cap = s->peer->rx_grow_capped ? s->peer->rx_cap : sock_stream_max_cap(s->peer);
-    return s->peer->rx_cnt < max_cap;
+    return sock_stream_total_bytes(s->peer) < max_cap;
 }
 
 bool ksocket_is_dgram(ksocket_t *s) {
@@ -988,7 +1361,7 @@ int32_t ksocket_fionread(ksocket_t *s) {
         if (s->dg_cnt == 0 || !s->dg_q) return 0;
         return (int32_t)s->dg_q[s->dg_head].len;
     }
-    return (int32_t)MIN(s->rx_cnt, (size_t)0x7FFFFFFFU);
+    return (int32_t)MIN(sock_stream_total_bytes(s), (size_t)0x7FFFFFFFU);
 }
 
 int64_t ksocket_ioctl(ksocket_t *s, uint64_t req, uint64_t arg) {
@@ -1132,6 +1505,7 @@ void ksocket_close(ksocket_t *s) {
         s->accept_q = NULL;
     }
     s->accept_cnt = 0;
+    sock_zc_release_all(s);
     if (s->rx_buf) { kfree(s->rx_buf); s->rx_buf = NULL; }
     if (s->dg_q)   { kfree(s->dg_q);   s->dg_q = NULL; }
     kfree(s);

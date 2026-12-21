@@ -315,6 +315,7 @@ void     inotify_emit(dev_t dev, ino_t ino, uint32_t mask, uint32_t cookie, cons
 void     inotify_emit_path(const char *path, vnode_t *vn, uint32_t mask);
 uint32_t inotify_next_cookie(void);
 void     xattr_purge_inode(dev_t dev, ino_t ino);
+bool     xattr_has_entries(void);
 uint32_t pidfd_poll_mask(file_t *f);
 void    *pidfd_wait_chan(void);
 void     pidfd_wake_all(void);

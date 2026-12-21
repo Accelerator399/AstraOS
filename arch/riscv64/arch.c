@@ -222,10 +222,19 @@ uint64_t arch_rtc_epoch_sec(void) {
     return g_rtc_cached_sec;
 }
 
+uint32_t g_rv_has_cboz = 0;
+uint32_t g_rv_has_sstc = 0;
+extern int rv_probe_cboz(void *buf64);
+extern int rv_probe_sstc(uint64_t val);
+
 void arch_timer_set_next(uint64_t delta_ns) {
     uint64_t delta_ticks = delta_ns / 100ULL;
     if (delta_ticks < 50) delta_ticks = 50; /* 5 us floor at 10 MHz */
     uint64_t target = read_csr_time() + delta_ticks;
+    if (__builtin_expect(g_rv_has_sstc != 0, 1)) {
+        asm volatile("csrw 0x14d, %0" :: "r"(target)); /* Sstc stimecmp */
+        return;
+    }
     sbi_call(0x54494D45ULL, 0, target, 0, 0); /* SBI TIME extension */
 }
 
@@ -234,6 +243,17 @@ void arch_init_trap(void) {
 }
 
 void arch_init_timer(void) {
+    /* Runtime-probe Zicboz (cbo.zero 64B cache-block zeroing) safely via trap fixup */
+    static uint8_t cboz_probe[64] __attribute__((aligned(64)));
+    memset(cboz_probe, 0xAA, sizeof(cboz_probe));
+    if (rv_probe_cboz(cboz_probe) && cboz_probe[0] == 0 && cboz_probe[63] == 0) {
+        g_rv_has_cboz = 1;
+    }
+    /* Runtime-probe Sstc (S-mode stimecmp CSR 0x14D) to bypass M-mode SBI ecall */
+    uint64_t probe_t = read_csr_time() + 10000000ULL;
+    if (rv_probe_sstc(probe_t)) {
+        g_rv_has_sstc = 1;
+    }
     arch_timer_set_next(TICK_INTERVAL_NS);
     /* Enable STIE (bit 5) in sie */
     uint64_t sie = (1ULL << 5);
@@ -438,7 +458,7 @@ pte_t *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc) {
             if (!alloc) return NULL;
             paddr_t np = pmm_alloc_page();
             if (!np) return NULL;
-            memset(pa_to_va(np), 0, PAGE_SIZE);
+            arch_zero_page(pa_to_va(np));
             pt[idx] = ((np >> 12) << 10) | RV_PTE_V;
             pt = (uint64_t *)pa_to_va(np);
         }
@@ -619,7 +639,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np1 = pmm_alloc_page();
                         if (!np1) return -1;
-                        memset(pa_to_va(np1), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np1));
                         dst_pt2[i2] = ((np1 >> 12) << 10) | RV_PTE_V;
                         dst_pt1 = (uint64_t *)pa_to_va(np1);
                     }
@@ -629,7 +649,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np0 = pmm_alloc_page();
                         if (!np0) return -1;
-                        memset(pa_to_va(np0), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np0));
                         dst_pt1[i1] = ((np0 >> 12) << 10) | RV_PTE_V;
                         dst_pt0 = (uint64_t *)pa_to_va(np0);
                     }
@@ -667,6 +687,119 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
         }
     }
     if (pages_shared) *pages_shared += shared_cnt;
+    return 0;
+}
+
+size_t arch_mmu_loan_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                           paddr_t *out_pas, bool *src_modified) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return 0;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    size_t done = 0;
+    bool modified = false;
+    vaddr_t cur = va;
+    while (done < npages) {
+        uint64_t se2 = pt2[(cur >> 30) & 0x1FF];
+        if (!(se2 & RV_PTE_V) || (se2 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) goto fail;
+        uint64_t *pt1 = (uint64_t *)pa_to_va(((se2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t se1 = pt1[(cur >> 21) & 0x1FF];
+        if (!(se1 & RV_PTE_V) || (se1 & (RV_PTE_R | RV_PTE_W | RV_PTE_X))) goto fail;
+        uint64_t *pt0 = (uint64_t *)pa_to_va(((se1 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            uint64_t e0 = pt0[i0];
+            if ((e0 & (RV_PTE_V | RV_PTE_R | RV_PTE_U)) != (RV_PTE_V | RV_PTE_R | RV_PTE_U)) {
+                goto fail;
+            }
+            if (e0 & RV_PTE_W) {
+                pt0[i0] = (e0 & ~RV_PTE_W) | RV_PTE_COW;
+                modified = true;
+            }
+            paddr_t pa = ((e0 >> 10) & 0xFFFFFFFFFFFULL) << 12;
+            pmm_ref_inc(pa);
+            out_pas[done++] = pa;
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (modified) {
+        arch_tlb_flush_mm(root_pa);
+        if (src_modified) *src_modified = true;
+    }
+    return done;
+fail:
+    if (modified) arch_tlb_flush_mm(root_pa);
+    for (size_t i = 0; i < done; i++) pmm_ref_dec(out_pas[i]);
+    return 0;
+}
+
+int arch_mmu_adopt_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                         const paddr_t *pas, uint32_t pte_flags) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return -1;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    /* Pass 1: ensure all L1/L0 page tables exist so Pass 2 cannot fail mid-way */
+    vaddr_t cur = va;
+    size_t rem = npages;
+    while (rem > 0) {
+        uint64_t i2 = (cur >> 30) & 0x1FF;
+        uint64_t de2 = pt2[i2];
+        uint64_t *pt1;
+        if (de2 & RV_PTE_V) {
+            if (de2 & (RV_PTE_R | RV_PTE_W | RV_PTE_X)) return -1;
+            pt1 = (uint64_t *)pa_to_va(((de2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        } else {
+            paddr_t np1 = pmm_alloc_page();
+            if (!np1) return -1;
+            arch_zero_page(pa_to_va(np1));
+            pt2[i2] = ((np1 >> 12) << 10) | RV_PTE_V;
+            pt1 = (uint64_t *)pa_to_va(np1);
+        }
+        uint64_t i1 = (cur >> 21) & 0x1FF;
+        uint64_t de1 = pt1[i1];
+        if (de1 & RV_PTE_V) {
+            if (de1 & (RV_PTE_R | RV_PTE_W | RV_PTE_X)) return -1;
+        } else {
+            paddr_t np0 = pmm_alloc_page();
+            if (!np0) return -1;
+            arch_zero_page(pa_to_va(np0));
+            pt1[i1] = ((np0 >> 12) << 10) | RV_PTE_V;
+        }
+        size_t span = 512 - (size_t)((cur >> 12) & 0x1FF);
+        if (span > rem) span = rem;
+        cur += span * PAGE_SIZE;
+        rem -= span;
+    }
+
+    /* Pass 2: atomic PTE installation / identity fast-path */
+    uint64_t base_flags = arch_make_pte(0, pte_flags);
+    bool need_flush = false;
+    cur = va;
+    size_t done = 0;
+    while (done < npages) {
+        uint64_t de2 = pt2[(cur >> 30) & 0x1FF];
+        uint64_t *pt1 = (uint64_t *)pa_to_va(((de2 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t de1 = pt1[(cur >> 21) & 0x1FF];
+        uint64_t *pt0 = (uint64_t *)pa_to_va(((de1 >> 10) & 0xFFFFFFFFFFFULL) << 12);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            paddr_t pa = pas[done++];
+            uint64_t new_e = ((pa >> 12) << 10) | base_flags;
+            uint64_t old_e = pt0[i0];
+            if (old_e == new_e) {
+                pmm_ref_dec(pa);
+            } else {
+                if (old_e & (RV_PTE_V | RV_PTE_PROTNONE)) {
+                    pmm_ref_dec(((old_e >> 10) & 0xFFFFFFFFFFFULL) << 12);
+                    need_flush = true;
+                }
+                pt0[i0] = new_e;
+            }
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (need_flush) {
+        arch_tlb_flush_mm(root_pa);
+    }
     return 0;
 }
 
@@ -809,6 +942,13 @@ void rv_trap_handler(trapframe_t *tf) {
 
     /* Access faults during kernel uaccess copy (5 = load access, 7 = store access) */
     if (!from_user && (code == 5 || code == 7) && g_uaccess_fixup_pc != 0 && tf->stval < USER_VA_MAX) {
+        tf->sepc = g_uaccess_fixup_pc;
+        g_uaccess_fixup_pc = 0;
+        return;
+    }
+
+    /* Boot-time ISA probe fixup (illegal instruction in S-mode with active fixup) */
+    if (!from_user && code == 2 && g_uaccess_fixup_pc != 0) {
         tf->sepc = g_uaccess_fixup_pc;
         g_uaccess_fixup_pc = 0;
         return;

@@ -1182,12 +1182,19 @@ typedef struct kxattr_entry {
 } kxattr_entry_t;
 
 static kxattr_entry_t g_xattrs[XATTR_MAX_ENTRIES];
+static uint32_t       g_xattr_count = 0;
+
+bool xattr_has_entries(void) {
+    return g_xattr_count != 0;
+}
 
 void xattr_purge_inode(dev_t dev, ino_t ino) {
+    if (__builtin_expect(g_xattr_count == 0, 1)) return;
     for (int i = 0; i < XATTR_MAX_ENTRIES; i++) {
         if (g_xattrs[i].used && g_xattrs[i].dev == dev && g_xattrs[i].ino == ino) {
             if (g_xattrs[i].val) kfree(g_xattrs[i].val);
             memset(&g_xattrs[i], 0, sizeof(g_xattrs[i]));
+            if (g_xattr_count > 0) g_xattr_count--;
         }
     }
 }
@@ -1354,6 +1361,7 @@ static int64_t do_setxattr(bool is_fd, uint64_t target, bool follow,
         strcpy(free_slot->name, name);
         free_slot->val  = kval;
         free_slot->len  = size;
+        g_xattr_count++;
     }
 
     inotify_emit_path(resolved, vn, IN_ATTRIB);
@@ -1377,11 +1385,13 @@ static int64_t do_getxattr(bool is_fd, uint64_t target, bool follow,
     if (!vn) return -ENODATA;
 
     kxattr_entry_t *found = NULL;
-    for (int i = 0; i < XATTR_MAX_ENTRIES; i++) {
-        if (g_xattrs[i].used && g_xattrs[i].dev == vn->dev &&
-            g_xattrs[i].ino == vn->ino && strcmp(g_xattrs[i].name, name) == 0) {
-            found = &g_xattrs[i];
-            break;
+    if (g_xattr_count > 0) {
+        for (int i = 0; i < XATTR_MAX_ENTRIES; i++) {
+            if (g_xattrs[i].used && g_xattrs[i].dev == vn->dev &&
+                g_xattrs[i].ino == vn->ino && strcmp(g_xattrs[i].name, name) == 0) {
+                found = &g_xattrs[i];
+                break;
+            }
         }
     }
     vnode_unref(vn);
@@ -1401,6 +1411,10 @@ static int64_t do_listxattr(bool is_fd, uint64_t target, bool follow,
     if (rc < 0) return rc;
     if (!vn) return 0;
 
+    if (g_xattr_count == 0) {
+        vnode_unref(vn);
+        return 0;
+    }
     size_t total = 0;
     for (int i = 0; i < XATTR_MAX_ENTRIES; i++) {
         if (!g_xattrs[i].used || g_xattrs[i].dev != vn->dev || g_xattrs[i].ino != vn->ino) continue;
@@ -1452,14 +1466,17 @@ static int64_t do_removexattr(bool is_fd, uint64_t target, bool follow, vaddr_t 
     if (rc < 0) { if (vn) vnode_unref(vn); return rc; }
     if (!vn) return -EOPNOTSUPP;
 
-    for (int i = 0; i < XATTR_MAX_ENTRIES; i++) {
-        if (g_xattrs[i].used && g_xattrs[i].dev == vn->dev &&
-            g_xattrs[i].ino == vn->ino && strcmp(g_xattrs[i].name, name) == 0) {
-            if (g_xattrs[i].val) kfree(g_xattrs[i].val);
-            memset(&g_xattrs[i], 0, sizeof(g_xattrs[i]));
-            inotify_emit_path(resolved, vn, IN_ATTRIB);
-            vnode_unref(vn);
-            return 0;
+    if (g_xattr_count > 0) {
+        for (int i = 0; i < XATTR_MAX_ENTRIES; i++) {
+            if (g_xattrs[i].used && g_xattrs[i].dev == vn->dev &&
+                g_xattrs[i].ino == vn->ino && strcmp(g_xattrs[i].name, name) == 0) {
+                if (g_xattrs[i].val) kfree(g_xattrs[i].val);
+                memset(&g_xattrs[i], 0, sizeof(g_xattrs[i]));
+                if (g_xattr_count > 0) g_xattr_count--;
+                inotify_emit_path(resolved, vn, IN_ATTRIB);
+                vnode_unref(vn);
+                return 0;
+            }
         }
     }
     vnode_unref(vn);
@@ -2407,6 +2424,7 @@ void posix_cleanup_all(void) {
             memset(&g_xattrs[i], 0, sizeof(g_xattrs[i]));
         }
     }
+    g_xattr_count = 0;
     memset(g_fhandles, 0, sizeof(g_fhandles));
     g_fhandle_rr = 0;
     strcpy(g_hostname, "astra-os");

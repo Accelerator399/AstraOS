@@ -280,8 +280,21 @@ void arch_timer_set_next(uint64_t delta_ns) {
     CSR_WRITE(0x44, 1ULL); /* Clear any stale latched TI via CSR_TICLR */
 }
 
+uint32_t g_la_has_lasx = 0;
+extern int la_probe_lasx(void *buf64);
+
 void arch_init_trap(void) {
     CSR_WRITE(0xc, (uintptr_t)la_trap_vector); /* CSR_EENTRY */
+    /* Runtime-probe LASX (CPUCFG2 bit 7) + UAL (CPUCFG1 bit 20) safely via trap fixup */
+    uint32_t cfg1 = read_cpucfg(1);
+    uint32_t cfg2 = read_cpucfg(2);
+    if ((cfg1 & (1U << 20)) && (cfg2 & (1U << 7))) {
+        static uint8_t lasx_probe[64] __attribute__((aligned(32)));
+        memset(lasx_probe, 0xAA, sizeof(lasx_probe));
+        if (la_probe_lasx(lasx_probe) && lasx_probe[1] == 0 && lasx_probe[32] == 0) {
+            g_la_has_lasx = 1;
+        }
+    }
 }
 
 void arch_init_timer(void) {
@@ -403,7 +416,7 @@ void arch_icache_flush(void) {
 paddr_t arch_pgtbl_create(void) {
     paddr_t pa = pmm_alloc_page();
     if (!pa) return 0;
-    memset(pa_to_va(pa), 0, PAGE_SIZE);
+    arch_zero_page(pa_to_va(pa));
     return pa;
 }
 
@@ -496,7 +509,7 @@ pte_t *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc) {
             if (!alloc) return NULL;
             paddr_t np = pmm_alloc_page();
             if (!np) return NULL;
-            memset(pa_to_va(np), 0, PAGE_SIZE);
+            arch_zero_page(pa_to_va(np));
             pt[idx] = (uint64_t)np; /* Physical address for hardware lddir */
             pt = (uint64_t *)pa_to_va(np);
         }
@@ -677,7 +690,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np1 = pmm_alloc_page();
                         if (!np1) return -1;
-                        memset(pa_to_va(np1), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np1));
                         dst_pt2[i2] = (uint64_t)np1;
                         dst_pt1 = (uint64_t *)pa_to_va(np1);
                     }
@@ -687,7 +700,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     } else {
                         paddr_t np0 = pmm_alloc_page();
                         if (!np0) return -1;
-                        memset(pa_to_va(np0), 0, PAGE_SIZE);
+                        arch_zero_page(pa_to_va(np0));
                         dst_pt1[i1] = (uint64_t)np0;
                         dst_pt0 = (uint64_t *)pa_to_va(np0);
                     }
@@ -725,6 +738,114 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
         }
     }
     if (pages_shared) *pages_shared += shared_cnt;
+    return 0;
+}
+
+size_t arch_mmu_loan_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                           paddr_t *out_pas, bool *src_modified) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return 0;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    size_t done = 0;
+    bool modified = false;
+    vaddr_t cur = va;
+    while (done < npages) {
+        uint64_t se2 = pt2[(cur >> 30) & 0x1FF];
+        if (!se2) goto fail;
+        uint64_t *pt1 = (uint64_t *)pa_to_va((paddr_t)se2);
+        uint64_t se1 = pt1[(cur >> 21) & 0x1FF];
+        if (!se1) goto fail;
+        uint64_t *pt0 = (uint64_t *)pa_to_va((paddr_t)se1);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            uint64_t e0 = pt0[i0];
+            if ((e0 & (LA_PTE_P | LA_PTE_V | LA_PTE_PLV3)) != (LA_PTE_P | LA_PTE_V | LA_PTE_PLV3) ||
+                (e0 & LA_PTE_NR)) {
+                goto fail;
+            }
+            if (e0 & (LA_PTE_D | LA_PTE_W)) {
+                pt0[i0] = (e0 & ~(LA_PTE_D | LA_PTE_W)) | LA_PTE_COW;
+                modified = true;
+            }
+            paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
+            pmm_ref_inc(pa);
+            out_pas[done++] = pa;
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (modified) {
+        arch_tlb_flush_mm(root_pa);
+        if (src_modified) *src_modified = true;
+    }
+    return done;
+fail:
+    if (modified) arch_tlb_flush_mm(root_pa);
+    for (size_t i = 0; i < done; i++) pmm_ref_dec(out_pas[i]);
+    return 0;
+}
+
+int arch_mmu_adopt_pages(paddr_t root_pa, vaddr_t va, size_t npages,
+                         const paddr_t *pas, uint32_t pte_flags) {
+    if (!root_pa || !npages || (va & (PAGE_SIZE - 1))) return -1;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    /* Pass 1: ensure all L1/L0 page tables exist so Pass 2 cannot fail mid-way */
+    vaddr_t cur = va;
+    size_t rem = npages;
+    while (rem > 0) {
+        uint64_t i2 = (cur >> 30) & 0x1FF;
+        uint64_t de2 = pt2[i2];
+        uint64_t *pt1;
+        if (de2) {
+            pt1 = (uint64_t *)pa_to_va((paddr_t)de2);
+        } else {
+            paddr_t np1 = pmm_alloc_page();
+            if (!np1) return -1;
+            arch_zero_page(pa_to_va(np1));
+            pt2[i2] = (uint64_t)np1;
+            pt1 = (uint64_t *)pa_to_va(np1);
+        }
+        uint64_t i1 = (cur >> 21) & 0x1FF;
+        if (!pt1[i1]) {
+            paddr_t np0 = pmm_alloc_page();
+            if (!np0) return -1;
+            arch_zero_page(pa_to_va(np0));
+            pt1[i1] = (uint64_t)np0;
+        }
+        size_t span = 512 - (size_t)((cur >> 12) & 0x1FF);
+        if (span > rem) span = rem;
+        cur += span * PAGE_SIZE;
+        rem -= span;
+    }
+
+    /* Pass 2: atomic PTE installation / identity fast-path */
+    uint64_t base_flags = arch_make_pte(0, pte_flags);
+    bool need_flush = false;
+    cur = va;
+    size_t done = 0;
+    while (done < npages) {
+        uint64_t *pt1 = (uint64_t *)pa_to_va((paddr_t)pt2[(cur >> 30) & 0x1FF]);
+        uint64_t *pt0 = (uint64_t *)pa_to_va((paddr_t)pt1[(cur >> 21) & 0x1FF]);
+        uint64_t i0 = (cur >> 12) & 0x1FF;
+        while (i0 < 512 && done < npages) {
+            paddr_t pa = pas[done++];
+            uint64_t new_e = (pa & 0x0000FFFFFFFFF000ULL) | base_flags;
+            uint64_t old_e = pt0[i0];
+            if (old_e == new_e) {
+                pmm_ref_dec(pa);
+            } else {
+                if (old_e & LA_PTE_P) {
+                    pmm_ref_dec(old_e & 0x0000FFFFFFFFF000ULL);
+                }
+                pt0[i0] = new_e;
+                need_flush = true;
+            }
+            i0++;
+            cur += PAGE_SIZE;
+        }
+    }
+    if (need_flush) {
+        arch_tlb_flush_mm(root_pa);
+    }
     return 0;
 }
 
@@ -883,6 +1004,14 @@ void la_trap_handler(trapframe_t *tf) {
 
     /* Address error during kernel uaccess copy (0x8 = ADEF/ADEM) */
     if (!from_user && ecode == 8 && g_uaccess_fixup_pc != 0 && tf->badv < USER_VA_MAX) {
+        tf->era = g_uaccess_fixup_pc;
+        g_uaccess_fixup_pc = 0;
+        return;
+    }
+
+    /* Boot-time ISA probe fixup (INE=0xD, FPD=0xF, SXD=0x10, ASXD=0x11, ALE=0x9) */
+    if (!from_user && g_uaccess_fixup_pc != 0 &&
+        (ecode == 0x9 || ecode == 0xD || ecode == 0xF || ecode == 0x10 || ecode == 0x11)) {
         tf->era = g_uaccess_fixup_pc;
         g_uaccess_fixup_pc = 0;
         return;

@@ -191,6 +191,7 @@ typedef struct vnode {
     uint32_t           fs_flags;    /* FS_IOC_GETFLAGS / FS_IOC_SETFLAGS */
     uint32_t           shared_map_pages; /* Active entries in VMM shared-page cache */
     bool               ro_cached;        /* Has/had pages inserted into RO page cache */
+    bool               in_dcache;        /* Has been inserted into VFS positive dcache */
     bool               tmpfs_shared_mapped; /* Disables RO page cache once MAP_SHARED */
     bool               no_link;     /* O_TMPFILE | O_EXCL: cannot be linked */
 } vnode_t;
@@ -326,6 +327,9 @@ int         vfs_lookup_path_noexpire(const char *cwd, const char *path, bool fol
 int         vfs_check_perm(vnode_t *vn, int want_rwx, bool use_real_id);
 int         vfs_lookup_parent(const char *cwd, const char *path,
                               vnode_t **out_dir, char *leaf_name, char *resolved_dir);
+int         vfs_lookup_parent_mflags(const char *cwd, const char *path,
+                                     vnode_t **out_dir, char *leaf_name,
+                                     char *resolved_dir, uint64_t *out_mflags);
 int         vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz);
 
 void        vnode_ref(vnode_t *vn);

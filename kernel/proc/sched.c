@@ -21,7 +21,7 @@
  */
 
 #define NICE0_WEIGHT     1024ULL
-#define DEFAULT_SLICE_NS SCHED_DEFAULT_SLICE_NS /* 12 ms */
+#define DEFAULT_SLICE_NS SCHED_DEFAULT_SLICE_NS /* 24 ms */
 #define BOOST_SLICE_NS   4000000ULL             /* 4 ms IPC latency nudge */
 #define BM_WORDS         ((MAX_PROCS + 63) / 64)
 #define CHAN_HASH_SIZE   512

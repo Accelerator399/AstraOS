@@ -649,3 +649,94 @@ arch_uaccess_strncpy:
     sd      zero, 0(t1)
     li      a0, -14
     ret
+
+/* Boot-time Zicboz (cbo.zero 0(a0)) probe: returns 1 if supported, 0 on illegal insn */
+.balign 64
+.global rv_probe_cboz
+rv_probe_cboz:
+    la      t0, .L_probe_cboz_fail
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+    .word   0x0045200f              /* cbo.zero 0(a0) */
+    sd      zero, 0(t1)
+    li      a0, 1
+    ret
+.L_probe_cboz_fail:
+    li      a0, 0
+    ret
+
+/* Boot-time Sstc (stimecmp CSR 0x14D) probe: returns 1 if readable/writable, 0 otherwise */
+.balign 64
+.global rv_probe_sstc
+rv_probe_sstc:
+    la      t0, .L_probe_sstc_fail
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+    csrw    0x14d, a0               /* stimecmp */
+    csrr    t2, 0x14d
+    sd      zero, 0(t1)
+    xor     t2, t2, a0
+    seqz    a0, t2
+    ret
+.L_probe_sstc_fail:
+    li      a0, 0
+    ret
+
+/* Fast 4 KiB page zeroing: 64-byte cbo.zero when Zicboz is present, else 128B sd loop */
+.balign 256
+.global arch_zero_page
+arch_zero_page:
+    la      t0, g_rv_has_cboz
+    lwu     t0, 0(t0)
+    beqz    t0, .L_rv_zp_scalar
+    li      t1, 4096
+    add     t1, a0, t1
+.L_rv_zp_cboz:
+    .word   0x0045200f              /* cbo.zero 0(a0) */
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    bne     a0, t1, .L_rv_zp_cboz
+    ret
+
+.L_rv_zp_scalar:
+    li      t1, 4096
+    add     t1, a0, t1
+.L_rv_zp_sd128:
+    sd      zero,   0(a0)
+    sd      zero,   8(a0)
+    sd      zero,  16(a0)
+    sd      zero,  24(a0)
+    sd      zero,  32(a0)
+    sd      zero,  40(a0)
+    sd      zero,  48(a0)
+    sd      zero,  56(a0)
+    sd      zero,  64(a0)
+    sd      zero,  72(a0)
+    sd      zero,  80(a0)
+    sd      zero,  88(a0)
+    sd      zero,  96(a0)
+    sd      zero, 104(a0)
+    sd      zero, 112(a0)
+    sd      zero, 120(a0)
+    addi    a0, a0, 128
+    bne     a0, t1, .L_rv_zp_sd128
+    ret
+
+.balign 64
+.global arch_copy_page
+arch_copy_page:
+    li      a2, 4096
+    j       memcpy

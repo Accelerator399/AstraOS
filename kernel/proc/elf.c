@@ -137,12 +137,11 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
             uint32_t pflags = pf_to_pte_flags(ph->p_flags);
 
             /*
-             * Demand-page clean non-overlapping read-only PT_LOAD segments directly
-             * through the VMM read-only file page cache instead of eagerly reading
-             * megabytes of unused code/rodata on every execve().
+             * Demand-page clean non-overlapping PT_LOAD segments (both RO code/rodata
+             * and RW data+bss, matching Linux fs/binfmt_elf.c) instead of eagerly reading
+             * and zeroing hundreds of untouched pages on every execve().
              */
-            bool can_demand = (!(ph->p_flags & PF_W) &&
-                               ph->p_filesz == ph->p_memsz &&
+            bool can_demand = (ph->p_filesz <= ph->p_memsz &&
                                ((seg_start & (PAGE_SIZE - 1)) == (ph->p_offset & (PAGE_SIZE - 1))) &&
                                S_ISREG(vn->mode) && vn->ops && vn->ops->read);
             if (can_demand) {
@@ -159,11 +158,19 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
                 }
             }
             if (can_demand) {
-                off_t foff = (off_t)PAGE_ALIGN_DOWN(ph->p_offset);
-                size_t fsz = (size_t)(seg_start - map_start) + (size_t)ph->p_filesz;
-                if (mm_add_vma(mm, map_start, map_end, vprot, VMA_MAP_PRIVATE, vn, foff, fsz) < 0) {
-                    if (ph_buf != ph_stack) kfree(ph_buf);
-                    return -ENOMEM;
+                if (ph->p_filesz == 0) {
+                    if (mm_add_vma(mm, map_start, map_end, vprot,
+                                   VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS, NULL, 0, 0) < 0) {
+                        if (ph_buf != ph_stack) kfree(ph_buf);
+                        return -ENOMEM;
+                    }
+                } else {
+                    off_t foff = (off_t)PAGE_ALIGN_DOWN(ph->p_offset);
+                    size_t fsz = (size_t)(seg_start - map_start) + (size_t)ph->p_filesz;
+                    if (mm_add_vma(mm, map_start, map_end, vprot, VMA_MAP_PRIVATE, vn, foff, fsz) < 0) {
+                        if (ph_buf != ph_stack) kfree(ph_buf);
+                        return -ENOMEM;
+                    }
                 }
                 continue;
             }

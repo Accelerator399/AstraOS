@@ -10,7 +10,7 @@
 #define MAX_WAIT_CHANS 16
 #define KSTACK_SIZE    (40 * 1024) /* 40 KiB kernel stack per task */
 #define NSIG           64
-#define SCHED_DEFAULT_SLICE_NS 12000000ULL /* 12 ms default EEVDF slice */
+#define SCHED_DEFAULT_SLICE_NS 24000000ULL /* 24 ms default EEVDF slice */
 
 typedef enum proc_state {
     PROC_UNUSED = 0,

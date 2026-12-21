@@ -83,6 +83,10 @@ int          copy_to_user(vaddr_t udst, const void *ksrc, size_t len);
 int          copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen);
 int          mm_ensure_user_writable(mm_struct_t *mm, vaddr_t va, size_t len);
 int          mm_ensure_user_readable(mm_struct_t *mm, vaddr_t va, size_t len);
+size_t       mm_loan_pages(mm_struct_t *mm, vaddr_t va, size_t npages,
+                           paddr_t *out_pas, bool *src_modified);
+int          mm_adopt_pages(mm_struct_t *mm, vaddr_t va, size_t npages,
+                            const paddr_t *pas);
 void         shm_cleanup_all(void);
 void         shm_on_mm_clone(mm_struct_t *src, mm_struct_t *dst);
 void         shm_on_mm_destroy(mm_struct_t *mm);

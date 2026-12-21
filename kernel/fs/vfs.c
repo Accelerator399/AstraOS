@@ -97,7 +97,7 @@ void vnode_ref(vnode_t *vn) {
 void vnode_unref(vnode_t *vn) {
     if (!vn) return;
     if (vn->refcount > 0 && --vn->refcount == 0) {
-        if (vnode_is_ext4(vn) || vnode_is_tmpfs(vn)) {
+        if (__builtin_expect(vn->in_dcache, 0)) {
             vfs_dcache_invalidate();
         }
         if (vn->ops && vn->ops->release) {
@@ -808,6 +808,7 @@ static __attribute__((noinline)) int vfs_lookup_path_slow(const char *cwd, const
             de->path_len = (uint16_t)nlen;
             de->mflags   = mnt->flags;
             de->vn       = cur;
+            cur->in_dcache = true;
             memcpy(de->path, norm, nlen + 1);
         }
         if (resolved_path) strcpy(resolved_path, cur_path);
@@ -948,30 +949,55 @@ int vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last
     return vfs_lookup_path_internal(cwd, path, follow_last, false, false, out_vn, resolved_path, NULL);
 }
 
-int vfs_lookup_parent(const char *cwd, const char *path,
-                      vnode_t **out_dir, char *leaf_name, char *resolved_dir) {
+int vfs_lookup_parent_mflags(const char *cwd, const char *path,
+                             vnode_t **out_dir, char *leaf_name,
+                             char *resolved_dir, uint64_t *out_mflags) {
     char norm[MAX_PATH];
     int rc = vfs_normalize_path(cwd, path, norm, sizeof(norm));
     if (rc < 0) return rc;
-    if (strcmp(norm, "/") == 0) return -EISDIR;
+    if (norm[0] == '/' && norm[1] == '\0') return -EISDIR;
 
     char *slash = strrchr(norm, '/');
     if (!slash) return -EINVAL;
     const char *leaf = slash + 1;
     if (!*leaf) return -EINVAL;
-    if (strlen(leaf) > MAX_NAME) return -ENAMETOOLONG;
-    strcpy(leaf_name, leaf);
+    size_t llen = strlen(leaf);
+    if (llen > MAX_NAME) return -ENAMETOOLONG;
+    memcpy(leaf_name, leaf, llen + 1);
 
     if (slash == norm) {
-        return vfs_lookup_path("/", "/", true, out_dir, resolved_dir);
+        return vfs_lookup_path_mflags("/", "/", true, out_dir, resolved_dir, out_mflags);
     }
     *slash = '\0';
-    return vfs_lookup_path("/", norm, true, out_dir, resolved_dir);
+    size_t dlen = (size_t)(slash - norm);
+    proc_t *curp = proc_current();
+    if (__builtin_expect((!curp || curp->fsuid == 0) && dlen < VFS_DCACHE_PATH_MAX, 1)) {
+        uint32_t dhash = vfs_dcache_hash(norm, dlen);
+        vfs_dcache_entry_t *de = &g_dcache[dhash & (VFS_DCACHE_SIZE - 1)];
+        if (de->gen == g_dcache_gen && de->hash == dhash &&
+            de->path_len == (uint16_t)dlen &&
+            memcmp(de->path, norm, dlen) == 0) {
+            vnode_ref(de->vn);
+            if (resolved_dir) {
+                memcpy(resolved_dir, norm, dlen + 1);
+            }
+            if (out_mflags) *out_mflags = de->mflags;
+            *out_dir = de->vn;
+            return 0;
+        }
+    }
+    return vfs_lookup_path_mflags("/", norm, true, out_dir, resolved_dir, out_mflags);
+}
+
+int vfs_lookup_parent(const char *cwd, const char *path,
+                      vnode_t **out_dir, char *leaf_name, char *resolved_dir) {
+    return vfs_lookup_parent_mflags(cwd, path, out_dir, leaf_name, resolved_dir, NULL);
 }
 
 /* ==================== Pipes ==================== */
 
 #define PIPE_BUF_CAP 65536
+#define PIPE_ZC_MAX_PAGES 256U
 
 struct pipe_buf {
     uint8_t *data;
@@ -981,7 +1007,79 @@ struct pipe_buf {
     size_t   count;
     uint32_t readers;
     uint32_t writers;
+    /* CoW page-loan zero-copy queue (always ordered strictly before data[]) */
+    paddr_t *zc_pages;
+    uint32_t zc_cap;
+    uint32_t zc_head;
+    uint32_t zc_tail;
+    uint32_t zc_cnt;
+    uint32_t zc_head_off;
+    uint8_t  zc_dirty_streak;
+    bool     zc_disabled;
 };
+
+static inline size_t pipe_zc_bytes(const pipe_buf_t *p) {
+    if (!p || p->zc_cnt == 0) return 0;
+    return ((size_t)p->zc_cnt << PAGE_SHIFT) - p->zc_head_off;
+}
+
+static inline size_t pipe_total_bytes(const pipe_buf_t *p) {
+    return p ? (p->count + pipe_zc_bytes(p)) : 0;
+}
+
+static void pipe_zc_release_all(pipe_buf_t *p) {
+    if (!p || !p->zc_pages) return;
+    while (p->zc_cnt > 0) {
+        pmm_ref_dec(p->zc_pages[p->zc_head]);
+        p->zc_head = (p->zc_head + 1) & (p->zc_cap - 1);
+        p->zc_cnt--;
+    }
+    p->zc_head = p->zc_tail = p->zc_head_off = 0;
+    kfree(p->zc_pages);
+    p->zc_pages = NULL;
+    p->zc_cap = 0;
+}
+
+static ssize_t pipe_zc_read_copy(pipe_buf_t *p, bool to_user, uint64_t dst_ptr, size_t len, bool peek) {
+    size_t done = 0;
+    uint32_t idx = p->zc_head;
+    uint32_t rem_pg = p->zc_cnt;
+    uint32_t off = p->zc_head_off;
+    while (done < len && rem_pg > 0) {
+        paddr_t pa = p->zc_pages[idx];
+        size_t chunk = MIN(len - done, PAGE_SIZE - off);
+        const uint8_t *src = (const uint8_t *)pa_to_va(pa) + off;
+        if (to_user) {
+            if (copy_to_user(dst_ptr + done, src, chunk) < 0) {
+                if (!peek && done > 0) {
+                    p->zc_head = idx;
+                    p->zc_cnt = rem_pg;
+                    p->zc_head_off = off;
+                }
+                return done > 0 ? (ssize_t)done : -EFAULT;
+            }
+        } else {
+            memcpy((uint8_t *)(uintptr_t)dst_ptr + done, src, chunk);
+        }
+        done += chunk;
+        off += (uint32_t)chunk;
+        if (off >= PAGE_SIZE) {
+            if (!peek) pmm_ref_dec(pa);
+            idx = (idx + 1) & (p->zc_cap - 1);
+            rem_pg--;
+            off = 0;
+        }
+    }
+    if (!peek) {
+        p->zc_head = idx;
+        p->zc_cnt = rem_pg;
+        p->zc_head_off = off;
+        if (p->zc_cnt == 0) {
+            p->zc_head = p->zc_tail = p->zc_head_off = 0;
+        }
+    }
+    return (ssize_t)done;
+}
 
 int pipe_create(file_t **rfile, file_t **wfile, uint32_t flags) {
     pipe_buf_t *p = (pipe_buf_t *)kzalloc(sizeof(pipe_buf_t));
@@ -1020,15 +1118,15 @@ int pipe_create(file_t **rfile, file_t **wfile, uint32_t flags) {
 }
 
 bool pipe_can_read(pipe_buf_t *p) {
-    return !p || p->count > 0 || p->writers == 0;
+    return !p || p->count > 0 || p->zc_cnt > 0 || p->writers == 0;
 }
 
 bool pipe_can_write(pipe_buf_t *p) {
-    return !p || p->count < p->cap || p->readers == 0;
+    return !p || pipe_total_bytes(p) < p->cap || p->readers == 0;
 }
 
 size_t pipe_count(pipe_buf_t *p) {
-    return p ? p->count : 0;
+    return pipe_total_bytes(p);
 }
 
 size_t pipe_get_cap(pipe_buf_t *p) {
@@ -1044,22 +1142,30 @@ int pipe_set_cap(pipe_buf_t *p, size_t req_cap) {
     size_t max_cap = (cur && cur->euid == 0) ? (2U << 20) : (1U << 20);
     if (req_cap > max_cap) return (cur && cur->euid == 0) ? -ENOMEM : -EPERM;
     if (cap > max_cap) cap = max_cap;
-    if (p->count > cap) return -EBUSY;
+    size_t tot = pipe_total_bytes(p);
+    if (tot > cap) return -EBUSY;
     if (cap == p->cap) return (int)cap;
     uint8_t *ndata = (uint8_t *)kmalloc(cap);
     if (!ndata) return -ENOMEM;
+    size_t pos = 0;
+    if (p->zc_cnt > 0) {
+        ssize_t zc = pipe_zc_read_copy(p, false, (uint64_t)(uintptr_t)ndata, pipe_zc_bytes(p), false);
+        if (zc > 0) pos += (size_t)zc;
+    }
     if (p->count > 0) {
         size_t first = MIN(p->count, p->cap - p->head);
-        memcpy(ndata, p->data + p->head, first);
+        memcpy(ndata + pos, p->data + p->head, first);
         if (p->count > first) {
-            memcpy(ndata + first, p->data, p->count - first);
+            memcpy(ndata + pos + first, p->data, p->count - first);
         }
+        pos += p->count;
     }
     kfree(p->data);
     p->data = ndata;
     p->cap  = cap;
     p->head = 0;
-    p->tail = p->count & (cap - 1);
+    p->count = pos;
+    p->tail = pos & (cap - 1);
     sched_wake(p);
     return (int)cap;
 }
@@ -1068,12 +1174,13 @@ uint32_t pipe_poll_mask(file_t *f) {
     if (!f || !f->pipe) return 0x0010U; /* POLLHUP */
     pipe_buf_t *p = f->pipe;
     uint32_t m = 0;
+    size_t tot = pipe_total_bytes(p);
     if (!f->pipe_is_write) {
-        if (p->count > 0) m |= 0x0001U; /* POLLIN */
+        if (tot > 0) m |= 0x0001U; /* POLLIN */
         if (p->writers == 0) m |= 0x0010U; /* POLLHUP */
     } else {
         if (p->readers == 0) m |= 0x0008U | 0x0004U; /* POLLERR | POLLOUT */
-        else if (p->cap - p->count >= PAGE_SIZE || p->count == 0) m |= 0x0004U; /* POLLOUT */
+        else if ((p->cap > tot && p->cap - tot >= PAGE_SIZE) || tot == 0) m |= 0x0004U; /* POLLOUT */
     }
     return m;
 }
@@ -1083,29 +1190,37 @@ static ssize_t pipe_read(file_t *f, void *buf, size_t len) {
     if (!p) return -EBADF;
     if (len == 0) return 0;
 
-    while (p->count == 0) {
+    while (p->count == 0 && p->zc_cnt == 0) {
         if (p->writers == 0) return 0; /* EOF */
         if (f->flags & O_NONBLOCK) return -EAGAIN;
         if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
         sched_sleep(p, 0);
     }
 
-    size_t n = MIN(len, p->count);
     uint8_t *dst = (uint8_t *)buf;
-    size_t first = MIN(n, p->cap - p->head);
-    memcpy(dst, p->data + p->head, first);
-    if (n > first) {
-        memcpy(dst + first, p->data, n - first);
+    size_t total = 0;
+    if (p->zc_cnt > 0) {
+        ssize_t zc = pipe_zc_read_copy(p, false, (uint64_t)(uintptr_t)dst, len, false);
+        if (zc > 0) total += (size_t)zc;
     }
-    p->count -= n;
-    if (p->count == 0) {
-        p->head = 0;
-        p->tail = 0;
-    } else {
-        p->head = (p->head + n) & (p->cap - 1);
+    if (total < len && p->zc_cnt == 0 && p->count > 0) {
+        size_t n = MIN(len - total, p->count);
+        size_t first = MIN(n, p->cap - p->head);
+        memcpy(dst + total, p->data + p->head, first);
+        if (n > first) {
+            memcpy(dst + total + first, p->data, n - first);
+        }
+        p->count -= n;
+        if (p->count == 0) {
+            p->head = 0;
+            p->tail = 0;
+        } else {
+            p->head = (p->head + n) & (p->cap - 1);
+        }
+        total += n;
     }
     sched_wake(p);
-    return (ssize_t)n;
+    return (ssize_t)total;
 }
 
 ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
@@ -1113,29 +1228,67 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
     pipe_buf_t *p = f->pipe;
     if (len == 0) return 0;
 
-    while (p->count == 0) {
+    while (p->count == 0 && p->zc_cnt == 0) {
         if (p->writers == 0) return 0; /* EOF */
         if (f->flags & O_NONBLOCK) return -EAGAIN;
         if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
         sched_sleep(p, 0);
     }
 
-    size_t n = MIN(len, p->count);
-    size_t first = MIN(n, p->cap - p->head);
-    if (copy_to_user(ubuf, p->data + p->head, first) < 0) return -EFAULT;
-    if (n > first) {
-        if (copy_to_user(ubuf + first, p->data, n - first) < 0) return -EFAULT;
+    size_t total = 0;
+    if (p->zc_cnt > 0) {
+        proc_t *cur = proc_current();
+        if (cur && cur->mm && p->zc_head_off == 0 &&
+            (ubuf & (PAGE_SIZE - 1)) == 0 && len >= PAGE_SIZE) {
+            while (p->zc_cnt > 0 && (len - total) >= PAGE_SIZE) {
+                uint32_t want_pg = (uint32_t)((len - total) >> PAGE_SHIFT);
+                uint32_t avail_pg = MIN(want_pg, p->zc_cnt);
+                uint32_t contig = MIN(avail_pg, p->zc_cap - p->zc_head);
+                if (mm_adopt_pages(cur->mm, ubuf + total, contig, &p->zc_pages[p->zc_head]) != 0) {
+                    break;
+                }
+                p->zc_head = (p->zc_head + contig) & (p->zc_cap - 1);
+                p->zc_cnt -= contig;
+                total += (size_t)contig << PAGE_SHIFT;
+                if (p->zc_cnt == 0) {
+                    p->zc_head = p->zc_tail = p->zc_head_off = 0;
+                }
+            }
+        }
+        if (total < len && p->zc_cnt > 0) {
+            ssize_t zc = pipe_zc_read_copy(p, true, ubuf + total, len - total, false);
+            if (zc < 0) {
+                if (total > 0) { sched_wake(p); return (ssize_t)total; }
+                return zc;
+            }
+            total += (size_t)zc;
+        }
     }
 
-    p->count -= n;
-    if (p->count == 0) {
-        p->head = 0;
-        p->tail = 0;
-    } else {
-        p->head = (p->head + n) & (p->cap - 1);
+    if (total < len && p->zc_cnt == 0 && p->count > 0) {
+        size_t n = MIN(len - total, p->count);
+        size_t first = MIN(n, p->cap - p->head);
+        if (copy_to_user(ubuf + total, p->data + p->head, first) < 0) {
+            if (total > 0) { sched_wake(p); return (ssize_t)total; }
+            return -EFAULT;
+        }
+        if (n > first) {
+            if (copy_to_user(ubuf + total + first, p->data, n - first) < 0) {
+                if (total > 0) { sched_wake(p); return (ssize_t)total; }
+                return -EFAULT;
+            }
+        }
+        p->count -= n;
+        if (p->count == 0) {
+            p->head = 0;
+            p->tail = 0;
+        } else {
+            p->head = (p->head + n) & (p->cap - 1);
+        }
+        total += n;
     }
     sched_wake(p);
-    return (ssize_t)n;
+    return (ssize_t)total;
 }
 
 ssize_t pipe_peek(file_t *f, void *buf, size_t len) {
@@ -1143,21 +1296,29 @@ ssize_t pipe_peek(file_t *f, void *buf, size_t len) {
     pipe_buf_t *p = f->pipe;
     if (len == 0) return 0;
 
-    while (p->count == 0) {
+    while (p->count == 0 && p->zc_cnt == 0) {
         if (p->writers == 0) return 0; /* EOF */
         if (f->flags & O_NONBLOCK) return -EAGAIN;
         if (proc_has_deliverable_signal(g_current)) return -ERESTARTSYS;
         sched_sleep(p, 0);
     }
 
-    size_t n = MIN(len, p->count);
     uint8_t *dst = (uint8_t *)buf;
-    size_t first = MIN(n, p->cap - p->head);
-    memcpy(dst, p->data + p->head, first);
-    if (n > first) {
-        memcpy(dst + first, p->data, n - first);
+    size_t total = 0;
+    if (p->zc_cnt > 0) {
+        ssize_t zc = pipe_zc_read_copy(p, false, (uint64_t)(uintptr_t)dst, len, true);
+        if (zc > 0) total += (size_t)zc;
     }
-    return (ssize_t)n;
+    if (total < len && p->count > 0) {
+        size_t n = MIN(len - total, p->count);
+        size_t first = MIN(n, p->cap - p->head);
+        memcpy(dst + total, p->data + p->head, first);
+        if (n > first) {
+            memcpy(dst + total + first, p->data, n - first);
+        }
+        total += n;
+    }
+    return (ssize_t)total;
 }
 
 static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
@@ -1173,7 +1334,8 @@ static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
             if (g_current) proc_send_signal(g_current, SIGPIPE);
             return -EPIPE;
         }
-        if (p->count >= p->cap) {
+        size_t tot = pipe_total_bytes(p);
+        if (tot >= p->cap) {
             if (f->flags & O_NONBLOCK) {
                 return written > 0 ? (ssize_t)written : -EAGAIN;
             }
@@ -1186,7 +1348,7 @@ static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
             p->head = 0;
             p->tail = 0;
         }
-        size_t space = p->cap - p->count;
+        size_t space = p->cap - tot;
         size_t chunk = MIN(len - written, space);
         size_t first = MIN(chunk, p->cap - p->tail);
         memcpy(p->data + p->tail, src + written, first);
@@ -1216,7 +1378,8 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
             if (g_current) proc_send_signal(g_current, SIGPIPE);
             return -EPIPE;
         }
-        if (p->count >= p->cap) {
+        size_t tot = pipe_total_bytes(p);
+        if (tot >= p->cap) {
             if (f->flags & O_NONBLOCK) {
                 return written > 0 ? (ssize_t)written : -EAGAIN;
             }
@@ -1225,12 +1388,45 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
             sched_sleep(p, 0);
             continue;
         }
+        size_t space = p->cap - tot;
+        size_t rem = len - written;
+        /* CoW page-loan zero-copy path for page-aligned bulk writes when ring tail is empty */
+        if (!p->zc_disabled && p->count == 0 &&
+            ((ubuf + written) & (PAGE_SIZE - 1)) == 0 &&
+            rem >= 2 * PAGE_SIZE && space >= 2 * PAGE_SIZE) {
+            if (!p->zc_pages) {
+                p->zc_pages = (paddr_t *)kmalloc(PIPE_ZC_MAX_PAGES * sizeof(paddr_t));
+                if (p->zc_pages) p->zc_cap = PIPE_ZC_MAX_PAGES;
+            }
+            if (p->zc_pages && p->zc_cnt < p->zc_cap) {
+                uint32_t max_pg = (uint32_t)(MIN(rem, space) >> PAGE_SHIFT);
+                uint32_t free_pg = p->zc_cap - p->zc_cnt;
+                uint32_t want_pg = MIN(max_pg, free_pg);
+                uint32_t contig = MIN(want_pg, p->zc_cap - p->zc_tail);
+                if (contig > 0) {
+                    bool src_mod = false;
+                    size_t loaned = mm_loan_pages(cur->mm, ubuf + written, contig,
+                                                  &p->zc_pages[p->zc_tail], &src_mod);
+                    if (loaned == contig) {
+                        if (src_mod) {
+                            if (++p->zc_dirty_streak >= 4) p->zc_disabled = true;
+                        } else {
+                            p->zc_dirty_streak = 0;
+                        }
+                        p->zc_tail = (p->zc_tail + contig) & (p->zc_cap - 1);
+                        p->zc_cnt += contig;
+                        written += (size_t)contig << PAGE_SHIFT;
+                        sched_wake(p);
+                        continue;
+                    }
+                }
+            }
+        }
         if (p->count == 0) {
             p->head = 0;
             p->tail = 0;
         }
-        size_t space = p->cap - p->count;
-        size_t chunk = MIN(len - written, space);
+        size_t chunk = MIN(rem, space);
         size_t first = MIN(chunk, p->cap - p->tail);
         if (copy_from_user(p->data + p->tail, ubuf + written, first) < 0) {
             return written > 0 ? (ssize_t)written : -EFAULT;
@@ -1258,6 +1454,7 @@ static void pipe_close(file_t *f) {
     }
     sched_wake(p);
     if (p->readers == 0 && p->writers == 0) {
+        pipe_zc_release_all(p);
         kfree(p->data);
         kfree(p);
     }
