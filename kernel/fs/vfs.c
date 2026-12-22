@@ -953,6 +953,44 @@ int vfs_lookup_path_noexpire(const char *cwd, const char *path, bool follow_last
 int vfs_lookup_parent_mflags(const char *cwd, const char *path,
                              vnode_t **out_dir, char *leaf_name,
                              char *resolved_dir, uint64_t *out_mflags) {
+    /* Fast path: simple single-component relative path in a normalized cwd */
+    if (path && path[0] != '\0' && path[0] != '/' && cwd && cwd[0] == '/') {
+        size_t plen = 0;
+        bool simple = true;
+        while (path[plen]) {
+            if (path[plen] == '/') { simple = false; break; }
+            if (++plen > MAX_NAME) return -ENAMETOOLONG;
+        }
+        if (simple && !(plen == 1 && path[0] == '.') &&
+            !(plen == 2 && path[0] == '.' && path[1] == '.')) {
+            memcpy(leaf_name, path, plen + 1);
+            size_t dlen = strlen(cwd);
+            if (dlen > 1 && cwd[dlen - 1] == '/') {
+                /* Fall through to normal path if cwd has trailing slash */
+            } else if (dlen == 1) {
+                return vfs_lookup_path_mflags("/", "/", true, out_dir, resolved_dir, out_mflags);
+            } else {
+                proc_t *curp = proc_current();
+                if (__builtin_expect((!curp || curp->fsuid == 0) && dlen < VFS_DCACHE_PATH_MAX, 1)) {
+                    uint32_t dhash = vfs_dcache_hash(cwd, dlen);
+                    vfs_dcache_entry_t *de = &g_dcache[dhash & (VFS_DCACHE_SIZE - 1)];
+                    if (de->gen == g_dcache_gen && de->hash == dhash &&
+                        de->path_len == (uint16_t)dlen &&
+                        memcmp(de->path, cwd, dlen) == 0) {
+                        vnode_ref(de->vn);
+                        if (resolved_dir) {
+                            memcpy(resolved_dir, cwd, dlen + 1);
+                        }
+                        if (out_mflags) *out_mflags = de->mflags;
+                        *out_dir = de->vn;
+                        return 0;
+                    }
+                }
+                return vfs_lookup_path_mflags("/", cwd, true, out_dir, resolved_dir, out_mflags);
+            }
+        }
+    }
+
     char norm[MAX_PATH];
     int rc = vfs_normalize_path(cwd, path, norm, sizeof(norm));
     if (rc < 0) return rc;

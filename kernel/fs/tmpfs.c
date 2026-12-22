@@ -463,8 +463,8 @@ ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
         size_t chunk = MIN(len - done, PAGE_SIZE - in_pg);
 
         paddr_t pa = tmpfs_get_page(tn, pgoff, false);
-        if (!pa && in_pg == 0 && chunk == PAGE_SIZE) {
-            /* Full-page overwrite into a hole: skip pre-zeroing and reuse spare page on all-zero writes */
+        if (!pa && in_pg == 0) {
+            /* Write into a hole starting at page offset 0: skip pre-zeroing and reuse spare page on all-zero writes */
             if (!spare_pa) {
                 spare_pa = pmm_alloc_page();
                 if (!spare_pa) {
@@ -473,11 +473,14 @@ ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
                 }
             }
             uint8_t *dst = (uint8_t *)pa_to_va(spare_pa);
-            if (copy_from_user(dst, ubuf + done, PAGE_SIZE) < 0) {
+            if (copy_from_user(dst, ubuf + done, chunk) < 0) {
                 err = -EFAULT;
                 break;
             }
-            if (!buf_is_all_zero(dst, PAGE_SIZE)) {
+            if (!buf_is_all_zero(dst, chunk)) {
+                if (chunk < PAGE_SIZE) {
+                    memset(dst + chunk, 0, PAGE_SIZE - chunk);
+                }
                 int arc = tmpfs_attach_page(tn, pgoff, spare_pa);
                 if (arc < 0) {
                     err = arc;
@@ -485,7 +488,7 @@ ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
                 }
                 spare_pa = 0;
             }
-            done += PAGE_SIZE;
+            done += chunk;
             continue;
         }
         bool newly_alloc = false;

@@ -2247,7 +2247,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         char leaf[MAX_NAME + 1];
         char pdir[MAX_PATH];
         uint64_t pmflags = 0;
-        rc = vfs_lookup_parent_mflags(base, path, &parent, leaf, pdir, &pmflags);
+        rc = vfs_lookup_parent_mflags(base, path, &parent, leaf,
+                                      (flags & AT_REMOVEDIR) ? pdir : NULL, &pmflags);
         if (rc < 0) return rc;
         if (!S_ISDIR(parent->mode)) { vnode_unref(parent); return -ENOTDIR; }
         if (flags & AT_REMOVEDIR) {
