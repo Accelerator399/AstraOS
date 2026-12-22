@@ -285,6 +285,7 @@ void    sched_sleep_until(void *chan, uint64_t deadline_ns);
 void    sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns);
 void    sched_stop(void);
 void    sched_wake(void *chan);
+void    sched_wake_one(void *chan);
 void    sched_wake_n(void *chan, int max_wake);
 int     sched_futex_wake(void *chan, int max_wake);
 int     sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req);

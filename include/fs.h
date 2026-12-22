@@ -388,6 +388,8 @@ uint32_t    pipe_poll_mask(file_t *f);
 ssize_t     pipe_peek(file_t *f, void *buf, size_t len);
 ssize_t     pipe_read_user(file_t *f, vaddr_t ubuf, size_t len);
 ssize_t     pipe_write_user(file_t *f, vaddr_t ubuf, size_t len);
+ssize_t     pipe_read_fast(struct proc *cur, file_t *f, vaddr_t ubuf, size_t len);
+ssize_t     pipe_write_fast(struct proc *cur, file_t *f, vaddr_t ubuf, size_t len);
 
 /* Epoll / EventFD / TimerFD / SignalFD / Mount API helpers */
 void        epoll_free(kepoll_t *ep);

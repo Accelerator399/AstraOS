@@ -690,7 +690,10 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         t->sched_policy   = (int)pol;
         t->sched_flags    = attr.sched_flags;
         t->sched_priority = (int)attr.sched_priority;
-        if (pol == 0 || pol == 3 || pol == 5) t->nice = attr.sched_nice;
+        if (pol == 0 || pol == 3 || pol == 5) {
+            t->nice = attr.sched_nice;
+            t->weight = 0;
+        }
         t->sched_runtime  = attr.sched_runtime;
         t->sched_deadline = attr.sched_deadline;
         t->sched_period   = attr.sched_period ? attr.sched_period : attr.sched_deadline;
@@ -768,6 +771,7 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
                 continue;
             }
             t->nice = prio;
+            t->weight = 0;
             sched_sync_proc(t);
             if (err == -ESRCH) err = 0;
         }

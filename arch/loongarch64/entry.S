@@ -220,7 +220,7 @@ _la_fast_c:
 
     li.w    $t2, 2
     bne     $t0, $t2, _la_fast_c_go
-    /* Tag 2: fd0-vnode-only syscalls; bail cheaply if fd is non-vnode (pipe/socket/etc.) */
+    /* Tag 2: fd0 vnode/pipe syscalls; bail cheaply if fd is socket/epoll/etc. */
     li.w    $t2, 512                /* MAX_FD */
     bgeu    $a0, $t2, _la_fast_bail
     ld.d    $t2, $t1, 64            /* cur->fdt */
@@ -229,8 +229,9 @@ _la_fast_c:
     add.d   $t2, $t2, $t1
     ld.d    $t2, $t2, 0             /* fdt->entries[$a0].file */
     beqz    $t2, _la_fast_bail
-    ld.wu   $t2, $t2, 0             /* file->type == FILE_TYPE_VNODE (0) */
-    bnez    $t2, _la_fast_bail
+    ld.wu   $t2, $t2, 0             /* file->type: FILE_TYPE_VNODE (0) or FILE_TYPE_PIPE (1) */
+    li.w    $t1, 2
+    bgeu    $t2, $t1, _la_fast_bail
 
 _la_fast_c_go:
     addi.d  $sp, $sp, -144          /* total 176B below kernel_sp; orig $t0..$t2 @ 144..160 */
@@ -875,6 +876,10 @@ arch_uaccess_copy:
     b       .L_uac_tail
 
 .L_uac_small:
+    li.d    $t3, 4
+    beq     $a2, $t3, .L_uac_4
+    li.d    $t3, 1
+    beq     $a2, $t3, .L_uac_1
     or      $t2, $a0, $a1
     andi    $t2, $t2, 7
     bnez    $t2, .L_uac_tail
@@ -887,6 +892,24 @@ arch_uaccess_copy:
     addi.d  $a0, $a0, 8
     addi.d  $a2, $a2, -8
     bgeu    $a2, $t3, .L_uac_small_8
+    b       .L_uac_tail
+
+.L_uac_1:
+    ld.bu   $t4, $a1, 0
+    st.b    $t4, $a0, 0
+    st.d    $zero, $t8, 0
+    move    $a0, $zero
+    jr      $ra
+
+.L_uac_4:
+    or      $t2, $a0, $a1
+    andi    $t2, $t2, 3
+    bnez    $t2, .L_uac_tail_loop
+    ld.w    $t4, $a1, 0
+    st.w    $t4, $a0, 0
+    st.d    $zero, $t8, 0
+    move    $a0, $zero
+    jr      $ra
 
 .L_uac_tail:
     beqz    $a2, .L_uac_ok

@@ -1303,6 +1303,9 @@ static void pipe_zc_release_all(pipe_buf_t *p) {
 }
 
 static ssize_t pipe_zc_read_copy(pipe_buf_t *p, bool to_user, uint64_t dst_ptr, size_t len, bool peek) {
+    if (to_user && (dst_ptr < PAGE_SIZE || dst_ptr >= USER_VA_MAX || len > USER_VA_MAX - dst_ptr)) {
+        return -EFAULT;
+    }
     size_t done = 0;
     uint32_t idx = p->zc_head;
     uint32_t rem_pg = p->zc_cnt;
@@ -1312,7 +1315,7 @@ static ssize_t pipe_zc_read_copy(pipe_buf_t *p, bool to_user, uint64_t dst_ptr, 
         size_t chunk = MIN(len - done, PAGE_SIZE - off);
         const uint8_t *src = (const uint8_t *)pa_to_va(pa) + off;
         if (to_user) {
-            if (copy_to_user(dst_ptr + done, src, chunk) < 0) {
+            if (arch_uaccess_copy((void *)(dst_ptr + done), src, chunk) < 0) {
                 if (!peek && done > 0) {
                     p->zc_head = idx;
                     p->zc_cnt = rem_pg;
@@ -1520,7 +1523,7 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         if (total < len && p->zc_cnt > 0) {
             ssize_t zc = pipe_zc_read_copy(p, true, ubuf + total, len - total, false);
             if (zc < 0) {
-                if (total > 0) { sched_wake(p); return (ssize_t)total; }
+                if (total > 0) { sched_wake_one(p); return (ssize_t)total; }
                 return zc;
             }
             total += (size_t)zc;
@@ -1531,12 +1534,12 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         size_t n = MIN(len - total, p->count);
         size_t first = MIN(n, p->cap - p->head);
         if (copy_to_user(ubuf + total, p->data + p->head, first) < 0) {
-            if (total > 0) { sched_wake(p); return (ssize_t)total; }
+            if (total > 0) { sched_wake_one(p); return (ssize_t)total; }
             return -EFAULT;
         }
         if (n > first) {
             if (copy_to_user(ubuf + total + first, p->data, n - first) < 0) {
-                if (total > 0) { sched_wake(p); return (ssize_t)total; }
+                if (total > 0) { sched_wake_one(p); return (ssize_t)total; }
                 return -EFAULT;
             }
         }
@@ -1549,8 +1552,87 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         }
         total += n;
     }
-    sched_wake(p);
+    sched_wake_one(p);
     return (ssize_t)total;
+}
+
+ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
+    pipe_buf_t *p = f->pipe;
+    if (__builtin_expect(!p || f->pipe_is_write, 0)) return -EBADF;
+    if (ubuf < PAGE_SIZE || len > USER_VA_MAX - ubuf) return -EFAULT;
+
+    if (p->count == 0 && p->zc_cnt == 0) {
+        if (p->writers == 0) return 0;
+        if (f->flags & O_NONBLOCK) return -EAGAIN;
+        bool was_fpu_owner = arch_fpu_is_owner(cur);
+        while (p->count == 0 && p->zc_cnt == 0) {
+            if (p->writers == 0) {
+                if (__builtin_expect(was_fpu_owner && !arch_fpu_is_owner(cur), 0)) {
+                    return FAST_SYSCALL_FALLBACK;
+                }
+                return 0;
+            }
+            sched_sleep(p, 0);
+            if (__builtin_expect(cur->sig_pending != 0 || cur->tracer_pid != 0 ||
+                                 cur->has_saved_sigmask || cur->syscall_restart ||
+                                 cur->need_resched || g_rt_timer_earliest_ns != 0 ||
+                                 (was_fpu_owner && !arch_fpu_is_owner(cur)), 0)) {
+                return FAST_SYSCALL_FALLBACK;
+            }
+        }
+    }
+
+    if (__builtin_expect(p->zc_cnt > 0, 0)) {
+        if (p->zc_head_off != 0 || (ubuf & (PAGE_SIZE - 1)) != 0 || len < PAGE_SIZE) {
+            ssize_t zc = pipe_zc_read_copy(p, true, ubuf, len, false);
+            if (zc < 0) return zc;
+            size_t total = (size_t)zc;
+            if (total < len && p->zc_cnt == 0 && p->count > 0) {
+                size_t n = MIN(len - total, p->count);
+                size_t first = MIN(n, p->cap - p->head);
+                if (arch_uaccess_copy((void *)(ubuf + total), p->data + p->head, first) < 0) {
+                    sched_wake_one(p);
+                    return (ssize_t)total;
+                }
+                if (n > first &&
+                    arch_uaccess_copy((void *)(ubuf + total + first), p->data, n - first) < 0) {
+                    sched_wake_one(p);
+                    return (ssize_t)total;
+                }
+                p->count -= n;
+                if (p->count == 0) {
+                    p->head = 0;
+                    p->tail = 0;
+                } else {
+                    p->head = (p->head + n) & (p->cap - 1);
+                }
+                total += n;
+            }
+            sched_wake_one(p);
+            return (ssize_t)total;
+        }
+        return FAST_SYSCALL_FALLBACK;
+    }
+
+    size_t n = MIN(len, p->count);
+    size_t first = MIN(n, p->cap - p->head);
+    if (__builtin_expect(arch_uaccess_copy((void *)ubuf, p->data + p->head, first) < 0, 0)) {
+        return -EFAULT;
+    }
+    if (__builtin_expect(n > first, 0)) {
+        if (arch_uaccess_copy((void *)(ubuf + first), p->data, n - first) < 0) {
+            return -EFAULT;
+        }
+    }
+    p->count -= n;
+    if (p->count == 0) {
+        p->head = 0;
+        p->tail = 0;
+    } else {
+        p->head = (p->head + n) & (p->cap - 1);
+    }
+    sched_wake_one(p);
+    return (ssize_t)n;
 }
 
 ssize_t pipe_peek(file_t *f, void *buf, size_t len) {
@@ -1678,7 +1760,7 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
                         p->zc_tail = (p->zc_tail + contig) & (p->zc_cap - 1);
                         p->zc_cnt += contig;
                         written += (size_t)contig << PAGE_SHIFT;
-                        sched_wake(p);
+                        sched_wake_one(p);
                         continue;
                     }
                 }
@@ -1701,9 +1783,64 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
         p->tail = (p->tail + chunk) & (p->cap - 1);
         p->count += chunk;
         written += chunk;
-        sched_wake(p);
+        sched_wake_one(p);
     }
     return (ssize_t)written;
+}
+
+ssize_t pipe_write_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
+    pipe_buf_t *p = f->pipe;
+    if (__builtin_expect(!p || !f->pipe_is_write, 0)) return -EBADF;
+    if (__builtin_expect(p->readers == 0, 0)) return FAST_SYSCALL_FALLBACK;
+    if (ubuf < PAGE_SIZE || len > USER_VA_MAX - ubuf) return -EFAULT;
+
+    if (__builtin_expect(p->zc_cnt == 0 && len <= p->cap - p->count, 1)) {
+        if (__builtin_expect(!p->zc_disabled && p->count == 0 && len >= 2 * PAGE_SIZE &&
+                             (ubuf & (PAGE_SIZE - 1)) == 0 && (len & (PAGE_SIZE - 1)) == 0, 0)) {
+            if (!p->zc_pages) {
+                p->zc_pages = (paddr_t *)kmalloc(PIPE_ZC_MAX_PAGES * sizeof(paddr_t));
+                if (p->zc_pages) p->zc_cap = PIPE_ZC_MAX_PAGES;
+            }
+            if (p->zc_pages) {
+                uint32_t want_pg = (uint32_t)(len >> PAGE_SHIFT);
+                if (want_pg <= p->zc_cap && p->zc_tail + want_pg <= p->zc_cap) {
+                    bool src_mod = false;
+                    size_t loaned = mm_loan_pages(cur->mm, ubuf, want_pg,
+                                                  &p->zc_pages[p->zc_tail], &src_mod);
+                    if (loaned == want_pg) {
+                        if (src_mod) {
+                            if (++p->zc_dirty_streak >= 4) p->zc_disabled = true;
+                        } else {
+                            p->zc_dirty_streak = 0;
+                        }
+                        p->zc_tail = (p->zc_tail + want_pg) & (p->zc_cap - 1);
+                        p->zc_cnt += want_pg;
+                        sched_wake_one(p);
+                        return (ssize_t)len;
+                    }
+                }
+            }
+            return FAST_SYSCALL_FALLBACK;
+        }
+        if (p->count == 0) {
+            p->head = 0;
+            p->tail = 0;
+        }
+        size_t first = MIN(len, p->cap - p->tail);
+        if (__builtin_expect(arch_uaccess_copy(p->data + p->tail, (const void *)ubuf, first) < 0, 0)) {
+            return -EFAULT;
+        }
+        if (__builtin_expect(len > first, 0)) {
+            if (arch_uaccess_copy(p->data, (const void *)(ubuf + first), len - first) < 0) {
+                return -EFAULT;
+            }
+        }
+        p->tail = (p->tail + len) & (p->cap - 1);
+        p->count += len;
+        sched_wake_one(p);
+        return (ssize_t)len;
+    }
+    return FAST_SYSCALL_FALLBACK;
 }
 
 static void pipe_close(file_t *f) {

@@ -186,6 +186,7 @@ void     arch_context_switch(context_t *old_ctx, context_t *new_ctx);
 void     arch_fpu_save(uint64_t state[34]);
 void     arch_fpu_restore(const uint64_t state[34]);
 void     arch_fpu_activate(struct proc *p);
+bool     arch_fpu_is_owner(struct proc *p);
 void     arch_fpu_flush(struct proc *p);
 void     arch_fpu_drop(struct proc *p);
 void     arch_fpu_reset(void);

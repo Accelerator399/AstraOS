@@ -858,6 +858,10 @@ void arch_fpu_activate(struct proc *p) {
     }
 }
 
+bool arch_fpu_is_owner(struct proc *p) {
+    return p != NULL && g_fpu_owner == p;
+}
+
 void arch_fpu_flush(struct proc *p) {
     if (p && g_fpu_owner == p) {
         arch_fpu_save(p->fpu_state);
@@ -907,6 +911,7 @@ _Static_assert(sizeof(fd_entry_t) == 16, "fd_entry_t size");
 _Static_assert(offsetof(fd_entry_t, file) == 0, "fd_entry_t.file offset");
 _Static_assert(offsetof(file_t, type) == 0, "file_t.type offset");
 _Static_assert(FILE_TYPE_VNODE == 0, "FILE_TYPE_VNODE == 0");
+_Static_assert(FILE_TYPE_PIPE == 1, "FILE_TYPE_PIPE == 1");
 _Static_assert(MAX_FD == 512, "MAX_FD == 512");
 
 void la_trap_handler(trapframe_t *tf) {

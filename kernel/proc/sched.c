@@ -96,6 +96,19 @@ static inline void chan_list_append(int idx, void *chan) {
 
 static void sched_rearm_timer(uint64_t now_ns, bool force);
 
+static uint32_t nice_to_weight(int nice) {
+    if (nice < -20) nice = -20;
+    if (nice > 19)  nice = 19;
+    /* Approximate Linux prio_to_weight curve (~1.25^(-nice) * 1024) */
+    uint64_t w = NICE0_WEIGHT;
+    if (nice < 0) {
+        for (int i = 0; i < -nice; i++) w = (w * 5) / 4;
+    } else if (nice > 0) {
+        for (int i = 0; i < nice; i++) w = (w * 4) / 5;
+    }
+    return (uint32_t)(w < 15 ? 15 : w);
+}
+
 uint64_t proc_itimer_now_ns(const proc_t *p, int which, uint64_t wall_now) {
     if (which == 0 || !p) return wall_now;
     uint64_t t = p->utime_ns + p->stime_ns;
@@ -109,6 +122,9 @@ void sched_sync_proc(proc_t *p) {
     if (!p) return;
     int idx = (int)(p - g_procs);
     if (idx < 0 || idx >= MAX_PROCS) return;
+    if (__builtin_expect(p->weight == 0, 0)) {
+        p->weight = nice_to_weight(p->nice);
+    }
     int w = idx >> 6;
     uint64_t bit = 1ULL << (idx & 63);
     uint32_t wbit = 1U << w;
@@ -276,19 +292,6 @@ static inline uint32_t effective_weight(const proc_t *p) {
     return w;
 }
 
-static uint32_t nice_to_weight(int nice) {
-    if (nice < -20) nice = -20;
-    if (nice > 19)  nice = 19;
-    /* Approximate Linux prio_to_weight curve (~1.25^(-nice) * 1024) */
-    uint64_t w = NICE0_WEIGHT;
-    if (nice < 0) {
-        for (int i = 0; i < -nice; i++) w = (w * 5) / 4;
-    } else if (nice > 0) {
-        for (int i = 0; i < nice; i++) w = (w * 4) / 5;
-    }
-    return (uint32_t)(w < 15 ? 15 : w);
-}
-
 void sched_init(void) {
     g_min_vruntime = 0;
     g_rr_cursor = 0;
@@ -375,7 +378,7 @@ void sched_enqueue(proc_t *p) {
     if (!p) return;
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
-    p->weight = nice_to_weight(p->nice);
+    if (__builtin_expect(p->weight == 0, 0)) p->weight = nice_to_weight(p->nice);
     if (p->slice_ns == 0) p->slice_ns = DEFAULT_SLICE_NS;
     uint64_t now = 0;
     if (g_current && g_current != p && g_current->state == PROC_RUNNING &&
@@ -1009,6 +1012,81 @@ static void sched_sleep_impl(void *chan, uint64_t val, bool is_deadline) {
     bool was_irq = arch_irq_enabled();
     arch_disable_irq();
     uint64_t now = arch_time_ns();
+    if (__builtin_expect(val == 0 && chan != NULL &&
+                         p->state == PROC_RUNNING &&
+                         p->sched_priority == 0 &&
+                         p->sleep_until_ns == 0 &&
+                         p->wait_chan_cnt == 0 &&
+                         (p->itimer_expire_ns[0] | p->itimer_expire_ns[1] | p->itimer_expire_ns[2]) == 0 &&
+                         g_rt_runnable_cnt == 0 &&
+                         g_runnable_cnt == 1U &&
+                         g_rt_timer_earliest_ns == 0 &&
+                         g_next_timer_ns > now, 1)) {
+        int pidx = (int)(p - g_procs);
+        int w0 = astra_ctz64((uint64_t)g_sm_runnable);
+        int b0 = astra_ctz64(g_bm_runnable[w0]);
+        int nidx = (w0 << 6) + b0;
+        proc_t *next = &g_procs[nidx];
+        if (__builtin_expect(next != p &&
+                             g_tracked_extra_cnt[pidx] == 0 &&
+                             next->state == PROC_RUNNABLE &&
+                             next->sched_priority == 0 &&
+                             next->sleep_until_ns == 0 &&
+                             next->wait_chan_cnt == 0 &&
+                             (next->itimer_expire_ns[0] | next->itimer_expire_ns[1] | next->itimer_expire_ns[2]) == 0, 1)) {
+            uint64_t delta = (now > p->last_run_ns) ? (now - p->last_run_ns) : 0;
+            p->last_run_ns = now;
+            p->stime_ns += delta;
+            if (__builtin_expect(p->weight == 0, 0)) p->weight = nice_to_weight(p->nice);
+            uint32_t ew = effective_weight(p);
+            p->vruntime += scale_vtime(delta, ew);
+            p->io_boost = false;
+            uint64_t pslice = p->slice_ns ? p->slice_ns : DEFAULT_SLICE_NS;
+            p->vdeadline = p->vruntime + scale_vtime(pslice, ew);
+
+            p->wait_chan = chan;
+            p->sleep_seq = ++g_sleep_seq;
+            p->sleep_timed_out = false;
+            p->state = PROC_SLEEPING;
+            if (__builtin_expect(g_tracked_chan[pidx] != NULL, 0)) {
+                chan_list_remove(pidx, g_tracked_chan[pidx]);
+            }
+            chan_list_append(pidx, chan);
+            g_tracked_chan[pidx] = chan;
+            pid_t old_grp = g_tracked_grp[pidx];
+            if (old_grp > 0) {
+                uint32_t gh = (uint32_t)old_grp & (GRP_HASH_SIZE - 1U);
+                if (g_grp_cnt[gh] > 0) {
+                    g_grp_cnt[gh]--;
+                    if (g_grp_cnt[gh] == 0 && g_active_groups > 0) g_active_groups--;
+                }
+                g_tracked_grp[pidx] = 0;
+            }
+
+            g_bm_runnable[w0] &= ~(1ULL << b0);
+            if (g_bm_runnable[w0] == 0) g_sm_runnable &= ~(1U << w0);
+            g_runnable_cnt = 0;
+            if (next->vruntime > g_min_vruntime) g_min_vruntime = next->vruntime;
+            g_stats.sched_eevdf_picks++;
+
+            g_current = next;
+            next->state = PROC_RUNNING;
+            if (next->vdeadline <= next->vruntime) {
+                update_vdeadline(next);
+            }
+            next->last_run_ns = now;
+            next->need_resched = false;
+            g_stats.sched_switches++;
+
+            if (next->mm && next->mm->pgtbl_pa != arch_pgtbl_current()) {
+                arch_pgtbl_switch(next->mm->pgtbl_pa);
+            }
+            arch_fpu_activate(next);
+            arch_context_switch(&p->ctx, &next->ctx);
+            if (was_irq) arch_enable_irq();
+            return;
+        }
+    }
     uint64_t deadline = is_deadline ? val : (val ? (now + val) : 0);
     if (is_deadline && deadline != 0 && now >= deadline) {
         p->sleep_timed_out = true;
@@ -1187,6 +1265,80 @@ void sched_wake_n(void *chan, int max_wake) {
         }
     }
     if (was_irq) arch_enable_irq();
+}
+
+void sched_wake_one(void *chan) {
+    if (!chan) return;
+    bool was_irq = arch_irq_enabled();
+    arch_disable_irq();
+    uint32_t h = chan_hash(chan);
+    if (g_chan_waiters[h] == 0) {
+        if (was_irq) arch_enable_irq();
+        return;
+    }
+    if (__builtin_expect(g_sm_multi_wait == 0, 1)) {
+        int16_t cur = g_chan_head[h];
+        while (cur >= 0) {
+            proc_t *p = &g_procs[cur];
+            if (__builtin_expect(p->state == PROC_SLEEPING && p->wait_chan == chan, 1)) {
+                if (__builtin_expect(p->sched_priority == 0 &&
+                                     p->sleep_until_ns == 0 &&
+                                     p->wait_chan_cnt == 0 &&
+                                     (p->itimer_expire_ns[0] | p->itimer_expire_ns[1] | p->itimer_expire_ns[2]) == 0 &&
+                                     g_rt_runnable_cnt == 0, 1)) {
+                    int idx = cur;
+                    chan_list_remove(idx, chan);
+                    g_tracked_chan[idx] = NULL;
+                    p->wait_chan = NULL;
+                    p->io_boost = true;
+                    g_stats.sched_io_boosts++;
+
+                    if (__builtin_expect(p->weight == 0, 0)) p->weight = nice_to_weight(p->nice);
+                    if (__builtin_expect(p->slice_ns == 0, 0)) p->slice_ns = DEFAULT_SLICE_NS;
+                    if (p->vruntime < g_min_vruntime) p->vruntime = g_min_vruntime;
+
+                    p->state = PROC_RUNNABLE;
+                    int w = idx >> 6;
+                    g_bm_runnable[w] |= (1ULL << (idx & 63));
+                    g_sm_runnable |= (1U << w);
+                    g_runnable_cnt++;
+
+                    pid_t grp = p->sched_group;
+                    if (grp > 0 && g_tracked_grp[idx] != grp) {
+                        uint32_t gh = (uint32_t)grp & (GRP_HASH_SIZE - 1U);
+                        if (g_grp_cnt[gh] == 0) g_active_groups++;
+                        g_grp_cnt[gh]++;
+                        g_tracked_grp[idx] = grp;
+                    }
+                    uint32_t ew = effective_weight(p);
+                    p->vdeadline = p->vruntime + scale_vtime(BOOST_SLICE_NS, ew);
+
+                    if (__builtin_expect(g_current != NULL && g_current != p &&
+                                         g_next_timer_ns > g_current->last_run_ns + 1020000ULL, 0)) {
+                        uint64_t now = arch_time_ns();
+                        if (g_next_timer_ns > now + 1020000ULL) {
+                            sched_rearm_timer(now, false);
+                        }
+                    }
+                    if (was_irq) arch_enable_irq();
+                    return;
+                }
+                p->wait_chan = NULL;
+                p->wait_chan_cnt = 0;
+                p->sleep_until_ns = 0;
+                p->io_boost = true;
+                g_stats.sched_io_boosts++;
+                sched_enqueue(p);
+                if (was_irq) arch_enable_irq();
+                return;
+            }
+            cur = g_chan_next[cur];
+        }
+        if (was_irq) arch_enable_irq();
+        return;
+    }
+    if (was_irq) arch_enable_irq();
+    sched_wake_n(chan, 0);
 }
 
 void sched_wake(void *chan) {

@@ -5536,6 +5536,8 @@ int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
             }
             if (file_is_tmpfs_fast(f)) return file_tmpfs_read_user(f, a1, len);
             if (file_is_ext4_fast(f)) return file_ext4_read_user(f, a1, len);
+        } else if (f->type == FILE_TYPE_PIPE) {
+            return pipe_read_fast(p, f, a1, len);
         }
         return FAST_SYSCALL_FALLBACK;
     }
@@ -5557,6 +5559,8 @@ int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
             }
             if (file_is_tmpfs_fast(f)) return file_tmpfs_write_user(f, a1, len);
             if (file_is_ext4_fast(f)) return file_ext4_write_user(f, a1, len);
+        } else if (f->type == FILE_TYPE_PIPE) {
+            return pipe_write_fast(p, f, a1, len);
         }
         return FAST_SYSCALL_FALLBACK;
     }

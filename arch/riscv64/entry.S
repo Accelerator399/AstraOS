@@ -174,7 +174,7 @@ _rv_fast_c:
 
     li      t2, 2
     bne     t0, t2, _rv_fast_c_go
-    /* Tag 2: fd0-vnode-only syscalls; bail cheaply if fd is non-vnode (pipe/socket/etc.) */
+    /* Tag 2: fd0 vnode/pipe syscalls; bail cheaply if fd is socket/epoll/etc. */
     li      t2, 512                 /* MAX_FD */
     bgeu    a0, t2, _rv_fast_bail
     ld      t2, 64(t1)              /* cur->fdt */
@@ -183,8 +183,9 @@ _rv_fast_c:
     add     t2, t2, t1
     ld      t2, 0(t2)               /* fdt->entries[a0].file */
     beqz    t2, _rv_fast_bail
-    lwu     t2, 0(t2)               /* file->type == FILE_TYPE_VNODE (0) */
-    bnez    t2, _rv_fast_bail
+    lwu     t2, 0(t2)               /* file->type: FILE_TYPE_VNODE (0) or FILE_TYPE_PIPE (1) */
+    li      t1, 2
+    bgeu    t2, t1, _rv_fast_bail
 
 _rv_fast_c_go:
     addi    sp, sp, -128            /* total 160B below kernel_sp; orig t0..t2 @ 128..144 */
@@ -631,6 +632,81 @@ arch_uaccess_copy:
     bnez    t2, .L_uac_unaligned
 
     /* Both dst and src are 8-byte aligned */
+    andi    t3, a2, -256
+    beqz    t3, .L_uac_aligned_128_chk
+    add     t5, a0, t3
+    andi    a2, a2, 255
+.L_uac_aligned_256:
+    ld      t4,   0(a1)
+    sd      t4,   0(a0)
+    ld      t4,   8(a1)
+    sd      t4,   8(a0)
+    ld      t4,  16(a1)
+    sd      t4,  16(a0)
+    ld      t4,  24(a1)
+    sd      t4,  24(a0)
+    ld      t4,  32(a1)
+    sd      t4,  32(a0)
+    ld      t4,  40(a1)
+    sd      t4,  40(a0)
+    ld      t4,  48(a1)
+    sd      t4,  48(a0)
+    ld      t4,  56(a1)
+    sd      t4,  56(a0)
+    ld      t4,  64(a1)
+    sd      t4,  64(a0)
+    ld      t4,  72(a1)
+    sd      t4,  72(a0)
+    ld      t4,  80(a1)
+    sd      t4,  80(a0)
+    ld      t4,  88(a1)
+    sd      t4,  88(a0)
+    ld      t4,  96(a1)
+    sd      t4,  96(a0)
+    ld      t4, 104(a1)
+    sd      t4, 104(a0)
+    ld      t4, 112(a1)
+    sd      t4, 112(a0)
+    ld      t4, 120(a1)
+    sd      t4, 120(a0)
+    ld      t4, 128(a1)
+    sd      t4, 128(a0)
+    ld      t4, 136(a1)
+    sd      t4, 136(a0)
+    ld      t4, 144(a1)
+    sd      t4, 144(a0)
+    ld      t4, 152(a1)
+    sd      t4, 152(a0)
+    ld      t4, 160(a1)
+    sd      t4, 160(a0)
+    ld      t4, 168(a1)
+    sd      t4, 168(a0)
+    ld      t4, 176(a1)
+    sd      t4, 176(a0)
+    ld      t4, 184(a1)
+    sd      t4, 184(a0)
+    ld      t4, 192(a1)
+    sd      t4, 192(a0)
+    ld      t4, 200(a1)
+    sd      t4, 200(a0)
+    ld      t4, 208(a1)
+    sd      t4, 208(a0)
+    ld      t4, 216(a1)
+    sd      t4, 216(a0)
+    ld      t4, 224(a1)
+    sd      t4, 224(a0)
+    ld      t4, 232(a1)
+    sd      t4, 232(a0)
+    ld      t4, 240(a1)
+    sd      t4, 240(a0)
+    ld      t4, 248(a1)
+    sd      t4, 248(a0)
+    addi    a1, a1, 256
+    addi    a0, a0, 256
+    bne     a0, t5, .L_uac_aligned_256
+    beqz    a2, .L_uac_ok
+
+.L_uac_aligned_128_chk:
     andi    t3, a2, -128
     beqz    t3, .L_uac_aligned_8
     add     t5, a0, t3
@@ -747,6 +823,10 @@ arch_uaccess_copy:
     j       .L_uac_tail
 
 .L_uac_small:
+    li      t3, 4
+    beq     a2, t3, .L_uac_4
+    li      t3, 1
+    beq     a2, t3, .L_uac_1
     or      t2, a0, a1
     andi    t2, t2, 7
     bnez    t2, .L_uac_tail
@@ -759,6 +839,24 @@ arch_uaccess_copy:
     addi    a0, a0, 8
     addi    a2, a2, -8
     bgeu    a2, t3, .L_uac_small_8
+    j       .L_uac_tail
+
+.L_uac_1:
+    lbu     t4, 0(a1)
+    sb      t4, 0(a0)
+    sd      zero, 0(t1)
+    li      a0, 0
+    ret
+
+.L_uac_4:
+    or      t2, a0, a1
+    andi    t2, t2, 3
+    bnez    t2, .L_uac_tail_loop
+    lw      t4, 0(a1)
+    sw      t4, 0(a0)
+    sd      zero, 0(t1)
+    li      a0, 0
+    ret
 
 .L_uac_tail:
     beqz    a2, .L_uac_ok
