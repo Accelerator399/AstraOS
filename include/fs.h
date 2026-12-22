@@ -437,6 +437,7 @@ int         tmpfs_open_or_create(vnode_t *dir, const char *name, size_t nlen,
                                  mode_t mode, bool excl, bool *created_out, vnode_t **out);
 int         tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen);
 paddr_t     tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc);
+size_t      tmpfs_get_backing_pages_batch(vnode_t *vn, uint64_t pgoff, size_t max_n, paddr_t *out);
 vnode_t    *runtimefs_create_locale_root(void);
 vnode_t    *runtimefs_create_etc_root(void);
 vnode_t    *runtimefs_create_bin_root(const char *busybox_path);

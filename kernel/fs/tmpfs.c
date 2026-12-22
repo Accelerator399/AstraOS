@@ -1031,3 +1031,40 @@ paddr_t tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc) {
     }
     return tmpfs_get_page(tn, pgoff, alloc);
 }
+
+size_t tmpfs_get_backing_pages_batch(vnode_t *vn, uint64_t pgoff, size_t max_n, paddr_t *out) {
+    if (!vn || vn->ops != &tmpfs_ops || !vn->fs_data || max_n == 0) return 0;
+    tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
+    if (!tn->uses_pages) return 0;
+    uint64_t size_pgs = ((uint64_t)vn->size + PAGE_SIZE - 1ULL) >> PAGE_SHIFT;
+    if (pgoff >= size_pgs) return 0;
+    uint64_t avail = size_pgs - pgoff;
+    if (avail < max_n) max_n = (size_t)avail;
+
+    size_t got = 0;
+    while (got < max_n && pgoff < TMPFS_DIRECT_PAGES) {
+        paddr_t pa = tn->direct_pages[pgoff];
+        if (!pa) return got;
+        out[got++] = pa;
+        pgoff++;
+    }
+    if (got >= max_n || !tn->l1) return got;
+
+    while (got < max_n && pgoff < TMPFS_MAX_PAGES) {
+        uint32_t i1 = (uint32_t)(pgoff >> 16);
+        paddr_t **l2 = tn->l1[i1];
+        if (!l2) break;
+        uint32_t i2 = (uint32_t)((pgoff >> 8) & 0xFFU);
+        paddr_t *l3 = l2[i2];
+        if (!l3) break;
+        uint32_t i3 = (uint32_t)(pgoff & 0xFFU);
+        while (got < max_n && i3 < TMPFS_L3_ENTRIES) {
+            paddr_t pa = l3[i3];
+            if (!pa) return got;
+            out[got++] = pa;
+            i3++;
+            pgoff++;
+        }
+    }
+    return got;
+}

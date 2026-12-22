@@ -9,8 +9,12 @@ astra_stats_t g_stats;
 const uint8_t g_fast_syscall_tbl[296] = {
     [SYS_read]           = 2,
     [SYS_write]          = 2,
+    [SYS_readv]          = 2,
+    [SYS_writev]         = 2,
     [SYS_pread64]        = 2,
     [SYS_pwrite64]       = 2,
+    [SYS_preadv]         = 2,
+    [SYS_pwritev]        = 2,
     [SYS_lseek]          = 2,
     [SYS_fstat]          = 2,
     [SYS_fstatat]        = 1,
@@ -135,6 +139,8 @@ void syscall_dispatch(trapframe_t *tf) {
         break;
     case SYS_read:
     case SYS_write:
+    case SYS_readv:
+    case SYS_writev:
     case SYS_fstat:
     case SYS_fstatat:
     case SYS_statx:
@@ -144,6 +150,8 @@ void syscall_dispatch(trapframe_t *tf) {
     case SYS_lseek:
     case SYS_pread64:
     case SYS_pwrite64:
+    case SYS_preadv:
+    case SYS_pwritev:
     case SYS_pselect6:
     case SYS_ppoll:
     case SYS_ioctl:

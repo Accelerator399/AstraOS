@@ -1236,17 +1236,28 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
         size_t extra = 128;
         if (extra > l0_rem) extra = l0_rem;
         if (extra > vma_rem) extra = vma_rem;
-        /* Resident fault-ahead for tmpfs MAP_SHARED */
-        for (size_t k = 1; k <= extra; k++) {
-            if (arch_pte_is_valid(pte[k])) break;
-            off_t foff_k = foff + (off_t)(k << PAGE_SHIFT);
-            if (foff_k < 0 || foff_k >= vma->vn->size) break;
-            paddr_t pa_k = tmpfs_get_backing_page(vma->vn, (uint64_t)foff_k >> PAGE_SHIFT, false);
-            if (!pa_k) break;
-            pmm_ref_inc(pa_k);
-            if (want_exec) pmm_mark_exec(pa_k);
-            pte[k] = arch_make_pte(pa_k, flags);
-            filled = k;
+        if (extra > 0 && foff >= 0) {
+            /* Bound by contiguous unmapped PTEs first so batch lookup stays exact */
+            size_t run = 0;
+            while (run < extra && !arch_pte_is_valid(pte[run + 1])) run++;
+            if (run > 0) {
+                paddr_t pas[128];
+                size_t got = tmpfs_get_backing_pages_batch(
+                    vma->vn, ((uint64_t)foff >> PAGE_SHIFT) + 1ULL, run, pas);
+                if (want_exec) {
+                    for (size_t k = 0; k < got; k++) {
+                        pmm_ref_inc(pas[k]);
+                        pmm_mark_exec(pas[k]);
+                        pte[k + 1] = arch_make_pte(pas[k], flags);
+                    }
+                } else {
+                    for (size_t k = 0; k < got; k++) {
+                        pmm_ref_inc(pas[k]);
+                        pte[k + 1] = arch_make_pte(pas[k], flags);
+                    }
+                }
+                filled = got;
+            }
         }
     } else if (seq_1 && used_ro_cache && vma->vn) {
         size_t extra = 128;

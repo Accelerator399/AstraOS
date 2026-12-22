@@ -5362,6 +5362,59 @@ static __attribute__((noinline)) int64_t fast_sys_pselect6(proc_t *p, int nfds, 
     return ready;
 }
 
+static __attribute__((noinline)) int64_t fast_sys_iov(proc_t *p, uint64_t nr, uint64_t a0,
+                                                      uint64_t a1, uint64_t a2, uint64_t a3) {
+    bool is_pos = (nr == SYS_preadv || nr == SYS_pwritev);
+    bool is_rd  = (nr == SYS_readv || nr == SYS_preadv);
+    file_t *f = fd_get(p->fdt, (int)(int32_t)a0);
+    if (!f || (is_pos && (f->flags & O_PATH)) ||
+        (is_rd ? !file_can_read_mode(f) : !file_can_write_mode(f))) {
+        return -EBADF;
+    }
+    bool is_tmpfs = file_is_tmpfs_fast(f);
+    bool is_ext4  = !is_tmpfs && file_is_ext4_fast(f);
+    if (!is_tmpfs && !is_ext4) return FAST_SYSCALL_FALLBACK;
+    off_t off = is_pos ? (off_t)a3 : 0;
+    if (is_pos && off < 0) return -EINVAL;
+    int iovcnt = (int)(int32_t)a2;
+    if (iovcnt == 0) return 0;
+    if (iovcnt < 0 || iovcnt > 8) return FAST_SYSCALL_FALLBACK;
+    struct iovec iovs[8];
+    if (copy_from_user(iovs, a1, (size_t)iovcnt * sizeof(struct iovec)) < 0) return -EFAULT;
+    uint64_t sum = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        size_t ilen = iovs[i].iov_len;
+        if ((ssize_t)ilen < 0 || sum + ilen < sum || sum + ilen > 0x7FFFFFFFFFFFFFFFULL) {
+            return -EINVAL;
+        }
+        sum += ilen;
+    }
+    if (sum == 0) return 0;
+    ssize_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        size_t rem = iovs[i].iov_len;
+        vaddr_t uptr = iovs[i].iov_base;
+        if (rem == 0) continue;
+        if (uptr == 0 || uptr >= USER_VA_MAX) return total > 0 ? total : -EFAULT;
+        ssize_t r;
+        if (is_pos) {
+            r = is_tmpfs
+                ? (is_rd ? tmpfs_read_user(f->vn, uptr, rem, off + total)
+                         : tmpfs_write_user(f->vn, uptr, rem, off + total))
+                : (is_rd ? ext4_read_user(f->vn, uptr, rem, off + total)
+                         : ext4_write_user(f->vn, uptr, rem, off + total));
+        } else {
+            r = is_tmpfs
+                ? (is_rd ? file_tmpfs_read_user(f, uptr, rem) : file_tmpfs_write_user(f, uptr, rem))
+                : (is_rd ? file_ext4_read_user(f, uptr, rem) : file_ext4_write_user(f, uptr, rem));
+        }
+        if (r < 0) return total > 0 ? total : r;
+        total += r;
+        if ((size_t)r < rem) break;
+    }
+    return total;
+}
+
 int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
                            uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     (void)a5;
@@ -5411,6 +5464,11 @@ int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
         }
         return FAST_SYSCALL_FALLBACK;
     }
+    case SYS_readv:
+    case SYS_writev:
+    case SYS_preadv:
+    case SYS_pwritev:
+        return fast_sys_iov(p, nr, a0, a1, a2, a3);
     case SYS_pread64:
     case SYS_pwrite64: {
         file_t *f = fd_get(p->fdt, (int)a0);
