@@ -328,9 +328,30 @@ static void proc_reap(proc_t *p) {
     }
     if (p->mm)  { mm_unref(p->mm); p->mm = NULL; }
     if (p->fdt) { fd_table_unref(p->fdt); p->fdt = NULL; }
+    if (p->cwd_vn) { vnode_t *cv = p->cwd_vn; p->cwd_vn = NULL; p->cwd_cache_gen = 0; vnode_unref(cv); }
     if (p->kstack) {
         kstack_free_pa(va_to_pa(p->kstack));
         p->kstack = NULL;
+    }
+}
+
+void proc_invalidate_cwd_caches(void) {
+    uint64_t sm = g_proc_used_sm;
+    while (sm) {
+        int w = astra_ctz64(sm);
+        sm &= sm - 1;
+        uint64_t m = g_proc_used_bm[w];
+        while (m) {
+            int b = astra_ctz64(m);
+            m &= m - 1;
+            proc_t *p = &g_procs[(w << 6) + b];
+            if (p->cwd_vn) {
+                vnode_t *cv = p->cwd_vn;
+                p->cwd_vn = NULL;
+                p->cwd_cache_gen = 0;
+                vnode_unref(cv);
+            }
+        }
     }
 }
 
@@ -347,7 +368,9 @@ static void attach_stdio(fd_table_t *fdt) {
         strcpy(f->path, "/dev/console");
         fdt->entries[fd].file = f;
         fdt->entries[fd].fd_flags = 0;
+        fdt_vnode_mask_set(fdt, fd, f);
         if (fd >= fdt->max_fd) fdt->max_fd = fd + 1;
+        if (fd == fdt->first_free_fd) fdt->first_free_fd = fd + 1;
     }
     vnode_unref(con);
 }
@@ -722,13 +745,9 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     }
     child->vruntime = parent->vruntime;
     child->io_boost = true;
-    if (!is_vfork && !(flags & CLONE_THREAD)) {
-        /* Child runs first on fork() via io_boost shorter slice without inflating parent->vruntime */
-        parent->io_boost = false;
-        parent->need_resched = true;
-    } else if (!is_vfork && (flags & CLONE_THREAD) && sched_runnable_count() >= 24U) {
-        /* Throttle unjoined thread-creation bursts so spawned threads run, exit, and recycle
-         * kernel stacks/VMAs instead of piling up hundreds of live tasks. */
+    if (!is_vfork) {
+        /* Child runs first on both fork() and thread clone() so short-lived workers exit
+         * and recycle kstacks/VMAs immediately without piling up live tasks. */
         parent->io_boost = false;
         parent->need_resched = true;
     }
@@ -1024,6 +1043,7 @@ void proc_exit(int exit_status, bool group_exit) {
 
     /* Release resources early to reclaim memory before parent wait4 */
     arch_fpu_drop(p);
+    if (p->cwd_vn) { vnode_t *cv = p->cwd_vn; p->cwd_vn = NULL; p->cwd_cache_gen = 0; vnode_unref(cv); }
     if (p->fdt) { fd_table_unref(p->fdt); p->fdt = NULL; }
     mm_struct_t *mm = p->mm;
     p->mm = NULL;
@@ -1862,20 +1882,20 @@ recheck:
         }
         vaddr_t usp = ALIGN_DOWN(stack_top - sizeof(sig_frame_t) - 16, 16);
         sig_frame_t sf;
-#if defined(ARCH_RISCV64)
-        memset(&sf, 0, offsetof(sig_frame_t, uc.mc_fstate));
-#else
-        memset(&sf, 0, sizeof(sf));
-#endif
+        memset(&sf, 0, offsetof(sig_frame_t, uc.mc_gregs));
         sf.info.si_signo = sig;
         sf.info.si_errno = 0;
         sf.info.si_code  = scode;
         if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) && scode > 0) {
             sf.info.si_addr = saddr;
         } else {
-            proc_t *sp = (spid > 0) ? proc_find(spid) : NULL;
+            uint32_t suid = p->uid;
+            if (spid > 0 && spid != p->pid) {
+                proc_t *sp = proc_find(spid);
+                if (sp) suid = sp->uid;
+            }
             sf.info.si_pid   = spid;
-            sf.info.si_uid   = sp ? sp->uid : p->uid;
+            sf.info.si_uid   = suid;
             sf.info.si_value = saddr;
         }
         sf.uc.uc_stack_sp    = p->sas_ss_sp;
@@ -1888,7 +1908,7 @@ recheck:
 #if defined(ARCH_RISCV64)
         sf.saved_status = tf->sstatus;
         sf.uc.mc_gregs[0] = tf->sepc;
-        for (int r = 1; r < 32; r++) sf.uc.mc_gregs[r] = tf->regs[r];
+        memcpy(&sf.uc.mc_gregs[1], &tf->regs[1], 31 * sizeof(uint64_t));
         if (copy_to_user(usp, &sf, offsetof(sig_frame_t, uc.mc_fstate)) < 0 ||
             copy_to_user(usp + offsetof(sig_frame_t, magic), &sf.magic, 16) < 0) {
             int code = SIGSEGV | ((p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
@@ -1896,9 +1916,11 @@ recheck:
             return;
         }
 #elif defined(ARCH_LOONGARCH64)
+        sf.uc.mc_flags = 0;
+        sf.uc._mc_pad = 0;
         sf.saved_status = tf->prmd;
         sf.uc.mc_pc = tf->era;
-        for (int r = 0; r < 32; r++) sf.uc.mc_gregs[r] = tf->regs[r];
+        memcpy(sf.uc.mc_gregs, tf->regs, 32 * sizeof(uint64_t));
         if (copy_to_user(usp, &sf, sizeof(sf)) < 0) {
             int code = SIGSEGV | ((p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
             proc_exit(code, true);
@@ -1942,54 +1964,51 @@ int64_t proc_sigreturn(trapframe_t *tf) {
     proc_t *p = g_current;
     if (!p || !p->mm) return -EINVAL;
     vaddr_t usp = tf_get_sp(tf);
-    uint64_t saved_status = 0;
-#if defined(ARCH_RISCV64)
     uint64_t tail[2];
     if (copy_from_user(tail, usp + offsetof(sig_frame_t, magic), sizeof(tail)) < 0 ||
         tail[0] != SIGFRAME_MAGIC) {
         return -EFAULT;
     }
-    saved_status = tail[1];
-    linux_ucontext_t uc;
-    if (copy_from_user(&uc, usp + offsetof(sig_frame_t, uc),
-                       offsetof(linux_ucontext_t, mc_fstate)) < 0) {
-        return -EFAULT;
-    }
-#elif defined(ARCH_LOONGARCH64)
+    uint64_t saved_status = tail[1];
     struct {
-        linux_ucontext_t uc;
-        uint64_t         magic;
-        uint64_t         saved_status;
-    } ret_buf;
-    if (copy_from_user(&ret_buf, usp + offsetof(sig_frame_t, uc), sizeof(ret_buf)) < 0 ||
-        ret_buf.magic != SIGFRAME_MAGIC) {
+        uint64_t uc_stack_sp;
+        int32_t  uc_stack_flags;
+        uint32_t _stack_pad;
+        uint64_t uc_stack_size;
+        uint64_t uc_sigmask0;
+    } hdr;
+    if (copy_from_user(&hdr, usp + offsetof(sig_frame_t, uc.uc_stack_sp), sizeof(hdr)) < 0) {
         return -EFAULT;
     }
-    linux_ucontext_t *ucp = &ret_buf.uc;
-    saved_status = ret_buf.saved_status;
-    #define uc (*ucp)
-#endif
-    p->sig_mask = uc.uc_sigmask[0] & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-    if (uc.uc_stack_flags & SS_DISABLE) {
+    p->sig_mask = hdr.uc_sigmask0 & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+    if (hdr.uc_stack_flags & SS_DISABLE) {
         p->sas_ss_sp    = 0;
         p->sas_ss_size  = 0;
         p->sas_ss_flags = SS_DISABLE;
-    } else if (uc.uc_stack_size >= MINSIGSTKSZ) {
-        p->sas_ss_sp    = uc.uc_stack_sp;
-        p->sas_ss_size  = uc.uc_stack_size;
-        p->sas_ss_flags = (int)((uint32_t)uc.uc_stack_flags & SS_AUTODISARM);
+    } else if (hdr.uc_stack_size >= MINSIGSTKSZ) {
+        p->sas_ss_sp    = hdr.uc_stack_sp;
+        p->sas_ss_size  = hdr.uc_stack_size;
+        p->sas_ss_flags = (int)((uint32_t)hdr.uc_stack_flags & SS_AUTODISARM);
     }
-    /* Restore full mcontext so handler/unwinder modifications to PC & GPRs take effect */
-    tf->regs[0] = 0;
+    /* Restore full mcontext directly into trapframe (skips 120B unused sigmask + extra copy) */
 #if defined(ARCH_RISCV64)
+    uint64_t new_pc = 0;
+    if (copy_from_user(&new_pc, usp + offsetof(sig_frame_t, uc.mc_gregs[0]), sizeof(uint64_t)) < 0 ||
+        copy_from_user(&tf->regs[1], usp + offsetof(sig_frame_t, uc.mc_gregs[1]), 31 * sizeof(uint64_t)) < 0) {
+        return -EFAULT;
+    }
+    tf->regs[0] = 0;
     tf->sstatus = (saved_status & ~((1ULL << 8) | (1ULL << 1))) | (1ULL << 5) | (1ULL << 18);
-    tf->sepc = uc.mc_gregs[0];
-    for (int r = 1; r < 32; r++) tf->regs[r] = uc.mc_gregs[r];
+    tf->sepc = new_pc;
 #elif defined(ARCH_LOONGARCH64)
+    uint64_t new_pc = 0;
+    if (copy_from_user(&new_pc, usp + offsetof(sig_frame_t, uc.mc_pc), sizeof(uint64_t)) < 0 ||
+        copy_from_user(&tf->regs[1], usp + offsetof(sig_frame_t, uc.mc_gregs[1]), 31 * sizeof(uint64_t)) < 0) {
+        return -EFAULT;
+    }
+    tf->regs[0] = 0;
     tf->prmd = (saved_status & ~0x7ULL) | 0x7ULL;
-    tf->era = uc.mc_pc;
-    for (int r = 1; r < 32; r++) tf->regs[r] = uc.mc_gregs[r];
-    #undef uc
+    tf->era = new_pc;
 #endif
     arch_fpu_activate(p);
     return (int64_t)tf_get_ret(tf);

@@ -219,16 +219,11 @@ static int load_elf_segments(mm_struct_t *mm, vnode_t *vn, vaddr_t load_bias,
                     /* Add contiguous unrecorded sub-range */
                     vaddr_t run_end = va + PAGE_SIZE;
                     while (run_end < map_end && !mm_find_vma(mm, run_end)) run_end += PAGE_SIZE;
-                    vma_t *nv = (vma_t *)kzalloc(sizeof(vma_t));
-                    if (!nv) { if (ph_buf != ph_stack) kfree(ph_buf); return -ENOMEM; }
-                    nv->start = va;
-                    nv->end   = run_end;
-                    nv->prot  = vprot;
-                    nv->flags = VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS;
-                    vma_t **pp = &mm->vmas;
-                    while (*pp && (*pp)->start < va) pp = &(*pp)->next;
-                    nv->next = *pp;
-                    *pp = nv;
+                    if (mm_add_vma_no_overlap(mm, va, run_end, vprot,
+                                              VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS, NULL, 0, 0) < 0) {
+                        if (ph_buf != ph_stack) kfree(ph_buf);
+                        return -ENOMEM;
+                    }
                     va = run_end - PAGE_SIZE;
                 } else {
                     vma_t *ex = mm_find_vma(mm, va);

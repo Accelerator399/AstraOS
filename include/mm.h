@@ -48,12 +48,17 @@ typedef struct vma {
     struct vnode *vn;         /* Backing vnode (NULL for anonymous) */
     off_t        file_off;    /* Offset into backing vnode */
     size_t       file_size;   /* Bytes valid in file from file_off (0 = full VMA) */
+    struct vma  *prev;
     struct vma  *next;
 } vma_t;
 
 typedef struct mm_struct {
     paddr_t  pgtbl_pa;
     vma_t   *vmas;
+    vma_t   *vmas_tail;
+    vma_t   *vma_cache;
+    vma_t   *mmap_hint_vma;
+    size_t   total_mapped;
     vaddr_t  brk_start;
     vaddr_t  brk_cur;
     vaddr_t  mmap_cursor;
@@ -68,10 +73,15 @@ void         mm_destroy(mm_struct_t *mm);
 void         mm_ref(mm_struct_t *mm);
 void         mm_unref(mm_struct_t *mm);
 
+vma_t       *vma_alloc(void);
+void         vma_free(vma_t *v);
 vma_t       *mm_find_vma(mm_struct_t *mm, vaddr_t va);
 int          mm_add_vma(mm_struct_t *mm, vaddr_t start, vaddr_t end,
                         uint32_t prot, uint32_t flags,
                         struct vnode *vn, off_t file_off, size_t file_size);
+int          mm_add_vma_no_overlap(mm_struct_t *mm, vaddr_t start, vaddr_t end,
+                                   uint32_t prot, uint32_t flags,
+                                   struct vnode *vn, off_t file_off, size_t file_size);
 int          mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end);
 int          mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot);
 vaddr_t      mm_find_free_area(mm_struct_t *mm, size_t len, vaddr_t hint);
@@ -81,6 +91,7 @@ int          mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is
 int          copy_from_user(void *kdst, vaddr_t usrc, size_t len);
 int          copy_to_user(vaddr_t udst, const void *ksrc, size_t len);
 int          copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen);
+int          uaccess_is_zero(vaddr_t usrc, size_t len);
 int          mm_ensure_user_writable(mm_struct_t *mm, vaddr_t va, size_t len);
 int          mm_ensure_user_readable(mm_struct_t *mm, vaddr_t va, size_t len);
 size_t       mm_loan_pages(mm_struct_t *mm, vaddr_t va, size_t npages,

@@ -197,6 +197,7 @@ extern volatile uintptr_t g_uaccess_fixup_pc;
 void     arch_user_access_begin(void);
 void     arch_user_access_end(void);
 int      arch_uaccess_copy(void *dst, const void *src, size_t len);
+int      arch_uaccess_is_zero(const void *src, size_t len);
 ssize_t  arch_uaccess_strncpy(char *kdst, const char *usrc, size_t limit);
 void     arch_zero_page(void *kva);
 void     arch_copy_page(void *dst, const void *src);

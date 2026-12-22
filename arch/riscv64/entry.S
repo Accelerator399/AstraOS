@@ -141,9 +141,176 @@ _from_user:
     beqz    t0, _rv_fast_hit
     addi    t0, a7, -178
     beqz    t0, _rv_fast_hit
+    li      t0, 296
+    bgeu    a7, t0, _rv_to_save_tf
+    la      t0, g_fast_syscall_tbl
+    add     t0, t0, a7
+    lbu     t0, 0(t0)
+    bnez    t0, _rv_fast_c
+_rv_to_save_tf:
     ld      t0, 0(sp)
     addi    sp, sp, 32
     j       _save_tf
+
+_rv_fast_c:
+    sd      t1, 8(sp)
+    sd      t2, 16(sp)
+    /* Preserve fast-syscall tag (1 or 2) in t0 across checks */
+    csrr    t1, scause
+    addi    t1, t1, -8              /* scause == 8 (U-mode ecall, !irq) */
+    bnez    t1, _rv_fast_bail
+    la      t1, g_rt_timer_earliest_ns
+    ld      t1, 0(t1)
+    bnez    t1, _rv_fast_bail
+    la      t1, g_current
+    ld      t1, 0(t1)
+    beqz    t1, _rv_fast_bail
+    lwu     t2, 12(t1)              /* tracer_pid */
+    bnez    t2, _rv_fast_bail
+    ld      t2, 16(t1)              /* sig_pending */
+    bnez    t2, _rv_fast_bail
+    lwu     t2, 24(t1)              /* has_saved_sigmask | syscall_restart | need_resched | _hot_pad */
+    bnez    t2, _rv_fast_bail
+
+    li      t2, 2
+    bne     t0, t2, _rv_fast_c_go
+    /* Tag 2: fd0-vnode-only syscalls; bail cheaply if fd is non-vnode (pipe/socket/etc.) */
+    li      t2, 512                 /* MAX_FD */
+    bgeu    a0, t2, _rv_fast_bail
+    ld      t2, 64(t1)              /* cur->fdt */
+    beqz    t2, _rv_fast_bail
+    slli    t1, a0, 4               /* sizeof(fd_entry_t) == 16 */
+    add     t2, t2, t1
+    ld      t2, 0(t2)               /* fdt->entries[a0].file */
+    beqz    t2, _rv_fast_bail
+    lwu     t2, 0(t2)               /* file->type == FILE_TYPE_VNODE (0) */
+    bnez    t2, _rv_fast_bail
+
+_rv_fast_c_go:
+    addi    sp, sp, -128            /* total 160B below kernel_sp; orig t0..t2 @ 128..144 */
+    sd      ra,   0(sp)
+    sd      a0,   8(sp)
+    sd      a1,  16(sp)
+    sd      a2,  24(sp)
+    sd      a3,  32(sp)
+    sd      a4,  40(sp)
+    sd      a5,  48(sp)
+    sd      a6,  56(sp)
+    sd      a7,  64(sp)
+    sd      t3,  72(sp)
+    sd      t4,  80(sp)
+    sd      t5,  88(sp)
+    sd      t6,  96(sp)
+    csrr    t0, sepc
+    sd      t0, 104(sp)
+    csrr    t0, sstatus
+    sd      t0, 112(sp)
+    /* Zero sscratch before entering C so nested page faults run as kernel traps */
+    csrrw   t0, sscratch, zero
+    sd      t0, 152(sp)             /* user_sp */
+
+    call    fast_syscall_dispatch
+
+    li      t0, -4
+    srli    t0, t0, 1               /* FAST_SYSCALL_FALLBACK = 0x7FFFFFFFFFFFFFFE */
+    beq     a0, t0, _rv_fast_c_fallback
+
+    ld      t0, 104(sp)
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    /* Restore sstatus only if a nested kernel trap modified it (avoids QEMU TB exit) */
+    ld      t0, 112(sp)
+    csrr    t1, sstatus
+    beq     t0, t1, 1f
+    csrw    sstatus, t0
+1:
+    addi    t0, sp, 160
+    csrw    sscratch, t0            /* restore sscratch = kernel_sp */
+    ld      ra,   0(sp)
+    ld      a1,  16(sp)
+    ld      a2,  24(sp)
+    ld      a3,  32(sp)
+    ld      a4,  40(sp)
+    ld      a5,  48(sp)
+    ld      a6,  56(sp)
+    ld      a7,  64(sp)
+    ld      t3,  72(sp)
+    ld      t4,  80(sp)
+    ld      t5,  88(sp)
+    ld      t6,  96(sp)
+    ld      t0, 128(sp)
+    ld      t1, 136(sp)
+    ld      t2, 144(sp)
+    ld      sp, 152(sp)             /* sp = user_sp */
+    sret
+
+_rv_fast_c_fallback:
+    /* Build complete trapframe_t directly from saved fast frame (do NOT re-read
+     * hardware sepc/sstatus/scause, which a nested page fault may have overwritten). */
+    mv      t0, sp
+    addi    sp, sp, -304
+    sd      x3,   (3*8)(sp)
+    sd      x4,   (4*8)(sp)
+    sd      x8,   (8*8)(sp)
+    sd      x9,   (9*8)(sp)
+    sd      x18, (18*8)(sp)
+    sd      x19, (19*8)(sp)
+    sd      x20, (20*8)(sp)
+    sd      x21, (21*8)(sp)
+    sd      x22, (22*8)(sp)
+    sd      x23, (23*8)(sp)
+    sd      x24, (24*8)(sp)
+    sd      x25, (25*8)(sp)
+    sd      x26, (26*8)(sp)
+    sd      x27, (27*8)(sp)
+
+    ld      t1,   0(t0)
+    sd      t1,   (1*8)(sp)         /* ra */
+    ld      t1, 152(t0)
+    sd      t1,   (2*8)(sp)         /* user_sp */
+    ld      t1, 128(t0)
+    sd      t1,   (5*8)(sp)         /* orig t0 */
+    ld      t1, 136(t0)
+    sd      t1,   (6*8)(sp)         /* orig t1 */
+    ld      t1, 144(t0)
+    sd      t1,   (7*8)(sp)         /* orig t2 */
+    ld      t1,   8(t0)
+    sd      t1,  (10*8)(sp)         /* a0 */
+    ld      t1,  16(t0)
+    sd      t1,  (11*8)(sp)         /* a1 */
+    ld      t1,  24(t0)
+    sd      t1,  (12*8)(sp)         /* a2 */
+    ld      t1,  32(t0)
+    sd      t1,  (13*8)(sp)         /* a3 */
+    ld      t1,  40(t0)
+    sd      t1,  (14*8)(sp)         /* a4 */
+    ld      t1,  48(t0)
+    sd      t1,  (15*8)(sp)         /* a5 */
+    ld      t1,  56(t0)
+    sd      t1,  (16*8)(sp)         /* a6 */
+    ld      t1,  64(t0)
+    sd      t1,  (17*8)(sp)         /* a7 */
+    ld      t1,  72(t0)
+    sd      t1,  (28*8)(sp)         /* t3 */
+    ld      t1,  80(t0)
+    sd      t1,  (29*8)(sp)         /* t4 */
+    ld      t1,  88(t0)
+    sd      t1,  (30*8)(sp)         /* t5 */
+    ld      t1,  96(t0)
+    sd      t1,  (31*8)(sp)         /* t6 */
+    ld      t1, 104(t0)
+    sd      t1,  (32*8)(sp)         /* sepc */
+    ld      t1, 112(t0)
+    sd      t1,  (33*8)(sp)         /* sstatus */
+    li      t1, 8
+    sd      t1,  (34*8)(sp)         /* scause = U-mode ecall */
+    sd      zero,(35*8)(sp)         /* stval = 0 */
+    addi    t1, t0, 160
+    sd      t1,  (36*8)(sp)         /* tf->kernel_sp */
+
+    mv      a0, sp
+    call    rv_trap_handler
+    j       rv_trap_ret
 
 _rv_fast_hit:
     sd      t1, 8(sp)
@@ -628,6 +795,28 @@ arch_uaccess_strncpy:
     la      t1, g_uaccess_fixup_pc
     sd      t0, 0(t1)
     li      a3, 0
+    li      t3, 0x0101010101010101
+    slli    t4, t3, 7
+.L_uas_swar:
+    addi    t2, a3, 8
+    bgtu    t2, a2, .L_uas_tail_chk
+    slli    t2, a1, 52
+    srli    t2, t2, 52
+    li      t5, 4088
+    bgtu    t2, t5, .L_uas_tail_chk
+    ld      t2, 0(a1)
+    sub     t5, t2, t3
+    not     t6, t2
+    and     t5, t5, t6
+    and     t5, t5, t4
+    bnez    t5, .L_uas_loop
+    sd      t2, 0(a0)
+    addi    a1, a1, 8
+    addi    a0, a0, 8
+    addi    a3, a3, 8
+    j       .L_uas_swar
+.L_uas_tail_chk:
+    bgeu    a3, a2, .L_uas_clr_full
 .L_uas_loop:
     lbu     t2, 0(a1)
     sb      t2, 0(a0)
@@ -636,6 +825,7 @@ arch_uaccess_strncpy:
     addi    a0, a0, 1
     addi    a3, a3, 1
     bltu    a3, a2, .L_uas_loop
+.L_uas_clr_full:
     sd      zero, 0(t1)
 .L_uas_full:
     li      a0, -1
@@ -740,3 +930,85 @@ arch_zero_page:
 arch_copy_page:
     li      a2, 4096
     j       memcpy
+
+/*
+ * int arch_uaccess_is_zero(const void *src, size_t len)
+ * Returns: 1 if [src, src+len) is all zero, 0 if any non-zero byte, -1 on fault.
+ */
+.balign 64
+.global arch_uaccess_is_zero
+arch_uaccess_is_zero:
+    beqz    a1, .L_uaz_true_nofix
+    la      t0, .L_uaz_fault
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+
+    /* Align src to 8 bytes */
+    andi    t2, a0, 7
+    beqz    t2, .L_uaz_aligned
+    li      t3, 8
+    sub     t2, t3, t2
+    bltu    a1, t2, .L_uaz_tail1
+    sub     a1, a1, t2
+.L_uaz_align:
+    lbu     t3, 0(a0)
+    bnez    t3, .L_uaz_false
+    addi    a0, a0, 1
+    addi    t2, t2, -1
+    bnez    t2, .L_uaz_align
+
+.L_uaz_aligned:
+    li      t2, 64
+    bltu    a1, t2, .L_uaz_tail8
+    andi    t3, a1, -64
+    add     t5, a0, t3
+    andi    a1, a1, 63
+.L_uaz_loop64:
+    ld      t0,  0(a0)
+    ld      t2,  8(a0)
+    or      t0, t0, t2
+    ld      t2, 16(a0)
+    or      t0, t0, t2
+    ld      t2, 24(a0)
+    or      t0, t0, t2
+    ld      t2, 32(a0)
+    or      t0, t0, t2
+    ld      t2, 40(a0)
+    or      t0, t0, t2
+    ld      t2, 48(a0)
+    or      t0, t0, t2
+    ld      t2, 56(a0)
+    or      t0, t0, t2
+    bnez    t0, .L_uaz_false
+    addi    a0, a0, 64
+    bne     a0, t5, .L_uaz_loop64
+
+.L_uaz_tail8:
+    li      t2, 8
+    bltu    a1, t2, .L_uaz_tail1
+    ld      t0, 0(a0)
+    bnez    t0, .L_uaz_false
+    addi    a0, a0, 8
+    addi    a1, a1, -8
+    j       .L_uaz_tail8
+
+.L_uaz_tail1:
+    beqz    a1, .L_uaz_true
+    lbu     t0, 0(a0)
+    bnez    t0, .L_uaz_false
+    addi    a0, a0, 1
+    addi    a1, a1, -1
+    bnez    a1, .L_uaz_tail1
+
+.L_uaz_true:
+    sd      zero, 0(t1)
+.L_uaz_true_nofix:
+    li      a0, 1
+    ret
+.L_uaz_false:
+    sd      zero, 0(t1)
+    li      a0, 0
+    ret
+.L_uaz_fault:
+    li      a0, -1
+    ret

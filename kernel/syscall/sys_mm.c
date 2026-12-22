@@ -27,12 +27,8 @@
 
 #define F_SEAL_WRITE         0x0008
 
-static size_t mm_total_mapped(mm_struct_t *mm) {
-    size_t total = 0;
-    for (vma_t *v = mm->vmas; v; v = v->next) {
-        total += (size_t)(v->end - v->start);
-    }
-    return total;
+static inline size_t mm_total_mapped(mm_struct_t *mm) {
+    return mm->total_mapped;
 }
 
 static bool mm_has_overlap(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
@@ -43,10 +39,11 @@ static bool mm_has_overlap(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
     return false;
 }
 
-static int mm_split_vma_at(vma_t *v, vaddr_t split_va) {
+static int mm_split_vma_at(mm_struct_t *mm, vma_t *v, vaddr_t split_va) {
     if (!v || split_va <= v->start || split_va >= v->end) return 0;
-    vma_t *right = (vma_t *)kzalloc(sizeof(vma_t));
+    vma_t *right = vma_alloc();
     if (!right) return -ENOMEM;
+    mm->vma_cache = NULL;
     *right = *v;
     right->start = split_va;
     size_t delta = (size_t)(split_va - v->start);
@@ -61,7 +58,10 @@ static int mm_split_vma_at(vma_t *v, vaddr_t split_va) {
     if (v->file_size > (size_t)(v->end - v->start)) {
         v->file_size = (size_t)(v->end - v->start);
     }
+    right->prev = v;
     right->next = v->next;
+    if (v->next) v->next->prev = right;
+    else mm->vmas_tail = right;
     v->next = right;
     return 0;
 }
@@ -124,12 +124,12 @@ static int64_t do_mlock_range(proc_t *p, mm_struct_t *mm, vaddr_t addr, size_t l
         if (v->end <= start) continue;
         if (v->start >= end) break;
         if (v->start < start) {
-            int rc = mm_split_vma_at(v, start);
+            int rc = mm_split_vma_at(mm, v, start);
             if (rc < 0) return rc;
             continue;
         }
         if (v->end > end) {
-            int rc = mm_split_vma_at(v, end);
+            int rc = mm_split_vma_at(mm, v, end);
             if (rc < 0) return rc;
         }
         if (lock) v->flags |= VMA_LOCKED;
@@ -171,6 +171,7 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             vma_t *heap = mm_find_vma(mm, mm->brk_start);
             if (heap && heap->end == old_end) {
                 heap->end = new_end;
+                mm->total_mapped += grow;
             } else {
                 uint32_t hflags = VMA_MAP_PRIVATE | VMA_MAP_ANONYMOUS;
                 if (mm->mlockall_future) hflags |= VMA_LOCKED;
@@ -262,7 +263,10 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             vflags |= VMA_LOCKED;
         }
 
-        int rc = mm_add_vma(mm, start, start + alen, prot, vflags, vn, is_anon ? 0 : off, 0);
+        int rc = (is_fixed || is_noreplace)
+                 ? (is_fixed ? mm_add_vma(mm, start, start + alen, prot, vflags, vn, is_anon ? 0 : off, 0)
+                             : mm_add_vma_no_overlap(mm, start, start + alen, prot, vflags, vn, is_anon ? 0 : off, 0))
+                 : mm_add_vma_no_overlap(mm, start, start + alen, prot, vflags, vn, is_anon ? 0 : off, 0);
         if (rc < 0) return rc;
         if (want_lock) mm_recount_locked(mm);
         if (want_lock || (flags & MAP_POPULATE_U)) {
@@ -354,6 +358,7 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 vma_t *tail_v = mm_find_vma(mm, old_addr + (old_len ? old_len - PAGE_SIZE : 0));
                 if (tail_v && tail_v->end == grow_start) {
                     tail_v->end = grow_end;
+                    mm->total_mapped += (new_len - old_len);
                 } else {
                     int rc = mm_add_vma(mm, grow_start, grow_end, old_v->prot, old_v->flags,
                                         old_v->vn, old_v->vn ? old_v->file_off + (off_t)(grow_start - old_v->start) : 0, 0);
@@ -479,12 +484,12 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             } else if (advice == 18 /* MADV_WIPEONFORK */ || advice == 19 /* MADV_KEEPONFORK */) {
                 if (!(v->flags & VMA_MAP_ANONYMOUS) || (v->flags & VMA_MAP_SHARED)) return -EINVAL;
                 if (v->start < cur) {
-                    int rc = mm_split_vma_at(v, cur);
+                    int rc = mm_split_vma_at(mm, v, cur);
                     if (rc < 0) return rc;
                     v = mm_find_vma(mm, cur);
                 }
                 if (v->end > seg_end) {
-                    int rc = mm_split_vma_at(v, seg_end);
+                    int rc = mm_split_vma_at(mm, v, seg_end);
                     if (rc < 0) return rc;
                 }
                 if (advice == 18) v->flags |= VMA_WIPEONFORK;

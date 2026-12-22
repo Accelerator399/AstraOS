@@ -250,6 +250,13 @@
 #define SYS_epoll_pwait2    441
 #define SYS_mount_setattr   442
 
+#define FAST_SYSCALL_FALLBACK ((int64_t)0x7FFFFFFFFFFFFFFELL)
+extern const uint8_t g_fast_syscall_tbl[296];
+int64_t fast_syscall_dispatch(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                              uint64_t a4, uint64_t a5, uint64_t _unused, uint64_t nr);
+int64_t fast_sys_fs_handle(struct proc *p, uint64_t nr, uint64_t a0, uint64_t a1,
+                           uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+
 void syscall_dispatch(trapframe_t *tf);
 uint64_t clock_realtime_ns(void);
 int64_t  clock_realtime_sec(void);

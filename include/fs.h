@@ -291,11 +291,22 @@ typedef struct fd_entry {
 
 typedef struct fd_table {
     fd_entry_t entries[MAX_FD];
+    uint64_t   vnode_mask[MAX_FD / 64]; /* Bitmask of open FILE_TYPE_VNODE fds for O(words) select */
     uint32_t   refcount;
-    int        max_fd; /* High-water mark: 1 + highest allocated fd index */
+    int        max_fd;        /* High-water mark: 1 + highest allocated fd index */
+    int        first_free_fd; /* Hint for lowest potentially free fd slot */
 } fd_table_t;
 
+static inline void fdt_vnode_mask_set(fd_table_t *t, int fd, file_t *f) {
+    uint64_t bit = 1ULL << (fd & 63);
+    if (f && f->type == FILE_TYPE_VNODE)
+        t->vnode_mask[fd >> 6] |= bit;
+    else
+        t->vnode_mask[fd >> 6] &= ~bit;
+}
+
 /* VFS API */
+struct proc;
 void        vfs_init(void);
 int         vfs_mount(const char *target, const char *fstype, vnode_t *root_vn);
 int         vfs_mount_ex(const char *source, const char *target, const char *fstype,
@@ -330,6 +341,10 @@ int         vfs_lookup_parent(const char *cwd, const char *path,
 int         vfs_lookup_parent_mflags(const char *cwd, const char *path,
                                      vnode_t **out_dir, char *leaf_name,
                                      char *resolved_dir, uint64_t *out_mflags);
+int         vfs_lookup_parent_fast(const char *path, vnode_t **out_dir,
+                                   const char **out_leaf, size_t *out_leaf_len,
+                                   uint64_t *out_mflags);
+int         vfs_get_cwd_dir(struct proc *p, vnode_t **out_dir, uint64_t *out_mflags);
 int         vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz);
 
 void        vnode_ref(vnode_t *vn);
@@ -418,6 +433,9 @@ vnode_t    *tmpfs_create_unlinked(mode_t mode);
 bool        vnode_is_tmpfs(vnode_t *vn);
 ssize_t     tmpfs_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
 ssize_t     tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
+int         tmpfs_open_or_create(vnode_t *dir, const char *name, size_t nlen,
+                                 mode_t mode, bool excl, bool *created_out, vnode_t **out);
+int         tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen);
 paddr_t     tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc);
 vnode_t    *runtimefs_create_locale_root(void);
 vnode_t    *runtimefs_create_etc_root(void);

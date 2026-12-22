@@ -3,6 +3,7 @@
 #include "mm.h"
 #include "proc.h"
 #include "syscall.h"
+#include "fs.h"
 #include "string.h"
 #include "stats.h"
 
@@ -901,6 +902,12 @@ _Static_assert(offsetof(proc_t, has_saved_sigmask) == 24, "proc_t.has_saved_sigm
 _Static_assert(offsetof(proc_t, syscall_restart) == 25, "proc_t.syscall_restart offset");
 _Static_assert(offsetof(proc_t, need_resched) == 26, "proc_t.need_resched offset");
 _Static_assert(offsetof(proc_t, _hot_pad) == 27, "proc_t._hot_pad offset");
+_Static_assert(offsetof(proc_t, fdt) == 64, "proc_t.fdt offset");
+_Static_assert(sizeof(fd_entry_t) == 16, "fd_entry_t size");
+_Static_assert(offsetof(fd_entry_t, file) == 0, "fd_entry_t.file offset");
+_Static_assert(offsetof(file_t, type) == 0, "file_t.type offset");
+_Static_assert(FILE_TYPE_VNODE == 0, "FILE_TYPE_VNODE == 0");
+_Static_assert(MAX_FD == 512, "MAX_FD == 512");
 
 void la_trap_handler(trapframe_t *tf) {
     uint64_t estat = tf->estat;

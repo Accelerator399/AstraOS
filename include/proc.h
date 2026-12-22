@@ -10,7 +10,7 @@
 #define MAX_WAIT_CHANS 16
 #define KSTACK_SIZE    (40 * 1024) /* 40 KiB kernel stack per task */
 #define NSIG           64
-#define SCHED_DEFAULT_SLICE_NS 24000000ULL /* 24 ms default EEVDF slice */
+#define SCHED_DEFAULT_SLICE_NS 32000000ULL /* 32 ms default EEVDF slice */
 
 typedef enum proc_state {
     PROC_UNUSED = 0,
@@ -138,6 +138,9 @@ typedef struct proc {
     fd_table_t  *fdt;
     char         cwd[MAX_PATH];
     int          cwd_mount_id;
+    struct vnode *cwd_vn;
+    uint64_t     cwd_mflags;
+    uint32_t     cwd_cache_gen;
     char         exe_path[MAX_PATH];
     char         comm[32];
     mode_t       umask;
@@ -256,6 +259,7 @@ int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t ru
 int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns);
 int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64_t max_ns);
 void    proc_kill_all_except(pid_t keep_pid);
+void    proc_invalidate_cwd_caches(void);
 
 /* Signals */
 int     proc_send_signal(proc_t *p, int sig);

@@ -423,6 +423,73 @@ void mm_ref(mm_struct_t *mm) {
     if (mm) mm->refcount++;
 }
 
+#define VMA_SLAB_MAX 1024
+static vma_t *g_vma_slab[VMA_SLAB_MAX];
+static int    g_vma_slab_cnt = 0;
+
+vma_t *vma_alloc(void) {
+    vma_t *v = (g_vma_slab_cnt > 0) ? g_vma_slab[--g_vma_slab_cnt]
+                                    : (vma_t *)kmalloc(sizeof(vma_t));
+    if (v) memset(v, 0, sizeof(vma_t));
+    return v;
+}
+
+void vma_free(vma_t *v) {
+    if (!v) return;
+    if (g_vma_slab_cnt < VMA_SLAB_MAX) g_vma_slab[g_vma_slab_cnt++] = v;
+    else kfree(v);
+}
+
+static inline void vma_link_after(mm_struct_t *mm, vma_t *prev_v, vma_t *nv) {
+    nv->prev = prev_v;
+    if (prev_v) {
+        nv->next = prev_v->next;
+        if (prev_v->next) prev_v->next->prev = nv;
+        else mm->vmas_tail = nv;
+        prev_v->next = nv;
+    } else {
+        nv->next = mm->vmas;
+        if (mm->vmas) mm->vmas->prev = nv;
+        else mm->vmas_tail = nv;
+        mm->vmas = nv;
+    }
+    size_t sz = (size_t)(nv->end - nv->start);
+    mm->total_mapped += sz;
+    if (nv->flags & VMA_LOCKED) mm->locked_pages += sz >> PAGE_SHIFT;
+}
+
+static inline void vma_unlink(mm_struct_t *mm, vma_t *v) {
+    size_t sz = (size_t)(v->end - v->start);
+    if (mm->total_mapped >= sz) mm->total_mapped -= sz;
+    else mm->total_mapped = 0;
+    if (v->flags & VMA_LOCKED) {
+        size_t pg = sz >> PAGE_SHIFT;
+        if (mm->locked_pages >= pg) mm->locked_pages -= pg;
+        else mm->locked_pages = 0;
+    }
+    if (mm->vma_cache == v) mm->vma_cache = v->next ? v->next : v->prev;
+    if (mm->mmap_hint_vma == v) mm->mmap_hint_vma = v->prev;
+    if (v->prev) v->prev->next = v->next;
+    else mm->vmas = v->next;
+    if (v->next) v->next->prev = v->prev;
+    else mm->vmas_tail = v->prev;
+    v->prev = NULL;
+    v->next = NULL;
+}
+
+static inline vma_t *vma_find_first_overlap(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
+    vma_t *v = mm->vma_cache;
+    if (!v) v = mm->vmas;
+    if (!v) return NULL;
+    if (v->end <= start) {
+        while (v && v->end <= start) v = v->next;
+    } else {
+        while (v->prev && v->prev->end > start) v = v->prev;
+    }
+    if (v && v->start < end) return v;
+    return NULL;
+}
+
 void mm_destroy(mm_struct_t *mm) {
     if (!mm) return;
     shm_on_mm_destroy(mm);
@@ -444,10 +511,15 @@ void mm_destroy(mm_struct_t *mm) {
     while (v) {
         vma_t *next = v->next;
         if (v->vn) vnode_unref(v->vn);
-        kfree(v);
+        vma_free(v);
         v = next;
     }
     mm->vmas = NULL;
+    mm->vmas_tail = NULL;
+    mm->vma_cache = NULL;
+    mm->mmap_hint_vma = NULL;
+    mm->total_mapped = 0;
+    mm->locked_pages = 0;
     if (mm->pgtbl_pa) {
         arch_pgtbl_destroy(mm->pgtbl_pa);
         mm->pgtbl_pa = 0;
@@ -464,9 +536,45 @@ void mm_unref(mm_struct_t *mm) {
 
 vma_t *mm_find_vma(mm_struct_t *mm, vaddr_t va) {
     if (!mm) return NULL;
+    vma_t *c = mm->vma_cache;
+    if (c) {
+        if (va >= c->start && va < c->end) return c;
+        if (va >= c->end) {
+            for (vma_t *v = c->next; v; v = v->next) {
+                if (va < v->start) {
+                    mm->vma_cache = v->prev ? v->prev : v;
+                    return NULL;
+                }
+                if (va < v->end) {
+                    mm->vma_cache = v;
+                    return v;
+                }
+            }
+            mm->vma_cache = mm->vmas_tail;
+            return NULL;
+        }
+        for (vma_t *v = c->prev; v; v = v->prev) {
+            if (va >= v->end) {
+                mm->vma_cache = v;
+                return NULL;
+            }
+            if (va >= v->start) {
+                mm->vma_cache = v;
+                return v;
+            }
+        }
+        mm->vma_cache = mm->vmas;
+        return NULL;
+    }
     for (vma_t *v = mm->vmas; v; v = v->next) {
-        if (va >= v->start && va < v->end) return v;
-        if (v->start > va) break;
+        if (va >= v->start && va < v->end) {
+            mm->vma_cache = v;
+            return v;
+        }
+        if (v->start > va) {
+            mm->vma_cache = v;
+            break;
+        }
     }
     return NULL;
 }
@@ -478,20 +586,13 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
     if (start >= USER_VA_MAX) return 0;
     if (end > USER_VA_MAX) end = USER_VA_MAX;
 
-    /* Fast-path: if no existing VMA overlaps [start, end), there is nothing to unmap */
-    bool has_overlap = false;
-    for (vma_t *v = mm->vmas; v; v = v->next) {
-        if (v->end <= start) continue;
-        if (v->start >= end) break;
-        has_overlap = true;
-        break;
-    }
-    if (!has_overlap) return 0;
+    /* Fast-path: local search from vma_cache; return immediately if no overlap */
+    vma_t *first_ov = vma_find_first_overlap(mm, start, end);
+    if (!first_ov) return 0;
 
     /* Flush and release shared file-backed page cache entries before unmapping */
     if (g_shared_file_pages_cnt > 0 && mm->pgtbl_pa) {
-        for (vma_t *v = mm->vmas; v; v = v->next) {
-            if (v->end <= start) continue;
+        for (vma_t *v = first_ov; v; v = v->next) {
             if (v->start >= end) break;
             if (!(v->flags & VMA_MAP_SHARED) || !v->vn || !S_ISREG(v->vn->mode) ||
                 v->vn->shared_map_pages == 0) continue;
@@ -511,24 +612,19 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
     /* Unmap and unref physical pages in range with batched TLB invalidation */
     arch_mmu_unmap_range(mm->pgtbl_pa, start, end);
 
-    /* Update/split/remove overlapping VMAs */
-    vma_t **pp = &mm->vmas;
-    while (*pp) {
-        vma_t *v = *pp;
-        if (v->end <= start) {
-            pp = &v->next;
-            continue;
-        }
-        if (v->start >= end) break;
-
+    /* Update/split/remove overlapping VMAs while incrementally tracking total_mapped & locked_pages */
+    vma_t *surv_prev = first_ov->prev;
+    vma_t *v = first_ov;
+    while (v && v->start < end) {
+        vma_t *next = v->next;
         if (v->start >= start && v->end <= end) {
             /* Fully covered */
-            *pp = v->next;
+            vma_unlink(mm, v);
             if (v->vn) vnode_unref(v->vn);
-            kfree(v);
+            vma_free(v);
         } else if (v->start < start && v->end > end) {
             /* Split into two VMAs */
-            vma_t *right = (vma_t *)kzalloc(sizeof(vma_t));
+            vma_t *right = vma_alloc();
             if (!right) return -ENOMEM;
             *right = *v;
             right->start = end;
@@ -545,23 +641,50 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
                     if (right->file_size > 0) right->file_size -= delta;
                 }
             }
+            size_t removed_sz = (size_t)(end - start);
+            if (mm->total_mapped >= removed_sz) mm->total_mapped -= removed_sz;
+            else mm->total_mapped = 0;
+            if (v->flags & VMA_LOCKED) {
+                size_t rm_pg = removed_sz >> PAGE_SHIFT;
+                if (mm->locked_pages >= rm_pg) mm->locked_pages -= rm_pg;
+                else mm->locked_pages = 0;
+            }
             v->end = start;
             if (v->file_size > (size_t)(v->end - v->start)) {
                 v->file_size = (size_t)(v->end - v->start);
             }
-            right->next = v->next;
+            right->prev = v;
+            right->next = next;
+            if (next) next->prev = right;
+            else mm->vmas_tail = right;
             v->next = right;
+            surv_prev = v;
             break;
         } else if (v->start < start) {
             /* Trim right tail */
+            size_t removed_sz = (size_t)(v->end - start);
+            if (mm->total_mapped >= removed_sz) mm->total_mapped -= removed_sz;
+            else mm->total_mapped = 0;
+            if (v->flags & VMA_LOCKED) {
+                size_t rm_pg = removed_sz >> PAGE_SHIFT;
+                if (mm->locked_pages >= rm_pg) mm->locked_pages -= rm_pg;
+                else mm->locked_pages = 0;
+            }
             v->end = start;
             if (v->file_size > (size_t)(v->end - v->start)) {
                 v->file_size = (size_t)(v->end - v->start);
             }
-            pp = &v->next;
+            surv_prev = v;
         } else {
             /* Trim left head */
             size_t delta = (size_t)(end - v->start);
+            if (mm->total_mapped >= delta) mm->total_mapped -= delta;
+            else mm->total_mapped = 0;
+            if (v->flags & VMA_LOCKED) {
+                size_t rm_pg = delta >> PAGE_SHIFT;
+                if (mm->locked_pages >= rm_pg) mm->locked_pages -= rm_pg;
+                else mm->locked_pages = 0;
+            }
             v->start = end;
             if (v->vn) {
                 if (v->file_size > 0 && delta >= v->file_size) {
@@ -575,19 +698,56 @@ int mm_remove_range(mm_struct_t *mm, vaddr_t start, vaddr_t end) {
                     if (v->file_size > 0) v->file_size -= delta;
                 }
             }
-            pp = &v->next;
         }
+        v = next;
     }
-    /* Keep locked_pages in sync with VMA list */
-    size_t lck = 0;
-    for (vma_t *v = mm->vmas; v; v = v->next) {
-        if (v->flags & VMA_LOCKED) lck += (size_t)(v->end - v->start) >> PAGE_SHIFT;
-    }
-    mm->locked_pages = lck;
+    if (surv_prev) mm->vma_cache = surv_prev;
+    else mm->vma_cache = mm->vmas;
     /* Rewind mmap cursor so repeated mmap/munmap reuses VAs and L0 page tables */
     if (start >= USER_MMAP_BASE && start < mm->mmap_cursor) {
         mm->mmap_cursor = start;
+        mm->mmap_hint_vma = surv_prev;
     }
+    return 0;
+}
+
+int mm_add_vma_no_overlap(mm_struct_t *mm, vaddr_t start, vaddr_t end,
+                          uint32_t prot, uint32_t flags,
+                          vnode_t *vn, off_t file_off, size_t file_size) {
+    start = PAGE_ALIGN_DOWN(start);
+    end   = PAGE_ALIGN_UP(end);
+    if (end <= start || end > USER_VA_MAX) return -EINVAL;
+
+    vma_t *nv = vma_alloc();
+    if (!nv) return -ENOMEM;
+    nv->start     = start;
+    nv->end       = end;
+    nv->prot      = prot;
+    nv->flags     = flags;
+    nv->vn        = vn;
+    nv->file_off  = file_off;
+    nv->file_size = file_size;
+    if (vn) vnode_ref(vn);
+
+    /* O(1) tail-append or local prev/next insertion using mmap_hint_vma / vma_cache */
+    vma_t *prev_v = NULL;
+    if (mm->vmas_tail && start >= mm->vmas_tail->end) {
+        prev_v = mm->vmas_tail;
+    } else if (mm->vmas) {
+        vma_t *cur = (start >= USER_MMAP_BASE && mm->mmap_hint_vma)
+                     ? mm->mmap_hint_vma
+                     : (mm->vma_cache ? mm->vma_cache : mm->vmas);
+        if (cur->start < start) {
+            while (cur->next && cur->next->start < start) cur = cur->next;
+            prev_v = cur;
+        } else {
+            while (cur->prev && cur->prev->start >= start) cur = cur->prev;
+            prev_v = cur->prev;
+        }
+    }
+    vma_link_after(mm, prev_v, nv);
+    mm->vma_cache = nv;
+    if (start >= USER_MMAP_BASE) mm->mmap_hint_vma = nv;
     return 0;
 }
 
@@ -599,26 +759,7 @@ int mm_add_vma(mm_struct_t *mm, vaddr_t start, vaddr_t end,
     if (end <= start || end > USER_VA_MAX) return -EINVAL;
 
     mm_remove_range(mm, start, end);
-
-    vma_t *nv = (vma_t *)kzalloc(sizeof(vma_t));
-    if (!nv) return -ENOMEM;
-    nv->start     = start;
-    nv->end       = end;
-    nv->prot      = prot;
-    nv->flags     = flags;
-    nv->vn        = vn;
-    nv->file_off  = file_off;
-    nv->file_size = file_size;
-    if (vn) vnode_ref(vn);
-
-    /* Insert sorted by start */
-    vma_t **pp = &mm->vmas;
-    while (*pp && (*pp)->start < start) {
-        pp = &(*pp)->next;
-    }
-    nv->next = *pp;
-    *pp = nv;
-    return 0;
+    return mm_add_vma_no_overlap(mm, start, end, prot, flags, vn, file_off, file_size);
 }
 
 int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot) {
@@ -626,13 +767,17 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
     end   = PAGE_ALIGN_UP(end);
     if (end <= start) return 0;
 
-    for (vma_t *v = mm->vmas; v; v = v->next) {
-        if (v->end <= start) continue;
+    vma_t *first_ov = vma_find_first_overlap(mm, start, end);
+    if (!first_ov) return 0;
+
+    vma_t *last_v = first_ov;
+    for (vma_t *v = first_ov; v; v = v->next) {
         if (v->start >= end) break;
+        last_v = v;
 
         /* Split if needed so only [start, end) changes prot */
         if (v->start < start) {
-            vma_t *mid = (vma_t *)kzalloc(sizeof(vma_t));
+            vma_t *mid = vma_alloc();
             if (!mid) return -ENOMEM;
             *mid = *v;
             mid->start = start;
@@ -653,12 +798,16 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
             if (v->file_size > (size_t)(v->end - v->start)) {
                 v->file_size = (size_t)(v->end - v->start);
             }
+            mid->prev = v;
             mid->next = v->next;
+            if (v->next) v->next->prev = mid;
+            else mm->vmas_tail = mid;
             v->next = mid;
             v = mid;
+            last_v = v;
         }
         if (v->end > end) {
-            vma_t *right = (vma_t *)kzalloc(sizeof(vma_t));
+            vma_t *right = vma_alloc();
             if (!right) return -ENOMEM;
             *right = *v;
             right->start = end;
@@ -679,7 +828,10 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
             if (v->file_size > (size_t)(v->end - v->start)) {
                 v->file_size = (size_t)(v->end - v->start);
             }
+            right->prev = v;
             right->next = v->next;
+            if (v->next) v->next->prev = right;
+            else mm->vmas_tail = right;
             v->next = right;
         }
 
@@ -721,6 +873,7 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
             arch_tlb_flush_mm(mm->pgtbl_pa);
         }
     }
+    mm->vma_cache = last_v;
     return 0;
 }
 
@@ -731,15 +884,31 @@ vaddr_t mm_find_free_area(mm_struct_t *mm, size_t len, vaddr_t hint) {
     vaddr_t cand = hint ? PAGE_ALIGN_UP(hint) : mm->mmap_cursor;
     if (cand < 0x10000000ULL) cand = USER_MMAP_BASE;
 
-    /* Scan forward for gap */
+    /* Scan forward from local hint VMA instead of list head */
     for (int pass = 0; pass < 2; pass++) {
-        for (vma_t *v = mm->vmas; v; v = v->next) {
-            if (v->end <= cand) continue;
+        vma_t *v = NULL;
+        vma_t *prev_v = NULL;
+        if (mm->vmas) {
+            if (mm->vmas_tail && cand >= mm->vmas_tail->end) {
+                prev_v = mm->vmas_tail;
+                v = NULL;
+            } else {
+                v = (pass == 0 && !hint && mm->mmap_hint_vma) ? mm->mmap_hint_vma : mm->vmas;
+                if (v->end <= cand) {
+                    while (v && v->end <= cand) { prev_v = v; v = v->next; }
+                } else {
+                    while (v->prev && v->prev->end > cand) v = v->prev;
+                    prev_v = v->prev;
+                }
+            }
+        }
+        for (; v; prev_v = v, v = v->next) {
             if (cand + len <= v->start) break;
             cand = PAGE_ALIGN_UP(v->end);
         }
         if (cand + len <= USER_STACK_TOP - (16ULL << 20)) {
             mm->mmap_cursor = cand + len;
+            mm->mmap_hint_vma = prev_v;
             return cand;
         }
         cand = 0x10000000ULL;
@@ -754,16 +923,18 @@ vaddr_t mm_find_free_area(mm_struct_t *mm, size_t len, vaddr_t hint) {
 mm_struct_t *mm_clone_cow(mm_struct_t *src) {
     mm_struct_t *dst = mm_create();
     if (!dst) return NULL;
-    dst->brk_start   = src->brk_start;
-    dst->brk_cur     = src->brk_cur;
-    dst->mmap_cursor = src->mmap_cursor;
+    dst->brk_start    = src->brk_start;
+    dst->brk_cur      = src->brk_cur;
+    dst->mmap_cursor  = src->mmap_cursor;
+    dst->total_mapped = src->total_mapped;
+    dst->locked_pages = 0;
 
-    vma_t **dst_tail = &dst->vmas;
+    vma_t *dst_prev = NULL;
     bool src_modified = false;
 
     for (vma_t *v = src->vmas; v; v = v->next) {
         /* src->vmas is already sorted and non-overlapping: O(1) tail-append clone */
-        vma_t *nv = (vma_t *)kmalloc(sizeof(vma_t));
+        vma_t *nv = vma_alloc();
         if (!nv) {
             if (src_modified) arch_tlb_flush_mm(src->pgtbl_pa);
             mm_destroy(dst);
@@ -772,10 +943,13 @@ mm_struct_t *mm_clone_cow(mm_struct_t *src) {
         *nv = *v;
         /* mlock() is not inherited across fork(); VMA_WIPEONFORK is inherited */
         nv->flags = v->flags & ~VMA_LOCKED;
+        nv->prev  = dst_prev;
         nv->next  = NULL;
         if (nv->vn) vnode_ref(nv->vn);
-        *dst_tail = nv;
-        dst_tail = &nv->next;
+        if (dst_prev) dst_prev->next = nv;
+        else dst->vmas = nv;
+        dst_prev = nv;
+        dst->vmas_tail = nv;
 
         if (v->flags & VMA_WIPEONFORK) {
             /* Child faults fresh zero pages instead of inheriting parent data */
@@ -1032,73 +1206,77 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
 
     size_t i0 = (size_t)((page_va >> PAGE_SHIFT) & 0x1FFULL);
     size_t filled = 0;
-    bool seq_trigger = (i0 >= 2 && page_va >= vma->start + 2 * PAGE_SIZE &&
-                        arch_pte_is_valid(pte[-1]) && arch_pte_is_valid(pte[-2]));
-    if (seq_trigger) {
+    size_t l0_rem = 511 - i0;
+    size_t vma_rem = (size_t)((vma->end - page_va) >> PAGE_SHIFT);
+    if (vma_rem > 0) vma_rem--;
+    bool seq_1 = (i0 >= 1 && page_va >= vma->start + PAGE_SIZE && arch_pte_is_valid(pte[-1]));
+    bool seq_2 = (seq_1 && i0 >= 2 && page_va >= vma->start + 2 * PAGE_SIZE && arch_pte_is_valid(pte[-2]));
+
+    if (seq_2 && !vma->vn && !(vma->flags & VMA_MAP_SHARED) &&
+        (vma->prot & VMA_PROT_WRITE) && !want_exec &&
+        pmm_free_pages_count() > 8192) {
         size_t max_extra = 15;
         if (i0 >= 16 && page_va >= vma->start + 16 * PAGE_SIZE &&
             arch_pte_is_valid(pte[-8]) && arch_pte_is_valid(pte[-16])) {
-            max_extra = 31;
+            max_extra = 63;
         }
-        size_t l0_rem = 511 - i0;
-        size_t vma_rem = (size_t)((vma->end - page_va) >> PAGE_SHIFT);
-        if (vma_rem > 0) vma_rem--;
         size_t extra = max_extra;
         if (extra > l0_rem) extra = l0_rem;
         if (extra > vma_rem) extra = vma_rem;
-
-        if (!vma->vn && !(vma->flags & VMA_MAP_SHARED) &&
-            (vma->prot & VMA_PROT_WRITE) && !want_exec &&
-            pmm_free_pages_count() > 8192) {
-            /* Sequential demand-zero fault-ahead for private writable non-exec anon VMAs */
-            for (size_t k = 1; k <= extra; k++) {
-                if (arch_pte_is_valid(pte[k])) break;
-                paddr_t pa_k = pmm_alloc_page();
-                if (!pa_k) break;
-                arch_zero_page(pa_to_va(pa_k));
-                pte[k] = arch_make_pte(pa_k, flags);
-                filled = k;
+        /* Sequential demand-zero fault-ahead for private writable non-exec anon VMAs */
+        for (size_t k = 1; k <= extra; k++) {
+            if (arch_pte_is_valid(pte[k])) break;
+            paddr_t pa_k = pmm_alloc_page();
+            if (!pa_k) break;
+            arch_zero_page(pa_to_va(pa_k));
+            pte[k] = arch_make_pte(pa_k, flags);
+            filled = k;
+        }
+    } else if (seq_1 && is_shared_file && vma->vn && vnode_is_tmpfs(vma->vn)) {
+        size_t extra = 128;
+        if (extra > l0_rem) extra = l0_rem;
+        if (extra > vma_rem) extra = vma_rem;
+        /* Resident fault-ahead for tmpfs MAP_SHARED */
+        for (size_t k = 1; k <= extra; k++) {
+            if (arch_pte_is_valid(pte[k])) break;
+            off_t foff_k = foff + (off_t)(k << PAGE_SHIFT);
+            if (foff_k < 0 || foff_k >= vma->vn->size) break;
+            paddr_t pa_k = tmpfs_get_backing_page(vma->vn, (uint64_t)foff_k >> PAGE_SHIFT, false);
+            if (!pa_k) break;
+            pmm_ref_inc(pa_k);
+            if (want_exec) pmm_mark_exec(pa_k);
+            pte[k] = arch_make_pte(pa_k, flags);
+            filled = k;
+        }
+    } else if (seq_1 && used_ro_cache && vma->vn) {
+        size_t extra = 128;
+        if (extra > l0_rem) extra = l0_rem;
+        if (extra > vma_rem) extra = vma_rem;
+        /* Resident fault-ahead for RO-cached MAP_PRIVATE or clean EXT4 MAP_SHARED|PROT_READ */
+        size_t vma_off_base = (size_t)(page_va - vma->start);
+        for (size_t k = 1; k <= extra; k++) {
+            if (arch_pte_is_valid(pte[k])) break;
+            size_t vma_off_k = vma_off_base + (k << PAGE_SHIFT);
+            if (vma->file_size > 0 && vma_off_k + PAGE_SIZE > vma->file_size) break;
+            off_t foff_k = foff + (off_t)(k << PAGE_SHIFT);
+            if (foff_k + (off_t)PAGE_SIZE > vma->vn->size) break;
+            if (vma->vn->shared_map_pages > 0 &&
+                shared_file_page_find(vma->vn->dev, vma->vn->ino, foff_k) != NULL) {
+                break;
             }
-        } else if (is_shared_file && vma->vn && vnode_is_tmpfs(vma->vn)) {
-            /* Resident fault-ahead for tmpfs MAP_SHARED */
-            for (size_t k = 1; k <= extra; k++) {
-                if (arch_pte_is_valid(pte[k])) break;
-                off_t foff_k = foff + (off_t)(k << PAGE_SHIFT);
-                if (foff_k < 0 || foff_k >= vma->vn->size) break;
-                paddr_t pa_k = tmpfs_get_backing_page(vma->vn, (uint64_t)foff_k >> PAGE_SHIFT, false);
-                if (!pa_k) break;
+            bool was_exec_k = false;
+            paddr_t pa_k = ro_cache_lookup(vma->vn, foff_k, want_exec, &was_exec_k);
+            if (!pa_k) break;
+            if (shared_ext4_ro) {
+                if (pmm_ref_get(pa_k) != 1) break;
                 pmm_ref_inc(pa_k);
-                if (want_exec) pmm_mark_exec(pa_k);
-                pte[k] = arch_make_pte(pa_k, flags);
-                filled = k;
+                shared_file_page_add(vma->vn, foff_k, pa_k, false);
+            } else {
+                pmm_ref_inc(pa_k);
             }
-        } else if (used_ro_cache && vma->vn) {
-            /* Resident fault-ahead for RO-cached MAP_PRIVATE or clean EXT4 MAP_SHARED|PROT_READ */
-            size_t vma_off_base = (size_t)(page_va - vma->start);
-            for (size_t k = 1; k <= extra; k++) {
-                if (arch_pte_is_valid(pte[k])) break;
-                size_t vma_off_k = vma_off_base + (k << PAGE_SHIFT);
-                if (vma->file_size > 0 && vma_off_k + PAGE_SIZE > vma->file_size) break;
-                off_t foff_k = foff + (off_t)(k << PAGE_SHIFT);
-                if (foff_k + (off_t)PAGE_SIZE > vma->vn->size) break;
-                if (vma->vn->shared_map_pages > 0 &&
-                    shared_file_page_find(vma->vn->dev, vma->vn->ino, foff_k) != NULL) {
-                    break;
-                }
-                bool was_exec_k = false;
-                paddr_t pa_k = ro_cache_lookup(vma->vn, foff_k, want_exec, &was_exec_k);
-                if (!pa_k) break;
-                if (shared_ext4_ro) {
-                    if (pmm_ref_get(pa_k) != 1) break;
-                    pmm_ref_inc(pa_k);
-                    shared_file_page_add(vma->vn, foff_k, pa_k, false);
-                } else {
-                    pmm_ref_inc(pa_k);
-                }
-                if (want_exec && !was_exec_k) need_icache = true;
-                pte[k] = arch_make_pte(pa_k, flags);
-                filled = k;
-            }
+            if (want_exec && !was_exec_k) need_icache = true;
+            pte[k] = arch_make_pte(pa_k, flags);
+            filled = k;
         }
     }
 
@@ -1165,6 +1343,15 @@ int copy_to_user(vaddr_t udst, const void *ksrc, size_t len) {
     if (!p || !p->mm) return -EFAULT;
     if (udst < PAGE_SIZE || udst >= USER_VA_MAX || len > USER_VA_MAX - udst) return -EFAULT;
     return arch_uaccess_copy((void *)udst, ksrc, len);
+}
+
+int uaccess_is_zero(vaddr_t usrc, size_t len) {
+    if (len == 0) return 1;
+    proc_t *p = proc_current();
+    if (!p || !p->mm) return -EFAULT;
+    if (usrc < PAGE_SIZE || usrc >= USER_VA_MAX || len > USER_VA_MAX - usrc) return -EFAULT;
+    int rc = arch_uaccess_is_zero((const void *)usrc, len);
+    return (rc < 0) ? -EFAULT : rc;
 }
 
 int copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen) {

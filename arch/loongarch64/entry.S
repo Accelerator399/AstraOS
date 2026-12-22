@@ -185,9 +185,185 @@ _la_from_user:
     beqz    $t0, _la_fast_hit
     addi.d  $t0, $a7, -178
     beqz    $t0, _la_fast_hit
+    li.w    $t0, 296
+    bgeu    $a7, $t0, _la_to_save_tf
+    la.local $t0, g_fast_syscall_tbl
+    add.d   $t0, $t0, $a7
+    ld.bu   $t0, $t0, 0
+    bnez    $t0, _la_fast_c
+_la_to_save_tf:
     ld.d    $t0, $sp, 0
     addi.d  $sp, $sp, 32
     b       _la_save_tf
+
+_la_fast_c:
+    st.d    $t1, $sp, 8
+    st.d    $t2, $sp, 16
+    /* Preserve fast-syscall tag (1 or 2) in $t0 across checks */
+    csrrd   $t1, CSR_ESTAT
+    srli.d  $t1, $t1, 16
+    andi    $t1, $t1, 0x3f
+    addi.d  $t1, $t1, -0xb          /* Ecode == 0xB (SYSCALL) */
+    bnez    $t1, _la_fast_bail
+    la.local $t1, g_rt_timer_earliest_ns
+    ld.d    $t1, $t1, 0
+    bnez    $t1, _la_fast_bail
+    la.local $t1, g_current
+    ld.d    $t1, $t1, 0
+    beqz    $t1, _la_fast_bail
+    ld.wu   $t2, $t1, 12            /* tracer_pid */
+    bnez    $t2, _la_fast_bail
+    ld.d    $t2, $t1, 16            /* sig_pending */
+    bnez    $t2, _la_fast_bail
+    ld.wu   $t2, $t1, 24            /* has_saved_sigmask | syscall_restart | need_resched | _hot_pad */
+    bnez    $t2, _la_fast_bail
+
+    li.w    $t2, 2
+    bne     $t0, $t2, _la_fast_c_go
+    /* Tag 2: fd0-vnode-only syscalls; bail cheaply if fd is non-vnode (pipe/socket/etc.) */
+    li.w    $t2, 512                /* MAX_FD */
+    bgeu    $a0, $t2, _la_fast_bail
+    ld.d    $t2, $t1, 64            /* cur->fdt */
+    beqz    $t2, _la_fast_bail
+    slli.d  $t1, $a0, 4             /* sizeof(fd_entry_t) == 16 */
+    add.d   $t2, $t2, $t1
+    ld.d    $t2, $t2, 0             /* fdt->entries[$a0].file */
+    beqz    $t2, _la_fast_bail
+    ld.wu   $t2, $t2, 0             /* file->type == FILE_TYPE_VNODE (0) */
+    bnez    $t2, _la_fast_bail
+
+_la_fast_c_go:
+    addi.d  $sp, $sp, -144          /* total 176B below kernel_sp; orig $t0..$t2 @ 144..160 */
+    st.d    $ra, $sp,   0
+    st.d    $a0, $sp,   8
+    st.d    $a1, $sp,  16
+    st.d    $a2, $sp,  24
+    st.d    $a3, $sp,  32
+    st.d    $a4, $sp,  40
+    st.d    $a5, $sp,  48
+    st.d    $a6, $sp,  56
+    st.d    $a7, $sp,  64
+    st.d    $t3, $sp,  72
+    st.d    $t4, $sp,  80
+    st.d    $t5, $sp,  88
+    st.d    $t6, $sp,  96
+    st.d    $t7, $sp, 104
+    st.d    $t8, $sp, 112
+    csrrd   $t0, CSR_ERA
+    st.d    $t0, $sp, 120
+    csrrd   $t0, CSR_PRMD
+    st.d    $t0, $sp, 128
+    /* Zero SAVE0 before entering C so nested page faults run as kernel traps */
+    move    $t0, $zero
+    csrwr   $t0, CSR_SAVE0
+    st.d    $t0, $sp, 168           /* user_sp */
+
+    bl      fast_syscall_dispatch
+
+    li.d    $t0, -4
+    srli.d  $t0, $t0, 1             /* FAST_SYSCALL_FALLBACK = 0x7FFFFFFFFFFFFFFE */
+    beq     $a0, $t0, _la_fast_c_fallback
+
+    ld.d    $t0, $sp, 120
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, CSR_ERA
+    /* Restore PRMD only if a nested kernel trap modified it (avoids QEMU TB exit) */
+    ld.d    $t0, $sp, 128
+    csrrd   $t1, CSR_PRMD
+    beq     $t0, $t1, 1f
+    csrwr   $t0, CSR_PRMD
+1:
+    addi.d  $t0, $sp, 176
+    csrwr   $t0, CSR_SAVE0          /* restore SAVE0 = kernel_sp */
+    ld.d    $ra, $sp,   0
+    ld.d    $a1, $sp,  16
+    ld.d    $a2, $sp,  24
+    ld.d    $a3, $sp,  32
+    ld.d    $a4, $sp,  40
+    ld.d    $a5, $sp,  48
+    ld.d    $a6, $sp,  56
+    ld.d    $a7, $sp,  64
+    ld.d    $t3, $sp,  72
+    ld.d    $t4, $sp,  80
+    ld.d    $t5, $sp,  88
+    ld.d    $t6, $sp,  96
+    ld.d    $t7, $sp, 104
+    ld.d    $t8, $sp, 112
+    ld.d    $t0, $sp, 144
+    ld.d    $t1, $sp, 152
+    ld.d    $t2, $sp, 160
+    ld.d    $sp, $sp, 168           /* $sp = user_sp */
+    ertn
+
+_la_fast_c_fallback:
+    /* Build complete trapframe_t directly from saved fast frame (do NOT re-read
+     * hardware ERA/PRMD/ESTAT, which a nested page fault may have overwritten). */
+    move    $t0, $sp
+    addi.d  $sp, $sp, -304
+    st.d    $r2,  $sp,  (2*8)
+    st.d    $r21, $sp, (21*8)
+    st.d    $r22, $sp, (22*8)
+    st.d    $r23, $sp, (23*8)
+    st.d    $r24, $sp, (24*8)
+    st.d    $r25, $sp, (25*8)
+    st.d    $r26, $sp, (26*8)
+    st.d    $r27, $sp, (27*8)
+    st.d    $r28, $sp, (28*8)
+    st.d    $r29, $sp, (29*8)
+    st.d    $r30, $sp, (30*8)
+    st.d    $r31, $sp, (31*8)
+
+    ld.d    $t1, $t0,   0
+    st.d    $t1, $sp,  (1*8)        /* ra */
+    ld.d    $t1, $t0, 168
+    st.d    $t1, $sp,  (3*8)        /* user_sp */
+    ld.d    $t1, $t0,   8
+    st.d    $t1, $sp,  (4*8)        /* a0 */
+    ld.d    $t1, $t0,  16
+    st.d    $t1, $sp,  (5*8)        /* a1 */
+    ld.d    $t1, $t0,  24
+    st.d    $t1, $sp,  (6*8)        /* a2 */
+    ld.d    $t1, $t0,  32
+    st.d    $t1, $sp,  (7*8)        /* a3 */
+    ld.d    $t1, $t0,  40
+    st.d    $t1, $sp,  (8*8)        /* a4 */
+    ld.d    $t1, $t0,  48
+    st.d    $t1, $sp,  (9*8)        /* a5 */
+    ld.d    $t1, $t0,  56
+    st.d    $t1, $sp, (10*8)        /* a6 */
+    ld.d    $t1, $t0,  64
+    st.d    $t1, $sp, (11*8)        /* a7 */
+    ld.d    $t1, $t0, 144
+    st.d    $t1, $sp, (12*8)        /* orig t0 */
+    ld.d    $t1, $t0, 152
+    st.d    $t1, $sp, (13*8)        /* orig t1 */
+    ld.d    $t1, $t0, 160
+    st.d    $t1, $sp, (14*8)        /* orig t2 */
+    ld.d    $t1, $t0,  72
+    st.d    $t1, $sp, (15*8)        /* t3 */
+    ld.d    $t1, $t0,  80
+    st.d    $t1, $sp, (16*8)        /* t4 */
+    ld.d    $t1, $t0,  88
+    st.d    $t1, $sp, (17*8)        /* t5 */
+    ld.d    $t1, $t0,  96
+    st.d    $t1, $sp, (18*8)        /* t6 */
+    ld.d    $t1, $t0, 104
+    st.d    $t1, $sp, (19*8)        /* t7 */
+    ld.d    $t1, $t0, 112
+    st.d    $t1, $sp, (20*8)        /* t8 */
+    ld.d    $t1, $t0, 120
+    st.d    $t1, $sp, (32*8)        /* era */
+    ld.d    $t1, $t0, 128
+    st.d    $t1, $sp, (33*8)        /* prmd */
+    li.d    $t1, (0xb << 16)
+    st.d    $t1, $sp, (34*8)        /* estat: Ecode = 0xB (SYSCALL) */
+    st.d    $zero, $sp, (35*8)      /* badv = 0 */
+    addi.d  $t1, $t0, 176
+    st.d    $t1, $sp, (36*8)        /* tf->kernel_sp */
+
+    move    $a0, $sp
+    bl      la_trap_handler
+    b       la_trap_ret
 
 _la_fast_hit:
     st.d    $t1, $sp, 8
@@ -747,6 +923,27 @@ arch_uaccess_strncpy:
     la.local $t8, g_uaccess_fixup_pc
     st.d    $t0, $t8, 0
     move    $a3, $zero
+    li.d    $t3, 0x0101010101010101
+    slli.d  $t4, $t3, 7
+.L_uas_swar:
+    addi.d  $t2, $a3, 8
+    bltu    $a2, $t2, .L_uas_tail_chk
+    andi    $t2, $a1, 4095
+    li.w    $t5, 4088
+    bltu    $t5, $t2, .L_uas_tail_chk
+    ld.d    $t2, $a1, 0
+    sub.d   $t5, $t2, $t3
+    nor     $t6, $t2, $zero
+    and     $t5, $t5, $t6
+    and     $t5, $t5, $t4
+    bnez    $t5, .L_uas_loop
+    st.d    $t2, $a0, 0
+    addi.d  $a1, $a1, 8
+    addi.d  $a0, $a0, 8
+    addi.d  $a3, $a3, 8
+    b       .L_uas_swar
+.L_uas_tail_chk:
+    bgeu    $a3, $a2, .L_uas_clr_full
 .L_uas_loop:
     ld.bu   $t2, $a1, 0
     st.b    $t2, $a0, 0
@@ -755,6 +952,7 @@ arch_uaccess_strncpy:
     addi.d  $a0, $a0, 1
     addi.d  $a3, $a3, 1
     bltu    $a3, $a2, .L_uas_loop
+.L_uas_clr_full:
     st.d    $zero, $t8, 0
 .L_uas_full:
     li.d    $a0, -1
@@ -960,3 +1158,150 @@ arch_fast_memcpy:
 arch_copy_page:
     li.d    $a2, 4096
     b       arch_fast_memcpy
+
+/*
+ * int arch_uaccess_is_zero(const void *src, size_t len)
+ * Returns: 1 if [src, src+len) is all zero, 0 if any non-zero byte, -1 on fault.
+ */
+.balign 64
+.global arch_uaccess_is_zero
+arch_uaccess_is_zero:
+    beqz    $a1, .L_uaz_true_nofix
+    la.local $t8, g_uaccess_fixup_pc
+    li.d    $t2, 128
+    bltu    $a1, $t2, .L_uaz_scalar
+    la.local $t0, g_la_has_lasx
+    ld.wu   $t0, $t0, 0
+    beqz    $t0, .L_uaz_scalar
+
+    /* 256-bit LASX fault-safe zero scan (saves/restores $xr0, $xr1 + CSR_EUEN) */
+    addi.d  $sp, $sp, -112
+    csrrd   $t6, CSR_EUEN
+    st.d    $t6, $sp, 96
+    ori     $t7, $t6, 0x7
+    csrwr   $t7, CSR_EUEN
+    xvst    $xr0, $sp, 0
+    xvst    $xr1, $sp, 32
+    la.local $t0, .L_uaz_lasx_fault
+    st.d    $t0, $t8, 0
+
+    srli.d  $t3, $a1, 7
+    slli.d  $t3, $t3, 7
+    add.d   $t5, $a0, $t3
+    andi    $a1, $a1, 127
+.L_uaz_lasx_128:
+    xvld    $xr0, $a0,  0
+    xvld    $xr1, $a0, 32
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 64
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 96
+    xvor.v  $xr0, $xr0, $xr1
+    xvst    $xr0, $sp, 64
+    ld.d    $t0, $sp, 64
+    ld.d    $t2, $sp, 72
+    or      $t0, $t0, $t2
+    ld.d    $t2, $sp, 80
+    or      $t0, $t0, $t2
+    ld.d    $t2, $sp, 88
+    or      $t0, $t0, $t2
+    bnez    $t0, .L_uaz_lasx_false
+    addi.d  $a0, $a0, 128
+    bne     $a0, $t5, .L_uaz_lasx_128
+
+    /* Restore LASX state before scalar tail */
+    st.d    $zero, $t8, 0
+    xvld    $xr0, $sp, 0
+    xvld    $xr1, $sp, 32
+    ld.d    $t6, $sp, 96
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 112
+    beqz    $a1, .L_uaz_true_nofix
+
+.L_uaz_scalar:
+    la.local $t0, .L_uaz_fault
+    st.d    $t0, $t8, 0
+    andi    $t2, $a0, 7
+    beqz    $t2, .L_uaz_aligned
+    li.d    $t3, 8
+    sub.d   $t2, $t3, $t2
+    bltu    $a1, $t2, .L_uaz_tail1
+    sub.d   $a1, $a1, $t2
+.L_uaz_align:
+    ld.bu   $t3, $a0, 0
+    bnez    $t3, .L_uaz_false
+    addi.d  $a0, $a0, 1
+    addi.d  $t2, $t2, -1
+    bnez    $t2, .L_uaz_align
+
+.L_uaz_aligned:
+    li.d    $t2, 64
+    bltu    $a1, $t2, .L_uaz_tail8
+    srli.d  $t3, $a1, 6
+    slli.d  $t3, $t3, 6
+    add.d   $t5, $a0, $t3
+    andi    $a1, $a1, 63
+.L_uaz_loop64:
+    ld.d    $t0, $a0,  0
+    ld.d    $t2, $a0,  8
+    or      $t0, $t0, $t2
+    ld.d    $t2, $a0, 16
+    or      $t0, $t0, $t2
+    ld.d    $t2, $a0, 24
+    or      $t0, $t0, $t2
+    ld.d    $t2, $a0, 32
+    or      $t0, $t0, $t2
+    ld.d    $t2, $a0, 40
+    or      $t0, $t0, $t2
+    ld.d    $t2, $a0, 48
+    or      $t0, $t0, $t2
+    ld.d    $t2, $a0, 56
+    or      $t0, $t0, $t2
+    bnez    $t0, .L_uaz_false
+    addi.d  $a0, $a0, 64
+    bne     $a0, $t5, .L_uaz_loop64
+
+.L_uaz_tail8:
+    li.d    $t2, 8
+    bltu    $a1, $t2, .L_uaz_tail1
+    ld.d    $t0, $a0, 0
+    bnez    $t0, .L_uaz_false
+    addi.d  $a0, $a0, 8
+    addi.d  $a1, $a1, -8
+    b       .L_uaz_tail8
+
+.L_uaz_tail1:
+    beqz    $a1, .L_uaz_true
+    ld.bu   $t0, $a0, 0
+    bnez    $t0, .L_uaz_false
+    addi.d  $a0, $a0, 1
+    addi.d  $a1, $a1, -1
+    bnez    $a1, .L_uaz_tail1
+
+.L_uaz_true:
+    st.d    $zero, $t8, 0
+.L_uaz_true_nofix:
+    li.d    $a0, 1
+    jr      $ra
+.L_uaz_false:
+    st.d    $zero, $t8, 0
+    li.d    $a0, 0
+    jr      $ra
+.L_uaz_lasx_false:
+    st.d    $zero, $t8, 0
+    xvld    $xr0, $sp, 0
+    xvld    $xr1, $sp, 32
+    ld.d    $t6, $sp, 96
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 112
+    li.d    $a0, 0
+    jr      $ra
+.L_uaz_lasx_fault:
+    xvld    $xr0, $sp, 0
+    xvld    $xr1, $sp, 32
+    ld.d    $t6, $sp, 96
+    csrwr   $t6, CSR_EUEN
+    addi.d  $sp, $sp, 112
+.L_uaz_fault:
+    li.d    $a0, -1
+    jr      $ra

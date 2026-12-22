@@ -456,7 +456,9 @@ static void sched_rearm_timer(uint64_t now_ns, bool force) {
     uint64_t slack = (g_rt_timer_earliest_ns != 0) ? 0ULL : 20000ULL;
     if (force || g_next_timer_ns <= now_ns || target + slack < g_next_timer_ns) {
         g_next_timer_ns = target;
-        arch_timer_set_next(target - now_ns);
+        uint64_t tnow = arch_time_ns();
+        uint64_t delta = (target > tnow + 5000ULL) ? (target - tnow) : 5000ULL;
+        arch_timer_set_next(delta);
     }
 }
 
@@ -655,46 +657,62 @@ void sched_tick(uint64_t now_ns) {
     sched_rearm_timer(now_ns, true);
 }
 
+static proc_t *pick_next_rt(proc_t *yield_skip) {
+    proc_t *best_rt = NULL;
+    int best_rt_idx = -1;
+    int best_rt_prio = 0;
+    int best_rt_dist = MAX_PROCS + 1;
+    bool skip_is_rt = (yield_skip && yield_skip->state == PROC_RUNNABLE &&
+                       yield_skip->sched_priority > 0);
+    uint32_t sm = g_sm_rt_runnable;
+    while (sm) {
+        int w = astra_ctz64((uint64_t)sm);
+        sm &= sm - 1U;
+        uint64_t m = g_bm_rt_runnable[w];
+        while (m) {
+            int b = astra_ctz64(m);
+            m &= m - 1;
+            int idx = (w << 6) + b;
+            proc_t *p = &g_procs[idx];
+            if (p->state != PROC_RUNNABLE || p->sched_priority <= 0) continue;
+            if (skip_is_rt && p == yield_skip) continue;
+            int dist = (idx - g_rt_cursor + MAX_PROCS) % MAX_PROCS;
+            if (p->sched_priority > best_rt_prio ||
+                (p->sched_priority == best_rt_prio && dist < best_rt_dist)) {
+                best_rt = p;
+                best_rt_idx = idx;
+                best_rt_prio = p->sched_priority;
+                best_rt_dist = dist;
+            }
+        }
+    }
+    if (best_rt && (!skip_is_rt || best_rt_prio >= yield_skip->sched_priority)) {
+        g_rt_cursor = (best_rt_idx + 1) % MAX_PROCS;
+        return best_rt;
+    }
+    if (skip_is_rt) {
+        int idx = (int)(yield_skip - g_procs);
+        g_rt_cursor = (idx + 1) % MAX_PROCS;
+        return yield_skip;
+    }
+    return NULL;
+}
+
+static inline proc_t *pick_check_rt_expired(proc_t *yield_skip) {
+    uint64_t rt_exp = g_rt_timer_earliest_ns;
+    if (__builtin_expect(rt_exp == 0, 1)) return NULL;
+    uint64_t now = arch_time_ns();
+    if (now < rt_exp) return NULL;
+    wakeup_timers(now);
+    if (g_rt_runnable_cnt > 0) return pick_next_rt(yield_skip);
+    return NULL;
+}
+
 static proc_t *pick_next_eevdf(proc_t *yield_skip) {
     /* Strict real-time priority band (SCHED_FIFO / SCHED_RR: priority 1..99) */
     if (__builtin_expect(g_rt_runnable_cnt > 0, 0)) {
-        proc_t *best_rt = NULL;
-        int best_rt_idx = -1;
-        int best_rt_prio = 0;
-        int best_rt_dist = MAX_PROCS + 1;
-        bool skip_is_rt = (yield_skip && yield_skip->state == PROC_RUNNABLE &&
-                           yield_skip->sched_priority > 0);
-        uint32_t sm = g_sm_rt_runnable;
-        while (sm) {
-            int w = astra_ctz64((uint64_t)sm);
-            sm &= sm - 1U;
-            uint64_t m = g_bm_rt_runnable[w];
-            while (m) {
-                int b = astra_ctz64(m);
-                m &= m - 1;
-                int idx = (w << 6) + b;
-                proc_t *p = &g_procs[idx];
-                if (p->state != PROC_RUNNABLE || p->sched_priority <= 0) continue;
-                if (skip_is_rt && p == yield_skip) continue;
-                int dist = (idx - g_rt_cursor + MAX_PROCS) % MAX_PROCS;
-                if (p->sched_priority > best_rt_prio ||
-                    (p->sched_priority == best_rt_prio && dist < best_rt_dist)) {
-                    best_rt = p;
-                    best_rt_idx = idx;
-                    best_rt_prio = p->sched_priority;
-                    best_rt_dist = dist;
-                }
-            }
-        }
-        if (best_rt && (!skip_is_rt || best_rt_prio >= yield_skip->sched_priority)) {
-            g_rt_cursor = (best_rt_idx + 1) % MAX_PROCS;
-            return best_rt;
-        }
-        if (skip_is_rt) {
-            int idx = (int)(yield_skip - g_procs);
-            g_rt_cursor = (idx + 1) % MAX_PROCS;
-            return yield_skip;
-        }
+        proc_t *rt = pick_next_rt(yield_skip);
+        if (rt) return rt;
     }
 
     uint32_t runnable_cnt = g_runnable_cnt;
@@ -776,9 +794,52 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
         return yield_skip;
     }
 
+    if (g_active_groups <= 1U && runnable_cnt > 8U) {
+        uint64_t min_v = ~0ULL;
+        bool uniform_ok = true;
+        proc_t *min_p = NULL;
+        uint32_t sm = g_sm_runnable;
+        while (sm) {
+            proc_t *rt = pick_check_rt_expired(yield_skip);
+            if (__builtin_expect(rt != NULL, 0)) return rt;
+            int w = astra_ctz64((uint64_t)sm);
+            sm &= sm - 1U;
+            uint64_t m = g_bm_runnable[w];
+            while (m) {
+                int b = astra_ctz64(m);
+                m &= m - 1;
+                proc_t *p = &g_procs[(w << 6) + b];
+                if (p->vruntime < min_v) min_v = p->vruntime;
+                if (p->weight != NICE0_WEIGHT ||
+                    (p->slice_ns != 0 && p->slice_ns != DEFAULT_SLICE_NS)) {
+                    uniform_ok = false;
+                    break;
+                }
+                if (p != yield_skip) {
+                    if (!min_p || p->vruntime < min_p->vruntime ||
+                        (p->vruntime == min_p->vruntime && p->pid < min_p->pid)) {
+                        min_p = p;
+                    }
+                }
+            }
+            if (!uniform_ok) break;
+        }
+        if (uniform_ok) {
+            if (min_v > g_min_vruntime) g_min_vruntime = min_v;
+            g_stats.sched_eevdf_picks++;
+            if (min_p) {
+                min_p->vdeadline = min_p->vruntime + DEFAULT_SLICE_NS;
+                return min_p;
+            }
+            return (yield_skip && yield_skip->state == PROC_RUNNABLE) ? yield_skip : NULL;
+        }
+    }
+
     uint64_t min_v = ~0ULL;
     uint32_t sm = g_sm_runnable;
     while (sm) {
+        proc_t *rt = pick_check_rt_expired(yield_skip);
+        if (__builtin_expect(rt != NULL, 0)) return rt;
         int w = astra_ctz64((uint64_t)sm);
         sm &= sm - 1U;
         uint64_t m = g_bm_runnable[w];
@@ -795,6 +856,8 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
     uint64_t sum_wv = 0;
     sm = g_sm_runnable;
     while (sm) {
+        proc_t *rt = pick_check_rt_expired(yield_skip);
+        if (__builtin_expect(rt != NULL, 0)) return rt;
         int w = astra_ctz64((uint64_t)sm);
         sm &= sm - 1U;
         uint64_t m = g_bm_runnable[w];
@@ -815,6 +878,8 @@ static proc_t *pick_next_eevdf(proc_t *yield_skip) {
 
     sm = g_sm_runnable;
     while (sm) {
+        proc_t *rt = pick_check_rt_expired(yield_skip);
+        if (__builtin_expect(rt != NULL, 0)) return rt;
         int w = astra_ctz64((uint64_t)sm);
         sm &= sm - 1U;
         uint64_t m = g_bm_runnable[w];
