@@ -2109,3 +2109,23 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
 
     return -ENOSYS;
 }
+
+__attribute__((noinline))
+int64_t fast_sys_futex(proc_t *p, vaddr_t uaddr, int op, uint32_t val) {
+    if (!p || !p->mm) return FAST_SYSCALL_FALLBACK;
+    if ((uaddr & 3ULL) != 0) return -EINVAL;
+    int cmd = op & FUTEX_CMD_MASK;
+    if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
+        int max_w = (int)val;
+        if (max_w <= 0) return 0;
+        void *ch = futex_chan(p->mm, uaddr);
+        return sched_futex_wake(ch, max_w);
+    }
+    if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
+        uint32_t cur = 0;
+        if (copy_from_user(&cur, uaddr, sizeof(cur)) < 0) return -EFAULT;
+        if (cur != val) return -EAGAIN;
+        return FAST_SYSCALL_FALLBACK;
+    }
+    return FAST_SYSCALL_FALLBACK;
+}

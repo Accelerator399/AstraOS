@@ -256,6 +256,12 @@ int64_t fast_syscall_dispatch(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
                               uint64_t a4, uint64_t a5, uint64_t _unused, uint64_t nr);
 int64_t fast_sys_fs_handle(struct proc *p, uint64_t nr, uint64_t a0, uint64_t a1,
                            uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t fast_sys_time_handle(uint64_t nr, uint64_t a0, uint64_t a1);
+int64_t fast_sys_mm_handle(struct proc *p, uint64_t nr, uint64_t a0, uint64_t a1,
+                           uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+int64_t fast_sys_futex(struct proc *p, vaddr_t uaddr, int op, uint32_t val);
+int64_t fast_sys_net_handle(struct proc *p, uint64_t nr, uint64_t a0, uint64_t a1,
+                            uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
 void syscall_dispatch(trapframe_t *tf);
 uint64_t clock_realtime_ns(void);

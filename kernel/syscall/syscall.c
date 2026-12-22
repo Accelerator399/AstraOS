@@ -23,9 +23,49 @@ const uint8_t g_fast_syscall_tbl[296] = {
     [SYS_close]          = 2,
     [SYS_unlinkat]       = 1,
     [SYS_pselect6]       = 1,
+    [SYS_futex]          = 1,
+    [SYS_clock_gettime]  = 1,
     [SYS_rt_sigaction]   = 1,
     [SYS_rt_sigprocmask] = 1,
+    [SYS_gettimeofday]   = 1,
+    [SYS_sendto]         = 1,
+    [SYS_recvfrom]       = 1,
+    [SYS_brk]            = 1,
+    [SYS_munmap]         = 1,
+    [SYS_mmap]           = 1,
+    [SYS_mprotect]       = 1,
+    [SYS_madvise]        = 1,
 };
+
+static __attribute__((noinline)) int64_t
+fast_sys_sig_handle(proc_t *cur, uint64_t nr, uint64_t a0, uint64_t a1,
+                    uint64_t a2, uint64_t a3) {
+    if (nr == SYS_rt_sigprocmask) {
+        if (a3 != sizeof(uint64_t)) return FAST_SYSCALL_FALLBACK;
+        int how = (int)(int32_t)a0;
+        if (a1 && how != 0 && how != 1 && how != 2) return -EINVAL;
+        if (a2 && copy_to_user(a2, &cur->sig_mask, sizeof(uint64_t)) < 0) return -EFAULT;
+        if (a1) {
+            uint64_t nset = 0;
+            if (copy_from_user(&nset, a1, sizeof(uint64_t)) < 0) return -EFAULT;
+            if (how == 0)      cur->sig_mask |= nset;
+            else if (how == 1) cur->sig_mask &= ~nset;
+            else               cur->sig_mask = nset;
+            cur->sig_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+        }
+        return 0;
+    }
+    if (cur->has_threads || a3 != sizeof(uint64_t)) return FAST_SYSCALL_FALLBACK;
+    int sig = (int)(int32_t)a0;
+    if (sig < 1 || sig > NSIG || (a1 && (sig == SIGKILL || sig == SIGSTOP))) return -EINVAL;
+    if (a2 && copy_to_user(a2, &cur->sig_actions[sig], sizeof(ksigaction_t)) < 0) return -EFAULT;
+    if (a1) {
+        ksigaction_t nact;
+        if (copy_from_user(&nact, a1, sizeof(nact)) < 0) return -EFAULT;
+        cur->sig_actions[sig] = nact;
+    }
+    return 0;
+}
 
 int64_t fast_syscall_dispatch(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                               uint64_t a4, uint64_t a5, uint64_t _unused, uint64_t nr) {
@@ -33,53 +73,26 @@ int64_t fast_syscall_dispatch(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
     proc_t *cur = g_current;
     if (__builtin_expect(!cur || !cur->mm, 0)) return FAST_SYSCALL_FALLBACK;
 
-    int64_t ret;
-    if (nr == SYS_rt_sigprocmask) {
-        if (a3 != sizeof(uint64_t)) return FAST_SYSCALL_FALLBACK;
-        int how = (int)(int32_t)a0;
-        if (a1 && how != 0 && how != 1 && how != 2) {
-            ret = -EINVAL;
-        } else if (a2 && copy_to_user(a2, &cur->sig_mask, sizeof(uint64_t)) < 0) {
-            ret = -EFAULT;
-        } else if (a1) {
-            uint64_t nset = 0;
-            if (copy_from_user(&nset, a1, sizeof(uint64_t)) < 0) {
-                ret = -EFAULT;
-            } else {
-                if (how == 0)      cur->sig_mask |= nset;
-                else if (how == 1) cur->sig_mask &= ~nset;
-                else               cur->sig_mask = nset;
-                cur->sig_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-                ret = 0;
-            }
-        } else {
-            ret = 0;
-        }
-    } else if (nr == SYS_rt_sigaction) {
-        if (cur->has_threads || a3 != sizeof(uint64_t)) return FAST_SYSCALL_FALLBACK;
-        int sig = (int)(int32_t)a0;
-        if (sig < 1 || sig > NSIG || (a1 && (sig == SIGKILL || sig == SIGSTOP))) {
-            ret = -EINVAL;
-        } else if (a2 && copy_to_user(a2, &cur->sig_actions[sig], sizeof(ksigaction_t)) < 0) {
-            ret = -EFAULT;
-        } else if (a1) {
-            ksigaction_t nact;
-            if (copy_from_user(&nact, a1, sizeof(nact)) < 0) {
-                ret = -EFAULT;
-            } else {
-                cur->sig_actions[sig] = nact;
-                ret = 0;
-            }
-        } else {
-            ret = 0;
-        }
-    } else {
-        ret = fast_sys_fs_handle(cur, nr, a0, a1, a2, a3, a4, a5);
-        if (ret == FAST_SYSCALL_FALLBACK) return FAST_SYSCALL_FALLBACK;
-    }
-
     g_stats.syscalls_total++;
-    return ret;
+    if (__builtin_expect(nr < 90 || nr == SYS_statx, 1)) {
+        return fast_sys_fs_handle(cur, nr, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr == SYS_rt_sigaction || nr == SYS_rt_sigprocmask) {
+        return fast_sys_sig_handle(cur, nr, a0, a1, a2, a3);
+    }
+    if (nr == SYS_sendto || nr == SYS_recvfrom) {
+        return fast_sys_net_handle(cur, nr, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr >= SYS_brk && nr <= SYS_madvise) {
+        return fast_sys_mm_handle(cur, nr, a0, a1, a2, a3, a4, a5);
+    }
+    if (nr == SYS_clock_gettime || nr == SYS_gettimeofday) {
+        return fast_sys_time_handle(nr, a0, a1);
+    }
+    if (nr == SYS_futex) {
+        return fast_sys_futex(cur, a0, (int)(int32_t)a1, (uint32_t)a2);
+    }
+    return FAST_SYSCALL_FALLBACK;
 }
 
 void syscall_dispatch(trapframe_t *tf) {

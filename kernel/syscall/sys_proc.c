@@ -1538,3 +1538,34 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
         return -ENOSYS;
     }
 }
+
+__attribute__((noinline))
+int64_t fast_sys_time_handle(uint64_t nr, uint64_t a0, uint64_t a1) {
+    if (nr == SYS_clock_gettime) {
+        int clk = (int)(int32_t)a0;
+        if (!clock_id_valid(clk)) return -EINVAL;
+        struct timespec ts;
+        if (clk == 0 || clk == 5 || clk == 8 || clk == 11) {
+            uint64_t rt = clock_realtime_ns();
+            ts.tv_sec  = (int64_t)(rt / 1000000000ULL);
+            ts.tv_nsec = (int64_t)(rt % 1000000000ULL);
+        } else {
+            uint64_t ns = arch_time_ns();
+            ts.tv_sec  = (int64_t)(ns / 1000000000ULL);
+            ts.tv_nsec = (int64_t)(ns % 1000000000ULL);
+        }
+        if (copy_to_user(a1, &ts, sizeof(ts)) < 0) return -EFAULT;
+        return 0;
+    }
+    if (nr == SYS_gettimeofday) {
+        if (a0) {
+            uint64_t rt = clock_realtime_ns();
+            struct timeval tv;
+            tv.tv_sec  = (int64_t)(rt / 1000000000ULL);
+            tv.tv_usec = (int64_t)((rt % 1000000000ULL) / 1000ULL);
+            if (copy_to_user(a0, &tv, sizeof(tv)) < 0) return -EFAULT;
+        }
+        return 0;
+    }
+    return FAST_SYSCALL_FALLBACK;
+}

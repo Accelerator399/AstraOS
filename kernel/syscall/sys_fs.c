@@ -5121,14 +5121,18 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
     int plen = copy_str_from_user(path, upath, sizeof(path));
     if (plen <= 0) return FAST_SYSCALL_FALLBACK;
 
-    if ((flags & O_CREAT) && path[0] == '/') {
+    if (flags & O_CREAT) {
         vnode_t *fp_dir = NULL;
         const char *fp_leaf = NULL;
         size_t fp_llen = 0;
         uint64_t fp_mf = 0;
-        if (vfs_lookup_parent_fast(path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf) == 0 &&
+        int lrc = (path[0] == '/')
+                  ? vfs_lookup_parent_fast(path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf)
+                  : vfs_lookup_parent_fast_rel(p, path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf);
+        if (lrc == 0 &&
             fp_dir && S_ISDIR(fp_dir->mode) && vnode_is_tmpfs(fp_dir) &&
-            !(fp_mf & MS_RDONLY) && vfs_check_perm(fp_dir, 2 | 1, false) == 0) {
+            !(fp_mf & MS_RDONLY) && !(fp_dir->fs_flags & (0x10U | 0x20U)) &&
+            vfs_check_perm(fp_dir, 2 | 1, false) == 0) {
             vnode_t *tvn = NULL;
             bool created = false;
             gid_t ngid = (fp_dir->mode & 02000) ? fp_dir->gid : p->fsgid;
@@ -5167,7 +5171,21 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
                 tf->offset = (flags & O_APPEND) ? tvn->size : 0;
                 tf->mount_flags = fp_mf;
                 tf->mount_gen = vfs_mount_gen();
-                memcpy(tf->path, path, (size_t)plen + 1);
+                if (path[0] == '/') {
+                    memcpy(tf->path, path, (size_t)plen + 1);
+                } else {
+                    size_t clen = strlen(p->cwd);
+                    if (clen == 1 && p->cwd[0] == '/') {
+                        tf->path[0] = '/';
+                        memcpy(tf->path + 1, path, (size_t)plen + 1);
+                    } else if (clen + 1 + (size_t)plen < sizeof(tf->path)) {
+                        memcpy(tf->path, p->cwd, clen);
+                        tf->path[clen] = '/';
+                        memcpy(tf->path + clen + 1, path, (size_t)plen + 1);
+                    } else {
+                        tf->path[0] = '\0';
+                    }
+                }
                 int tfd = fd_alloc(p->fdt, tf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
                 vnode_unref(fp_dir);
                 if (tfd < 0) { file_unref(tf); return tfd; }
@@ -5246,40 +5264,27 @@ static __attribute__((noinline)) int64_t fast_sys_unlinkat(proc_t *p, int dirfd,
     int plen = copy_str_from_user(path, upath, sizeof(path));
     if (plen <= 0) return FAST_SYSCALL_FALLBACK;
 
+    vnode_t *fp_dir = NULL;
+    const char *fp_leaf = NULL;
+    size_t fp_llen = 0;
+    uint64_t fp_mf = 0;
+    int lrc;
     if (path[0] == '/') {
-        vnode_t *fp_dir = NULL;
-        const char *fp_leaf = NULL;
-        size_t fp_llen = 0;
-        uint64_t fp_mf = 0;
-        if (vfs_lookup_parent_fast(path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf) == 0 &&
-            fp_dir && S_ISDIR(fp_dir->mode) && vnode_is_tmpfs(fp_dir) &&
-            !(fp_mf & MS_RDONLY) && !(fp_dir->fs_flags & (0x10U | 0x20U)) &&
-            vfs_check_perm(fp_dir, 2 | 1, false) == 0) {
-            int urc = tmpfs_unlink_fast(fp_dir, fp_leaf, fp_llen);
-            vnode_unref(fp_dir);
-            return urc;
-        }
-        if (fp_dir) vnode_unref(fp_dir);
+        lrc = vfs_lookup_parent_fast(path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf);
+    } else if (dirfd == AT_FDCWD) {
+        lrc = vfs_lookup_parent_fast_rel(p, path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf);
+    } else {
         return FAST_SYSCALL_FALLBACK;
     }
-    if (dirfd != AT_FDCWD) return FAST_SYSCALL_FALLBACK;
-    if (path[0] == '.' && (path[1] == '\0' || (path[1] == '.' && path[2] == '\0'))) {
-        return FAST_SYSCALL_FALLBACK;
-    }
-    const char *sl = path;
-    while (*sl && *sl != '/') sl++;
-    if (*sl != '\0') return FAST_SYSCALL_FALLBACK;
-    vnode_t *cdir = NULL;
-    uint64_t cmf = 0;
-    if (vfs_get_cwd_dir(p, &cdir, &cmf) == 0 && cdir &&
-        S_ISDIR(cdir->mode) && vnode_is_tmpfs(cdir) &&
-        !(cmf & MS_RDONLY) && !(cdir->fs_flags & (0x10U | 0x20U)) &&
-        vfs_check_perm(cdir, 2 | 1, false) == 0) {
-        int urc = tmpfs_unlink_fast(cdir, path, (size_t)(sl - path));
-        vnode_unref(cdir);
+    if (lrc == 0 &&
+        fp_dir && S_ISDIR(fp_dir->mode) && vnode_is_tmpfs(fp_dir) &&
+        !(fp_mf & MS_RDONLY) && !(fp_dir->fs_flags & (0x10U | 0x20U)) &&
+        vfs_check_perm(fp_dir, 2 | 1, false) == 0) {
+        int urc = tmpfs_unlink_fast(fp_dir, fp_leaf, fp_llen);
+        vnode_unref(fp_dir);
         return urc;
     }
-    if (cdir) vnode_unref(cdir);
+    if (fp_dir) vnode_unref(fp_dir);
     return FAST_SYSCALL_FALLBACK;
 }
 

@@ -2844,3 +2844,139 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         return -ENOSYS;
     }
 }
+
+__attribute__((noinline))
+int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
+                            uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    if (nr == SYS_sendto) {
+        file_t *f = NULL;
+        int frc = get_socket_file(p, (int)(int32_t)a0, &f);
+        if (frc < 0) return frc;
+        ksocket_t *s = f->sock;
+        uint32_t flags = (uint32_t)a3;
+        size_t len = (size_t)a2;
+        if ((ssize_t)len < 0) return -EINVAL;
+        if (s->shut_wr) return FAST_SYSCALL_FALLBACK;
+
+        if (s->type == SOCK_STREAM) {
+            if (a4 || (int32_t)a5 < 0) return FAST_SYSCALL_FALLBACK;
+            ksocket_t *dst = s->peer;
+            if (!dst || dst->closed || dst->shut_rd || s->peer_closed) {
+                return FAST_SYSCALL_FALLBACK;
+            }
+            if (len == 0) return 0;
+            if (!dst->rx_buf) return FAST_SYSCALL_FALLBACK;
+            if ((s->domain == AF_INET || s->domain == AF_INET6) &&
+                !dst->zc_disabled && dst->rx_cnt == 0 &&
+                ((a1 & (PAGE_SIZE - 1)) == 0) && len >= 2 * PAGE_SIZE) {
+                return FAST_SYSCALL_FALLBACK;
+            }
+            size_t max_cap = dst->rx_grow_capped ? dst->rx_cap : sock_stream_max_cap(dst);
+            size_t total_used = sock_stream_total_bytes(dst);
+            size_t ring_free = dst->rx_cap - dst->rx_cnt;
+            size_t total_free = (max_cap > total_used) ? (max_cap - total_used) : 0;
+            size_t avail = MIN(ring_free, total_free);
+            if (len > avail) return FAST_SYSCALL_FALLBACK;
+            if (dst->rx_cnt == 0) {
+                dst->rx_head = 0;
+                dst->rx_tail = 0;
+            }
+            if (ring_copy_in(dst, true, a1, len) < 0) return -EFAULT;
+            sched_wake(dst);
+            return (ssize_t)len;
+        }
+
+        if (s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6)) {
+            if (flags & MSG_OOB) return -EOPNOTSUPP;
+            if (len > MAX_UDP_PAYLOAD) return -EMSGSIZE;
+            uint16_t dst_port = 0;
+            int dst_domain = s->domain;
+            bool dst_is_v4 = (s->domain == AF_INET);
+            if (a4) {
+                int32_t dlen = (int32_t)a5;
+                if (dlen < 16 || dlen > 128) return FAST_SYSCALL_FALLBACK;
+                uint8_t dest_sa[128];
+                if (copy_from_user(dest_sa, a4, (size_t)dlen) < 0) return -EFAULT;
+                uint16_t fam = *(const uint16_t *)dest_sa;
+                if (fam == AF_INET) {
+                    dst_port = (uint16_t)((dest_sa[2] << 8) | dest_sa[3]);
+                    dst_domain = AF_INET;
+                    dst_is_v4 = true;
+                } else if (fam == AF_INET6) {
+                    if (dlen < 28) return -EINVAL;
+                    dst_port = (uint16_t)((dest_sa[2] << 8) | dest_sa[3]);
+                    dst_domain = AF_INET6;
+                    uint32_t v4 = 0;
+                    dst_is_v4 = ip6_is_v4mapped(dest_sa + 8, &v4);
+                } else {
+                    return -EAFNOSUPPORT;
+                }
+            } else {
+                if ((int32_t)a5 < 0) return -EINVAL;
+                if (!s->connected) return -EDESTADDRREQ;
+                dst_port = s->peer_port;
+                dst_is_v4 = s->peer_is_v4;
+            }
+            sock_autobind_inet(s);
+            ksocket_t *dst = udp_lookup_dst(s, dst_domain, dst_port, dst_is_v4);
+            if (!dst) {
+                if (len > 0) {
+                    uint8_t probe;
+                    if (copy_from_user(&probe, a1, 1) < 0) return -EFAULT;
+                }
+                return (ssize_t)len;
+            }
+            if (dst->closed || !dst->rx_buf || len > dst->rx_cap ||
+                dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
+                return FAST_SYSCALL_FALLBACK;
+            }
+            if (!dst->dg_zc_disabled && len >= 2 * PAGE_SIZE &&
+                (!dst->dg_zc_pool || dst->dg_zc_cnt + 16 > DG_ZC_POOL_CAP)) {
+                return FAST_SYSCALL_FALLBACK;
+            }
+            return dgram_enqueue(dst, s, true, a1, len, false, true);
+        }
+        return FAST_SYSCALL_FALLBACK;
+    }
+
+    if (nr == SYS_recvfrom) {
+        file_t *f = NULL;
+        int frc = get_socket_file(p, (int)(int32_t)a0, &f);
+        if (frc < 0) return frc;
+        ksocket_t *s = f->sock;
+        uint32_t flags = (uint32_t)a3;
+        size_t len = (size_t)a2;
+        if ((ssize_t)len < 0) return -EINVAL;
+        if (flags & (MSG_OOB | MSG_ERRQUEUE | MSG_WAITALL)) return FAST_SYSCALL_FALLBACK;
+        if (len > 0 && a1 == 0) return -EFAULT;
+
+        if (sock_is_dgram_mode(s)) {
+            if (s->dg_cnt == 0) return FAST_SYSCALL_FALLBACK;
+            int32_t ulen = 0;
+            if (a4) {
+                if (!a5) return -EFAULT;
+                if (copy_from_user(&ulen, a5, sizeof(ulen)) < 0) return -EFAULT;
+                if (ulen < 0) return -EINVAL;
+            }
+            kdgram_meta_t meta;
+            ssize_t r = dgram_dequeue(s, true, a1, len, flags, a4 ? &meta : NULL, NULL);
+            if (r < 0) return r;
+            if (a4 && a5) {
+                uint8_t sa[112];
+                int slen = format_dgram_src(s, &meta, sa);
+                size_t cpy = MIN((size_t)ulen, (size_t)slen);
+                if (cpy > 0 && copy_to_user(a4, sa, cpy) < 0) return -EFAULT;
+                uint32_t sl32 = (uint32_t)slen;
+                if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) return -EFAULT;
+            }
+            return r;
+        }
+
+        if (a4) return FAST_SYSCALL_FALLBACK;
+        if (len == 0) return 0;
+        if (s->zc_cnt == 0 && s->rx_cnt == 0) return FAST_SYSCALL_FALLBACK;
+        return stream_read_ex(s, true, a1, len, flags);
+    }
+
+    return FAST_SYSCALL_FALLBACK;
+}

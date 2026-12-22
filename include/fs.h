@@ -344,6 +344,9 @@ int         vfs_lookup_parent_mflags(const char *cwd, const char *path,
 int         vfs_lookup_parent_fast(const char *path, vnode_t **out_dir,
                                    const char **out_leaf, size_t *out_leaf_len,
                                    uint64_t *out_mflags);
+int         vfs_lookup_parent_fast_rel(struct proc *p, const char *path, vnode_t **out_dir,
+                                       const char **out_leaf, size_t *out_leaf_len,
+                                       uint64_t *out_mflags);
 int         vfs_get_cwd_dir(struct proc *p, vnode_t **out_dir, uint64_t *out_mflags);
 int         vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz);
 

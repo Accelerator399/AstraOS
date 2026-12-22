@@ -615,3 +615,23 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         return -ENOSYS;
     }
 }
+
+__attribute__((noinline))
+int64_t fast_sys_mm_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
+                           uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    if (!p || !p->mm) return FAST_SYSCALL_FALLBACK;
+    if (nr == SYS_mmap) {
+        if ((a3 & (MAP_LOCKED_U | MAP_POPULATE_U)) || p->mm->mlockall_future) {
+            return FAST_SYSCALL_FALLBACK;
+        }
+    } else if (nr == SYS_madvise) {
+        if ((int)(int32_t)a2 == 3 /* MADV_WILLNEED */) {
+            return FAST_SYSCALL_FALLBACK;
+        }
+    } else if (nr != SYS_brk && nr != SYS_munmap && nr != SYS_mprotect) {
+        return FAST_SYSCALL_FALLBACK;
+    }
+    bool handled = false;
+    int64_t ret = sys_mm_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    return handled ? ret : FAST_SYSCALL_FALLBACK;
+}
