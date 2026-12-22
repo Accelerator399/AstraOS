@@ -1,0 +1,145 @@
+#include "syscall.h"
+#include "proc.h"
+#include "console.h"
+#include "stats.h"
+#include "errno.h"
+
+astra_stats_t g_stats;
+
+void syscall_dispatch(trapframe_t *tf) {
+    uint64_t nr = tf_get_sysno(tf);
+    uint64_t a0 = tf_get_arg(tf, 0);
+    uint64_t a1 = tf_get_arg(tf, 1);
+    uint64_t a2 = tf_get_arg(tf, 2);
+    uint64_t a3 = tf_get_arg(tf, 3);
+    uint64_t a4 = tf_get_arg(tf, 4);
+    uint64_t a5 = tf_get_arg(tf, 5);
+
+    g_stats.syscalls_total++;
+
+    proc_t *cur = g_current;
+    if (cur) {
+        cur->syscall_orig_a0 = a0;
+        cur->syscall_restart = false;
+        if (__builtin_expect(cur->tracer_pid != 0 && cur->ptrace_syscall_stop, 0)) {
+            proc_ptrace_syscall_stop(tf, false);
+            /* Tracer may have modified registers/syscall number */
+            nr = tf_get_sysno(tf);
+            a0 = tf_get_arg(tf, 0);
+            a1 = tf_get_arg(tf, 1);
+            a2 = tf_get_arg(tf, 2);
+            a3 = tf_get_arg(tf, 3);
+            a4 = tf_get_arg(tf, 4);
+            a5 = tf_get_arg(tf, 5);
+            cur->syscall_orig_a0 = a0;
+        }
+    }
+
+    bool handled = false;
+    int64_t ret = 0;
+
+    /* Fast-route high-frequency syscalls directly to their subsystem dispatcher */
+    switch (nr) {
+    case SYS_getppid:
+        if (cur) { ret = cur->ppid; handled = true; }
+        break;
+    case SYS_getpid:
+        if (cur) { ret = cur->tgid; handled = true; }
+        break;
+    case SYS_gettid:
+        if (cur) { ret = cur->pid; handled = true; }
+        break;
+    case SYS_getuid:
+        if (cur) { ret = (int64_t)cur->uid; handled = true; }
+        break;
+    case SYS_geteuid:
+        if (cur) { ret = (int64_t)cur->euid; handled = true; }
+        break;
+    case SYS_getgid:
+        if (cur) { ret = (int64_t)cur->gid; handled = true; }
+        break;
+    case SYS_getegid:
+        if (cur) { ret = (int64_t)cur->egid; handled = true; }
+        break;
+    case SYS_read:
+    case SYS_write:
+    case SYS_fstat:
+    case SYS_fstatat:
+    case SYS_statx:
+    case SYS_openat:
+    case SYS_close:
+    case SYS_lseek:
+    case SYS_pread64:
+    case SYS_pwrite64:
+    case SYS_pselect6:
+    case SYS_ppoll:
+    case SYS_ioctl:
+    case SYS_fcntl:
+    case SYS_pipe2:
+        ret = sys_fs_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+        break;
+    case SYS_rt_sigaction:
+    case SYS_rt_sigprocmask:
+    case SYS_rt_sigreturn:
+    case SYS_kill:
+    case SYS_tkill:
+    case SYS_tgkill:
+    case SYS_clock_gettime:
+    case SYS_gettimeofday:
+    case SYS_futex:
+    case SYS_sched_yield:
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep:
+        ret = sys_proc_dispatch(tf, nr, a0, a1, a2, a3, a4, a5, &handled);
+        break;
+    case SYS_sendto:
+    case SYS_recvfrom:
+        ret = sys_net_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+        break;
+    default:
+        break;
+    }
+
+    if (!handled) {
+        ret = sys_fs_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_mm_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_ipc_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_proc_dispatch(tf, nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_net_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = sys_posix_dispatch(nr, a0, a1, a2, a3, a4, a5, &handled);
+    }
+    if (!handled) {
+        ret = -ENOSYS;
+    }
+
+    /* execve, execveat and rt_sigreturn replace the entire trapframe directly */
+    if (__builtin_expect(nr == SYS_execve || nr == SYS_execveat, 0) && ret == 0) {
+        if (cur && cur->tracer_pid && cur->ptrace_syscall_stop) {
+            proc_ptrace_syscall_stop(tf, true);
+        }
+        return;
+    }
+    if (nr == SYS_rt_sigreturn) {
+        return;
+    }
+
+    if (__builtin_expect(ret == -ERESTARTSYS && cur != NULL, 0)) {
+        cur->syscall_restart = true;
+        return;
+    }
+
+    tf_set_ret(tf, (uint64_t)ret);
+    if (__builtin_expect(cur != NULL && cur->tracer_pid != 0 && cur->ptrace_syscall_stop, 0)) {
+        proc_ptrace_syscall_stop(tf, true);
+    }
+}
