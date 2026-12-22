@@ -1174,7 +1174,20 @@ arch_uaccess_is_zero:
     ld.wu   $t0, $t0, 0
     beqz    $t0, .L_uaz_scalar
 
-    /* 256-bit LASX fault-safe zero scan (saves/restores $xr0, $xr1 + CSR_EUEN) */
+    /* Quick 1st-word / 1st-byte early exit for non-zero buffers before touching LASX */
+    la.local $t0, .L_uaz_fault
+    st.d    $t0, $t8, 0
+    andi    $t2, $a0, 7
+    bnez    $t2, .L_uaz_chk_b0
+    ld.d    $t0, $a0, 0
+    bnez    $t0, .L_uaz_false
+    b       .L_uaz_lasx_enter
+.L_uaz_chk_b0:
+    ld.bu   $t0, $a0, 0
+    bnez    $t0, .L_uaz_false
+
+.L_uaz_lasx_enter:
+    /* 256-bit LASX fault-safe zero scan (accumulates into $xr0, single check at end) */
     addi.d  $sp, $sp, -112
     csrrd   $t6, CSR_EUEN
     st.d    $t6, $sp, 96
@@ -1189,7 +1202,8 @@ arch_uaccess_is_zero:
     slli.d  $t3, $t3, 7
     add.d   $t5, $a0, $t3
     andi    $a1, $a1, 127
-.L_uaz_lasx_128:
+
+    /* First 128B seeds $xr0 */
     xvld    $xr0, $a0,  0
     xvld    $xr1, $a0, 32
     xvor.v  $xr0, $xr0, $xr1
@@ -1197,6 +1211,45 @@ arch_uaccess_is_zero:
     xvor.v  $xr0, $xr0, $xr1
     xvld    $xr1, $a0, 96
     xvor.v  $xr0, $xr0, $xr1
+    addi.d  $a0, $a0, 128
+    beq     $a0, $t5, .L_uaz_lasx_chk
+
+    /* Unrolled 256B accumulation loop */
+    addi.d  $t4, $t5, -128
+    bgeu    $a0, $t4, .L_uaz_lasx_rem128
+.L_uaz_lasx_256:
+    xvld    $xr1, $a0,   0
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0,  32
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0,  64
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0,  96
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 128
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 160
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 192
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 224
+    xvor.v  $xr0, $xr0, $xr1
+    addi.d  $a0, $a0, 256
+    bltu    $a0, $t4, .L_uaz_lasx_256
+    beq     $a0, $t5, .L_uaz_lasx_chk
+
+.L_uaz_lasx_rem128:
+    xvld    $xr1, $a0,  0
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 32
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 64
+    xvor.v  $xr0, $xr0, $xr1
+    xvld    $xr1, $a0, 96
+    xvor.v  $xr0, $xr0, $xr1
+    addi.d  $a0, $a0, 128
+
+.L_uaz_lasx_chk:
     xvst    $xr0, $sp, 64
     ld.d    $t0, $sp, 64
     ld.d    $t2, $sp, 72
@@ -1206,8 +1259,6 @@ arch_uaccess_is_zero:
     ld.d    $t2, $sp, 88
     or      $t0, $t0, $t2
     bnez    $t0, .L_uaz_lasx_false
-    addi.d  $a0, $a0, 128
-    bne     $a0, $t5, .L_uaz_lasx_128
 
     /* Restore LASX state before scalar tail */
     st.d    $zero, $t8, 0

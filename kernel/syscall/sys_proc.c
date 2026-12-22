@@ -99,9 +99,9 @@ static bool can_signal_proc(proc_t *src, proc_t *dst, int sig) {
 
 static bool     g_rt_inited         = false;
 static int64_t  g_rt_offset_ns      = 0;
-static bool     g_rt_sec_valid      = false;
-static int64_t  g_rt_sec_cached     = 0;
-static uint64_t g_rt_next_sec_ticks = 0;
+bool            g_rt_sec_valid      = false;
+int64_t         g_rt_sec_cached     = 0;
+uint64_t        g_rt_next_sec_ticks = 0;
 
 uint64_t clock_realtime_ns(void) {
     uint64_t mono = arch_time_ns();

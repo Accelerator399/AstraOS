@@ -1182,7 +1182,7 @@ typedef struct kxattr_entry {
 } kxattr_entry_t;
 
 static kxattr_entry_t g_xattrs[XATTR_MAX_ENTRIES];
-static uint32_t       g_xattr_count = 0;
+uint32_t              g_xattr_count = 0;
 
 bool xattr_has_entries(void) {
     return g_xattr_count != 0;

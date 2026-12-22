@@ -958,12 +958,53 @@ arch_uaccess_is_zero:
     bnez    t2, .L_uaz_align
 
 .L_uaz_aligned:
+    li      t2, 128
+    bltu    a1, t2, .L_uaz_loop64_chk
+    /* Quick 1st-word early exit for non-zero buffers */
+    ld      t0, 0(a0)
+    bnez    t0, .L_uaz_false
+    andi    t3, a1, -128
+    add     t5, a0, t3
+    andi    a1, a1, 127
+.L_uaz_loop128:
+    ld      t0,   0(a0)
+    ld      t2,   8(a0)
+    or      t0, t0, t2
+    ld      t2,  16(a0)
+    or      t0, t0, t2
+    ld      t2,  24(a0)
+    or      t0, t0, t2
+    ld      t2,  32(a0)
+    or      t0, t0, t2
+    ld      t2,  40(a0)
+    or      t0, t0, t2
+    ld      t2,  48(a0)
+    or      t0, t0, t2
+    ld      t2,  56(a0)
+    or      t0, t0, t2
+    ld      t2,  64(a0)
+    or      t0, t0, t2
+    ld      t2,  72(a0)
+    or      t0, t0, t2
+    ld      t2,  80(a0)
+    or      t0, t0, t2
+    ld      t2,  88(a0)
+    or      t0, t0, t2
+    ld      t2,  96(a0)
+    or      t0, t0, t2
+    ld      t2, 104(a0)
+    or      t0, t0, t2
+    ld      t2, 112(a0)
+    or      t0, t0, t2
+    ld      t2, 120(a0)
+    or      t0, t0, t2
+    bnez    t0, .L_uaz_false
+    addi    a0, a0, 128
+    bne     a0, t5, .L_uaz_loop128
+
+.L_uaz_loop64_chk:
     li      t2, 64
     bltu    a1, t2, .L_uaz_tail8
-    andi    t3, a1, -64
-    add     t5, a0, t3
-    andi    a1, a1, 63
-.L_uaz_loop64:
     ld      t0,  0(a0)
     ld      t2,  8(a0)
     or      t0, t0, t2
@@ -981,7 +1022,7 @@ arch_uaccess_is_zero:
     or      t0, t0, t2
     bnez    t0, .L_uaz_false
     addi    a0, a0, 64
-    bne     a0, t5, .L_uaz_loop64
+    addi    a1, a1, -64
 
 .L_uaz_tail8:
     li      t2, 8

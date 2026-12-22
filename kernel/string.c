@@ -140,6 +140,18 @@ void *memset(void *dst, int c, size_t n) {
 int memcmp(const void *a, const void *b, size_t n) {
     const uint8_t *p = (const uint8_t *)a;
     const uint8_t *q = (const uint8_t *)b;
+    if (n >= 8 && ((((uintptr_t)p | (uintptr_t)q) & 7UL) == 0)) {
+        const uint64_t *p8 = (const uint64_t *)p;
+        const uint64_t *q8 = (const uint64_t *)q;
+        while (n >= 8) {
+            if (*p8 != *q8) break;
+            p8++;
+            q8++;
+            n -= 8;
+        }
+        p = (const uint8_t *)p8;
+        q = (const uint8_t *)q8;
+    }
     while (n--) {
         if (*p != *q) return (int)*p - (int)*q;
         p++;

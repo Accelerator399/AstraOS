@@ -341,12 +341,16 @@ int         vfs_lookup_parent(const char *cwd, const char *path,
 int         vfs_lookup_parent_mflags(const char *cwd, const char *path,
                                      vnode_t **out_dir, char *leaf_name,
                                      char *resolved_dir, uint64_t *out_mflags);
-int         vfs_lookup_parent_fast(const char *path, vnode_t **out_dir,
-                                   const char **out_leaf, size_t *out_leaf_len,
+int         vfs_lookup_parent_fast(struct proc *p, const char *path, size_t plen,
+                                   vnode_t **out_dir, const char **out_leaf,
+                                   size_t *out_leaf_len, uint32_t *out_leaf_hash,
                                    uint64_t *out_mflags);
-int         vfs_lookup_parent_fast_rel(struct proc *p, const char *path, vnode_t **out_dir,
-                                       const char **out_leaf, size_t *out_leaf_len,
+int         vfs_lookup_parent_fast_rel(struct proc *p, const char *path, size_t plen,
+                                       vnode_t **out_dir, const char **out_leaf,
+                                       size_t *out_leaf_len, uint32_t *out_leaf_hash,
                                        uint64_t *out_mflags);
+int         vfs_lookup_path_fast_noref(struct proc *p, const char *path, size_t plen,
+                                       vnode_t **out_vn, uint64_t *out_mflags);
 int         vfs_get_cwd_dir(struct proc *p, vnode_t **out_dir, uint64_t *out_mflags);
 int         vfs_normalize_path(const char *cwd, const char *path, char *out, size_t out_sz);
 
@@ -370,6 +374,7 @@ void        fd_table_unref(fd_table_t *t);
 int         fd_alloc(fd_table_t *t, file_t *f, uint32_t fd_flags, int min_fd);
 file_t     *fd_get(fd_table_t *t, int fd);
 int         fd_close(fd_table_t *t, int fd);
+int         fd_close_vnode_fast(fd_table_t *t, int fd);
 void        fd_close_cloexec(fd_table_t *t);
 
 /* Pipes */
@@ -437,8 +442,10 @@ bool        vnode_is_tmpfs(vnode_t *vn);
 ssize_t     tmpfs_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
 ssize_t     tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
 int         tmpfs_open_or_create(vnode_t *dir, const char *name, size_t nlen,
-                                 mode_t mode, bool excl, bool *created_out, vnode_t **out);
-int         tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen);
+                                 uint32_t leaf_hash, mode_t mode, uid_t uid, gid_t gid,
+                                 bool excl, bool *created_out, vnode_t **out);
+int         tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen, uint32_t leaf_hash);
+void        tmpfs_fill_statx(vnode_t *vn, struct linux_statx *sx);
 paddr_t     tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc);
 size_t      tmpfs_get_backing_pages_batch(vnode_t *vn, uint64_t pgoff, size_t max_n, paddr_t *out);
 vnode_t    *runtimefs_create_locale_root(void);

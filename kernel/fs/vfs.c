@@ -48,12 +48,24 @@ typedef struct vfs_dcache_entry {
     char     path[VFS_DCACHE_PATH_MAX];
 } vfs_dcache_entry_t;
 
+typedef struct vfs_last_entry {
+    uint32_t gen;
+    uint16_t path_len;
+    uint64_t mflags;
+    vnode_t *vn;
+    char     path[VFS_DCACHE_PATH_MAX];
+} vfs_last_entry_t;
+
 static vfs_dcache_entry_t g_dcache[VFS_DCACHE_SIZE];
+static vfs_last_entry_t   g_last_dir;
+static vfs_last_entry_t   g_last_path;
 static uint32_t g_dcache_gen = 1;
 
 void vfs_dcache_invalidate(void) {
     if (++g_dcache_gen == 0) {
         memset(g_dcache, 0, sizeof(g_dcache));
+        g_last_dir.gen = 0;
+        g_last_path.gen = 0;
         g_dcache_gen = 1;
     }
     proc_invalidate_cwd_caches();
@@ -811,6 +823,18 @@ static __attribute__((noinline)) int vfs_lookup_path_slow(const char *cwd, const
             de->vn       = cur;
             cur->in_dcache = true;
             memcpy(de->path, norm, nlen + 1);
+            g_last_path.gen      = g_dcache_gen;
+            g_last_path.path_len = (uint16_t)nlen;
+            g_last_path.mflags   = mnt->flags;
+            g_last_path.vn       = cur;
+            memcpy(g_last_path.path, norm, nlen);
+            if (S_ISDIR(cur->mode)) {
+                g_last_dir.gen      = g_dcache_gen;
+                g_last_dir.path_len = (uint16_t)nlen;
+                g_last_dir.mflags   = mnt->flags;
+                g_last_dir.vn       = cur;
+                memcpy(g_last_dir.path, norm, nlen);
+            }
         }
         if (resolved_path) strcpy(resolved_path, cur_path);
         if (out_mflags) *out_mflags = mnt->flags;
@@ -990,19 +1014,91 @@ int vfs_lookup_parent_mflags(const char *cwd, const char *path,
     return vfs_lookup_path_mflags("/", norm, true, out_dir, resolved_dir, out_mflags);
 }
 
-int vfs_lookup_parent_fast(const char *path, vnode_t **out_dir,
-                           const char **out_leaf, size_t *out_leaf_len,
-                           uint64_t *out_mflags) {
-    if (!path || path[0] != '/') return -1;
-    proc_t *curp = proc_current();
-    if (__builtin_expect(curp && curp->fsuid != 0, 0)) return -1;
+int vfs_lookup_path_fast_noref(proc_t *p, const char *path, size_t plen,
+                               vnode_t **out_vn, uint64_t *out_mflags) {
+    if (!path || path[0] != '/' || plen <= 1 || plen >= VFS_DCACHE_PATH_MAX) return -1;
+    if (__builtin_expect(p && p->fsuid != 0, 0)) return -1;
+
+    if (__builtin_expect(g_last_path.gen == g_dcache_gen &&
+                         g_last_path.path_len == (uint16_t)plen &&
+                         memcmp(g_last_path.path, path, plen) == 0, 1)) {
+        *out_vn = g_last_path.vn;
+        if (out_mflags) *out_mflags = g_last_path.mflags;
+        return 0;
+    }
 
     uint32_t h = 2166136261U;
+    for (size_t i = 0; i < plen; i++) {
+        char c = path[i];
+        if (c == '/') {
+            char nx = path[i + 1];
+            if (nx == '\0' || nx == '/') return -1;
+            if (nx == '.' && (path[i + 2] == '\0' || path[i + 2] == '/' ||
+                              (path[i + 2] == '.' && (path[i + 3] == '\0' || path[i + 3] == '/')))) {
+                return -1;
+            }
+        }
+        h ^= (uint8_t)c;
+        h *= 16777619U;
+    }
+
+    vfs_dcache_entry_t *de = &g_dcache[h & (VFS_DCACHE_SIZE - 1)];
+    if (__builtin_expect(de->gen == g_dcache_gen && de->hash == h &&
+                         de->path_len == (uint16_t)plen &&
+                         memcmp(de->path, path, plen) == 0, 1)) {
+        g_last_path.gen      = g_dcache_gen;
+        g_last_path.path_len = (uint16_t)plen;
+        g_last_path.mflags   = de->mflags;
+        g_last_path.vn       = de->vn;
+        memcpy(g_last_path.path, path, plen);
+        *out_vn = de->vn;
+        if (out_mflags) *out_mflags = de->mflags;
+        return 0;
+    }
+    return -1;
+}
+
+int vfs_lookup_parent_fast(proc_t *p, const char *path, size_t plen,
+                           vnode_t **out_dir, const char **out_leaf,
+                           size_t *out_leaf_len, uint32_t *out_leaf_hash,
+                           uint64_t *out_mflags) {
+    if (!path || path[0] != '/') return -1;
+    if (__builtin_expect(p && p->fsuid != 0, 0)) return -1;
+
+    uint16_t ld_len = g_last_dir.path_len;
+    if (__builtin_expect(g_last_dir.gen == g_dcache_gen &&
+                         ld_len > 0 && plen > (size_t)ld_len + 1 &&
+                         path[ld_len] == '/' &&
+                         memcmp(g_last_dir.path, path, ld_len) == 0, 1)) {
+        const char *leaf = path + ld_len + 1;
+        size_t llen = plen - ld_len - 1;
+        if (__builtin_expect(llen <= MAX_NAME &&
+                             !(leaf[0] == '.' && (llen == 1 || (llen == 2 && leaf[1] == '.'))), 1)) {
+            uint32_t lh = 2166136261U;
+            bool clean = true;
+            for (size_t j = 0; j < llen; j++) {
+                uint8_t c = (uint8_t)leaf[j];
+                if (__builtin_expect(c == '/', 0)) { clean = false; break; }
+                lh ^= c;
+                lh *= 16777619U;
+            }
+            if (__builtin_expect(clean, 1)) {
+                *out_dir = g_last_dir.vn;
+                *out_leaf = leaf;
+                *out_leaf_len = llen;
+                *out_leaf_hash = lh;
+                if (out_mflags) *out_mflags = g_last_dir.mflags;
+                return 0;
+            }
+        }
+    }
+
+    if (plen >= VFS_DCACHE_PATH_MAX) return -1;
+    uint32_t h = 2166136261U;
     uint32_t dir_hash = 0;
+    uint32_t lh = 2166136261U;
     size_t last_slash = 0;
-    size_t i = 0;
-    while (path[i] != '\0') {
-        if (i >= VFS_DCACHE_PATH_MAX - 1) return -1;
+    for (size_t i = 0; i < plen; i++) {
         char c = path[i];
         if (c == '/') {
             char nx = path[i + 1];
@@ -1015,44 +1111,54 @@ int vfs_lookup_parent_fast(const char *path, vnode_t **out_dir,
                 last_slash = i;
                 dir_hash = h;
             }
+            lh = 2166136261U;
+        } else {
+            lh ^= (uint8_t)c;
+            lh *= 16777619U;
         }
         h ^= (uint8_t)c;
         h *= 16777619U;
-        i++;
     }
     if (last_slash == 0) return -1;
-    size_t leaf_len = i - last_slash - 1;
+    size_t leaf_len = plen - last_slash - 1;
     if (leaf_len == 0 || leaf_len > MAX_NAME) return -1;
 
     vfs_dcache_entry_t *de = &g_dcache[dir_hash & (VFS_DCACHE_SIZE - 1)];
     if (__builtin_expect(de->gen == g_dcache_gen && de->hash == dir_hash &&
                          de->path_len == (uint16_t)last_slash &&
                          memcmp(de->path, path, last_slash) == 0, 1)) {
-        vnode_ref(de->vn);
+        g_last_dir.gen      = g_dcache_gen;
+        g_last_dir.path_len = (uint16_t)last_slash;
+        g_last_dir.mflags   = de->mflags;
+        g_last_dir.vn       = de->vn;
+        memcpy(g_last_dir.path, path, last_slash);
         *out_dir = de->vn;
         *out_leaf = path + last_slash + 1;
         *out_leaf_len = leaf_len;
+        *out_leaf_hash = lh;
         if (out_mflags) *out_mflags = de->mflags;
         return 0;
     }
     return -1;
 }
 
-int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, vnode_t **out_dir,
-                               const char **out_leaf, size_t *out_leaf_len,
+int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, size_t plen,
+                               vnode_t **out_dir, const char **out_leaf,
+                               size_t *out_leaf_len, uint32_t *out_leaf_hash,
                                uint64_t *out_mflags) {
-    if (!p || !path || path[0] == '\0' || path[0] == '/') return -1;
+    if (!p || !path || plen == 0 || path[0] == '/') return -1;
     if (__builtin_expect(p->fsuid != 0, 0)) return -1;
     if (path[0] == '.' && (path[1] == '\0' || path[1] == '/' ||
                            (path[1] == '.' && (path[2] == '\0' || path[2] == '/')))) {
         return -1;
     }
+    if (plen >= VFS_DCACHE_PATH_MAX) return -1;
 
     size_t last_slash = 0;
-    size_t i = 0;
-    while (path[i] != '\0') {
-        if (i >= VFS_DCACHE_PATH_MAX - 1) return -1;
-        if (path[i] == '/') {
+    uint32_t lh = 2166136261U;
+    for (size_t i = 0; i < plen; i++) {
+        char c = path[i];
+        if (c == '/') {
             char nx = path[i + 1];
             if (nx == '\0' || nx == '/') return -1;
             if (nx == '.' && (path[i + 2] == '\0' || path[i + 2] == '/' ||
@@ -1060,19 +1166,31 @@ int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, vnode_t **out_dir,
                 return -1;
             }
             last_slash = i;
+            lh = 2166136261U;
+        } else {
+            lh ^= (uint8_t)c;
+            lh *= 16777619U;
         }
-        i++;
     }
 
     if (last_slash == 0) {
-        if (i == 0 || i > MAX_NAME) return -1;
-        if (vfs_get_cwd_dir(p, out_dir, out_mflags) < 0) return -1;
+        if (plen > MAX_NAME) return -1;
+        if (__builtin_expect(p->cwd_vn != NULL && p->cwd_cache_gen == g_dcache_gen, 1)) {
+            *out_dir = p->cwd_vn;
+            if (out_mflags) *out_mflags = p->cwd_mflags;
+        } else {
+            vnode_t *cdir = NULL;
+            if (vfs_get_cwd_dir(p, &cdir, out_mflags) < 0) return -1;
+            vnode_unref(cdir); /* p->cwd_vn holds the persistent ref */
+            *out_dir = p->cwd_vn;
+        }
         *out_leaf = path;
-        *out_leaf_len = i;
+        *out_leaf_len = plen;
+        *out_leaf_hash = lh;
         return 0;
     }
 
-    size_t leaf_len = i - last_slash - 1;
+    size_t leaf_len = plen - last_slash - 1;
     if (leaf_len == 0 || leaf_len > MAX_NAME) return -1;
 
     const char *cwd = p->cwd[0] ? p->cwd : "/";
@@ -1100,10 +1218,10 @@ int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, vnode_t **out_dir,
     if (__builtin_expect(de->gen == g_dcache_gen && de->hash == dir_hash &&
                          de->path_len == (uint16_t)dlen &&
                          memcmp(de->path, dir_buf, dlen) == 0, 1)) {
-        vnode_ref(de->vn);
         *out_dir = de->vn;
         *out_leaf = path + last_slash + 1;
         *out_leaf_len = leaf_len;
+        *out_leaf_hash = lh;
         if (out_mflags) *out_mflags = de->mflags;
         return 0;
     }
@@ -1615,14 +1733,21 @@ file_t *file_alloc(void) {
     file_t *f;
     if (__builtin_expect(g_file_cache_cnt > 0, 1)) {
         f = g_file_cache[--g_file_cache_cnt];
-        memset(f, 0, offsetof(file_t, path));
-        f->path[0] = '\0';
-    } else {
-        f = (file_t *)kmalloc(sizeof(file_t));
-        if (!f) return NULL;
-        memset(f, 0, offsetof(file_t, path));
-        f->path[0] = '\0';
+        /* Recycled cache entries keep all non-vnode fields pre-zeroed */
+        f->type        = FILE_TYPE_VNODE;
+        f->flags       = 0;
+        f->refcount    = 1;
+        f->offset      = 0;
+        f->vn          = NULL;
+        f->mount_gen   = 0;
+        f->mount_flags = 0;
+        f->path[0]     = '\0';
+        return f;
     }
+    f = (file_t *)kmalloc(sizeof(file_t));
+    if (!f) return NULL;
+    memset(f, 0, offsetof(file_t, path));
+    f->path[0] = '\0';
     f->refcount = 1;
     return f;
 }
@@ -1634,6 +1759,7 @@ void file_ref(file_t *f) {
 void file_unref(file_t *f) {
     if (!f) return;
     if (--f->refcount == 0) {
+        bool need_scrub = (f->type != FILE_TYPE_VNODE || f->is_memfd || f->pm_qos_dma_zero);
         if (f->pm_qos_dma_zero) {
             f->pm_qos_dma_zero = false;
             sched_pm_qos_dma_zero(-1);
@@ -1670,6 +1796,9 @@ void file_unref(file_t *f) {
             vnode_unref(f->vn);
         }
         if (__builtin_expect(g_file_cache_cnt < FILE_CACHE_MAX, 1)) {
+            if (__builtin_expect(need_scrub, 0)) {
+                memset(f, 0, offsetof(file_t, path));
+            }
             g_file_cache[g_file_cache_cnt++] = f;
         } else {
             kfree(f);
@@ -1986,6 +2115,39 @@ int fd_close(fd_table_t *t, int fd) {
         flock_release_posix(cur->tgid, f->vn->dev, f->vn->ino);
     }
     file_unref(f);
+    return 0;
+}
+
+int fd_close_vnode_fast(fd_table_t *t, int fd) {
+    file_t *f = t->entries[fd].file;
+    t->entries[fd].file = NULL;
+    t->entries[fd].fd_flags = 0;
+    t->vnode_mask[fd >> 6] &= ~(1ULL << (fd & 63));
+    if (fd < t->first_free_fd) t->first_free_fd = fd;
+    if (fd + 1 == t->max_fd) {
+        int m = fd;
+        while (m > 0 && !t->entries[m - 1].file) m--;
+        t->max_fd = m;
+    }
+    if (__builtin_expect(--f->refcount == 0, 1)) {
+        vnode_t *vn = f->vn;
+        if (__builtin_expect(vn != NULL, 1)) {
+            if (__builtin_expect(vn->lease_file == f, 0)) {
+                vn->lease_state = 0;
+                vn->lease_file = NULL;
+            }
+            if (__builtin_expect(vn->refcount > 1, 1)) {
+                vn->refcount--;
+            } else {
+                vnode_unref(vn);
+            }
+        }
+        if (__builtin_expect(g_file_cache_cnt < FILE_CACHE_MAX, 1)) {
+            g_file_cache[g_file_cache_cnt++] = f;
+        } else {
+            kfree(f);
+        }
+    }
     return 0;
 }
 

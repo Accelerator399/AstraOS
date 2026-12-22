@@ -1740,21 +1740,27 @@ static int ext4_vn_truncate(vnode_t *vn, off_t new_size) {
 }
 
 static int ext4_vn_stat(vnode_t *vn, struct kstat *st) {
-    memset(st, 0, sizeof(*st));
     ext4_vnode_data_t *ed = (ext4_vnode_data_t *)vn->fs_data;
-    st->st_dev       = vn->dev;
-    st->st_ino       = vn->ino;
-    st->st_mode      = vn->mode;
-    st->st_nlink     = vn->nlink;
-    st->st_uid       = vn->uid;
-    st->st_gid       = vn->gid;
-    st->st_rdev      = vn->rdev;
-    st->st_size      = vn->size;
-    st->st_blksize   = (int32_t)g_ext4.block_size;
-    st->st_blocks    = ed ? ed->raw.i_blocks_lo : ((vn->size + 511) / 512);
-    st->st_atime_sec = vn->atime;
-    st->st_mtime_sec = vn->mtime;
-    st->st_ctime_sec = vn->ctime;
+    st->st_dev        = vn->dev;
+    st->st_ino        = vn->ino;
+    st->st_mode       = vn->mode;
+    st->st_nlink      = vn->nlink;
+    st->st_uid        = vn->uid;
+    st->st_gid        = vn->gid;
+    st->st_rdev       = vn->rdev;
+    st->__pad1        = 0;
+    st->st_size       = vn->size;
+    st->st_blksize    = (int32_t)g_ext4.block_size;
+    st->__pad2        = 0;
+    st->st_blocks     = ed ? ed->raw.i_blocks_lo : ((vn->size + 511) / 512);
+    st->st_atime_sec  = vn->atime;
+    st->st_atime_nsec = 0;
+    st->st_mtime_sec  = vn->mtime;
+    st->st_mtime_nsec = 0;
+    st->st_ctime_sec  = vn->ctime;
+    st->st_ctime_nsec = 0;
+    st->__unused[0]   = 0;
+    st->__unused[1]   = 0;
     return 0;
 }
 

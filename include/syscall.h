@@ -266,6 +266,9 @@ int64_t fast_sys_net_handle(struct proc *p, uint64_t nr, uint64_t a0, uint64_t a
 void syscall_dispatch(trapframe_t *tf);
 uint64_t clock_realtime_ns(void);
 int64_t  clock_realtime_sec(void);
+extern bool     g_rt_sec_valid;
+extern int64_t  g_rt_sec_cached;
+extern uint64_t g_rt_next_sec_ticks;
 void     clock_realtime_adjust_ns(int64_t delta_ns);
 void     clock_reset_realtime(void);
 
@@ -327,6 +330,7 @@ size_t   inotify_fdinfo(kinotify_t *in, char *buf, size_t cap);
 void     inotify_emit(dev_t dev, ino_t ino, uint32_t mask, uint32_t cookie, const char *name);
 void     inotify_emit_path(const char *path, vnode_t *vn, uint32_t mask);
 uint32_t inotify_next_cookie(void);
+extern uint32_t g_xattr_count;
 void     xattr_purge_inode(dev_t dev, ino_t ino);
 bool     xattr_has_entries(void);
 uint32_t pidfd_poll_mask(file_t *f);

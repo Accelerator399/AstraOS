@@ -1364,30 +1364,49 @@ static int smart_vfs_lookup(const char *base, const char *path, bool follow_last
     return smart_vfs_lookup_mflags(base, path, follow_last, out_vn, resolved_path, NULL);
 }
 
+static inline uint32_t sysfs_fnv1a(const char *s, size_t n) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
 static void fill_statx_from_kstat(const struct kstat *st, uint32_t fs_flags, bool has_fs_flags,
                                   struct linux_statx *sx) {
-    memset(sx, 0, sizeof(*sx));
-    sx->stx_mask      = 0x7FFU; /* STATX_BASIC_STATS */
-    sx->stx_blksize   = (uint32_t)st->st_blksize;
-    if (has_fs_flags) {
-        sx->stx_attributes_mask = 0x74ULL; /* COMPR|IMMUTABLE|APPEND|NODUMP */
-        sx->stx_attributes      = (uint64_t)(fs_flags & 0x74U);
-    }
-    sx->stx_nlink     = st->st_nlink;
-    sx->stx_uid       = st->st_uid;
-    sx->stx_gid       = st->st_gid;
-    sx->stx_mode      = (uint16_t)st->st_mode;
-    sx->stx_ino       = st->st_ino;
-    sx->stx_size      = (uint64_t)st->st_size;
-    sx->stx_blocks    = (uint64_t)st->st_blocks;
-    sx->stx_atime.tv_sec = st->st_atime_sec;
-    sx->stx_mtime.tv_sec = st->st_mtime_sec;
-    sx->stx_ctime.tv_sec = st->st_ctime_sec;
-    sx->stx_btime.tv_sec = st->st_ctime_sec;
-    sx->stx_dev_major = (uint32_t)(st->st_dev >> 8);
-    sx->stx_dev_minor = (uint32_t)(st->st_dev & 0xFF);
-    sx->stx_rdev_major = (uint32_t)(st->st_rdev >> 8);
-    sx->stx_rdev_minor = (uint32_t)(st->st_rdev & 0xFF);
+    sx->stx_mask            = 0x7FFU; /* STATX_BASIC_STATS */
+    sx->stx_blksize         = (uint32_t)st->st_blksize;
+    sx->stx_attributes      = has_fs_flags ? (uint64_t)(fs_flags & 0x74U) : 0ULL;
+    sx->stx_nlink           = st->st_nlink;
+    sx->stx_uid             = st->st_uid;
+    sx->stx_gid             = st->st_gid;
+    sx->stx_mode            = (uint16_t)st->st_mode;
+    sx->__spare0[0]         = 0;
+    sx->stx_ino             = st->st_ino;
+    sx->stx_size            = (uint64_t)st->st_size;
+    sx->stx_blocks          = (uint64_t)st->st_blocks;
+    sx->stx_attributes_mask = has_fs_flags ? 0x74ULL : 0ULL;
+    sx->stx_atime.tv_sec    = st->st_atime_sec;
+    sx->stx_atime.tv_nsec   = 0;
+    sx->stx_atime.__reserved = 0;
+    sx->stx_btime.tv_sec    = st->st_ctime_sec;
+    sx->stx_btime.tv_nsec   = 0;
+    sx->stx_btime.__reserved = 0;
+    sx->stx_ctime.tv_sec    = st->st_ctime_sec;
+    sx->stx_ctime.tv_nsec   = 0;
+    sx->stx_ctime.__reserved = 0;
+    sx->stx_mtime.tv_sec    = st->st_mtime_sec;
+    sx->stx_mtime.tv_nsec   = 0;
+    sx->stx_mtime.__reserved = 0;
+    sx->stx_rdev_major      = (uint32_t)(st->st_rdev >> 8);
+    sx->stx_rdev_minor      = (uint32_t)(st->st_rdev & 0xFF);
+    sx->stx_dev_major       = (uint32_t)(st->st_dev >> 8);
+    sx->stx_dev_minor       = (uint32_t)(st->st_dev & 0xFF);
+    sx->stx_mnt_id          = 0;
+    sx->stx_dio_mem_align   = 0;
+    sx->stx_dio_offset_align = 0;
+    for (int i = 0; i < 12; i++) sx->__spare3[i] = 0;
 }
 
 int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
@@ -1463,7 +1482,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                     if (p->fsuid != 0 && (cmode & 02000) && !user_in_group(p, ngid)) {
                         cmode &= ~(mode_t)02000;
                     }
-                    int orc = tmpfs_open_or_create(cdir, path, llen, cmode,
+                    int orc = tmpfs_open_or_create(cdir, path, llen, sysfs_fnv1a(path, llen),
+                                                   cmode, p->fsuid, ngid,
                                                    (flags & O_EXCL) != 0, &created, &tvn);
                     if (orc == 0 && tvn && (created || (!S_ISLNK(tvn->mode) && !S_ISDIR(tvn->mode)))) {
                         if (created) {
@@ -1575,10 +1595,11 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 if (plen > 0 && path[plen - 1] != '/') {
                     const char *fp_leaf = NULL;
                     size_t fp_llen = 0;
+                    uint32_t fp_lhash = 0;
                     if (path[0] == '/' &&
-                        vfs_lookup_parent_fast(path, &fast_parent, &fp_leaf, &fp_llen, &fast_mflags) == 0 &&
+                        vfs_lookup_parent_fast(p, path, plen, &fast_parent, &fp_leaf, &fp_llen, &fp_lhash, &fast_mflags) == 0 &&
                         fast_parent && S_ISDIR(fast_parent->mode) && vnode_is_tmpfs(fast_parent) &&
-                        !(fast_mflags & MS_RDONLY) && vfs_check_perm(fast_parent, 2 | 1, false) == 0) {
+                        !(fast_mflags & MS_RDONLY) && (p->fsuid == 0 || vfs_check_perm(fast_parent, 2 | 1, false) == 0)) {
                         vnode_t *tvn = NULL;
                         bool created = false;
                         gid_t ngid = (fast_parent->mode & 02000) ? fast_parent->gid : p->fsgid;
@@ -1586,13 +1607,11 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                         if (p->fsuid != 0 && (cmode & 02000) && !user_in_group(p, ngid)) {
                             cmode &= ~(mode_t)02000;
                         }
-                        int orc = tmpfs_open_or_create(fast_parent, fp_leaf, fp_llen, cmode,
+                        int orc = tmpfs_open_or_create(fast_parent, fp_leaf, fp_llen, fp_lhash,
+                                                       cmode, p->fsuid, ngid,
                                                        (flags & O_EXCL) != 0, &created, &tvn);
                         if (orc == 0 && tvn && (created || (!S_ISLNK(tvn->mode) && !S_ISDIR(tvn->mode)))) {
                             if (created) {
-                                tvn->mode = (tvn->mode & S_IFMT) | cmode;
-                                tvn->uid  = p->fsuid;
-                                tvn->gid  = ngid;
                                 if (__builtin_expect(g_inotify_active > 0, 0)) {
                                     inotify_emit(fast_parent->dev, fast_parent->ino, IN_CREATE, 0, fp_leaf);
                                 }
@@ -1600,9 +1619,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                                 uint32_t acc = flags & O_ACCMODE;
                                 int want = ((acc == O_RDONLY || acc == O_RDWR) ? 4 : 0) |
                                            ((acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) ? 2 : 0);
-                                if (vfs_check_perm(tvn, want, false) < 0) {
+                                if (p->fsuid != 0 && vfs_check_perm(tvn, want, false) < 0) {
                                     vnode_unref(tvn);
-                                    vnode_unref(fast_parent);
                                     return -EACCES;
                                 }
                                 if ((flags & O_TRUNC) && S_ISREG(tvn->mode) && tvn->ops && tvn->ops->truncate) {
@@ -1610,7 +1628,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                                 }
                             }
                             file_t *tf = file_alloc();
-                            if (!tf) { vnode_unref(tvn); vnode_unref(fast_parent); return -ENOMEM; }
+                            if (!tf) { vnode_unref(tvn); return -ENOMEM; }
                             tf->type = FILE_TYPE_VNODE;
                             tf->flags = flags;
                             tf->vn = tvn;
@@ -1619,7 +1637,6 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                             tf->mount_gen = vfs_mount_gen();
                             memcpy(tf->path, path, plen + 1);
                             int tfd = fd_alloc(p->fdt, tf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
-                            vnode_unref(fast_parent);
                             if (tfd < 0) { file_unref(tf); return tfd; }
                             if (__builtin_expect(g_inotify_active > 0, 0)) {
                                 inotify_emit_path(tf->path, tvn, IN_OPEN);
@@ -1627,11 +1644,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                             return tfd;
                         }
                         if (tvn) vnode_unref(tvn);
-                        vnode_unref(fast_parent);
                         fast_parent = NULL;
                         if (orc == -EEXIST) return -EEXIST;
-                    } else if (fast_parent) {
-                        vnode_unref(fast_parent);
+                    } else {
                         fast_parent = NULL;
                     }
                     if (vfs_lookup_parent_mflags(base, path, &fast_parent, fast_leaf, fast_pdir, &fast_mflags) == 0 &&
@@ -1648,7 +1663,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                             if (p->fsuid != 0 && (cmode & 02000) && !user_in_group(p, ngid)) {
                                 cmode &= ~(mode_t)02000;
                             }
-                            int orc = tmpfs_open_or_create(fast_parent, fast_leaf, ll, cmode,
+                            int orc = tmpfs_open_or_create(fast_parent, fast_leaf, ll, sysfs_fnv1a(fast_leaf, ll),
+                                                           cmode, p->fsuid, ngid,
                                                            (flags & O_EXCL) != 0, &created, &tvn);
                             if (orc == 0 && tvn && (created || (!S_ISLNK(tvn->mode) && !S_ISDIR(tvn->mode)))) {
                                 if (created) {
@@ -2449,25 +2465,23 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (path[0] == '\0') return -ENOENT;
         /* Single-pass dcache parent fast path for absolute tmpfs unlink */
         if (__builtin_expect(!(flags & AT_REMOVEDIR) &&
-                             g_inotify_active == 0 && !xattr_has_entries() &&
+                             g_inotify_active == 0 && g_xattr_count == 0 &&
                              path[0] == '/', 0)) {
             vnode_t *fp_dir = NULL;
             const char *fp_leaf = NULL;
             size_t fp_llen = 0;
+            uint32_t fp_lhash = 0;
             uint64_t fp_mf = 0;
-            if (vfs_lookup_parent_fast(path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf) == 0 &&
+            if (vfs_lookup_parent_fast(p, path, (size_t)rc, &fp_dir, &fp_leaf, &fp_llen, &fp_lhash, &fp_mf) == 0 &&
                 fp_dir && S_ISDIR(fp_dir->mode) && vnode_is_tmpfs(fp_dir) &&
                 !(fp_mf & MS_RDONLY) && !(fp_dir->fs_flags & (0x10U | 0x20U)) &&
-                vfs_check_perm(fp_dir, 2 | 1, false) == 0) {
-                int urc = tmpfs_unlink_fast(fp_dir, fp_leaf, fp_llen);
-                vnode_unref(fp_dir);
-                return urc;
+                (p->fsuid == 0 || vfs_check_perm(fp_dir, 2 | 1, false) == 0)) {
+                return tmpfs_unlink_fast(fp_dir, fp_leaf, fp_llen, fp_lhash);
             }
-            if (fp_dir) vnode_unref(fp_dir);
         }
         /* Single-component relative tmpfs unlink fast path using cached cwd_vn */
         if (__builtin_expect(dirfd == AT_FDCWD && !(flags & AT_REMOVEDIR) &&
-                             g_inotify_active == 0 && !xattr_has_entries() &&
+                             g_inotify_active == 0 && g_xattr_count == 0 &&
                              path[0] != '/' &&
                              !(path[0] == '.' && (path[1] == '\0' || (path[1] == '.' && path[2] == '\0'))), 0)) {
             const char *sl = path;
@@ -2478,8 +2492,9 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 if (vfs_get_cwd_dir(p, &cdir, &cmf) == 0 && cdir &&
                     S_ISDIR(cdir->mode) && vnode_is_tmpfs(cdir) &&
                     !(cmf & MS_RDONLY) && !(cdir->fs_flags & (0x10U | 0x20U)) &&
-                    vfs_check_perm(cdir, 2 | 1, false) == 0) {
-                    int urc = tmpfs_unlink_fast(cdir, path, (size_t)(sl - path));
+                    (p->fsuid == 0 || vfs_check_perm(cdir, 2 | 1, false) == 0)) {
+                    size_t nlen = (size_t)(sl - path);
+                    int urc = tmpfs_unlink_fast(cdir, path, nlen, sysfs_fnv1a(path, nlen));
                     vnode_unref(cdir);
                     return urc;
                 }
@@ -5055,6 +5070,24 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 
 /* ==================== Lightweight C Syscall Fast Path (Small Stack Frames) ==================== */
 
+static inline int fast_fd_alloc_vnode(proc_t *p, file_t *f, uint32_t fd_flags) {
+    fd_table_t *t = p->fdt;
+    int limit = MAX_FD;
+    if (p->rlimits[7].rlim_cur < (uint64_t)limit) {
+        limit = (int)p->rlimits[7].rlim_cur;
+    }
+    int fd = t->first_free_fd;
+    if (__builtin_expect(fd < limit && !t->entries[fd].file, 1)) {
+        t->entries[fd].file = f;
+        t->entries[fd].fd_flags = fd_flags;
+        t->vnode_mask[fd >> 6] |= (1ULL << (fd & 63));
+        if (fd >= t->max_fd) t->max_fd = fd + 1;
+        t->first_free_fd = fd + 1;
+        return fd;
+    }
+    return fd_alloc(t, f, fd_flags, 0);
+}
+
 static __attribute__((noinline)) int64_t fast_sys_fstat_vn(vnode_t *vn, vaddr_t ubuf) {
     struct kstat st;
     vn->ops->stat(vn, &st);
@@ -5070,11 +5103,51 @@ static __attribute__((noinline)) int64_t fast_sys_statx_empty(proc_t *p, int dir
     if (f->type != FILE_TYPE_VNODE || !f->vn || !f->vn->ops || !f->vn->ops->stat) {
         return FAST_SYSCALL_FALLBACK;
     }
-    struct kstat st;
-    f->vn->ops->stat(f->vn, &st);
-    bool has_ff = (S_ISREG(f->vn->mode) || S_ISDIR(f->vn->mode));
     struct linux_statx sx;
-    fill_statx_from_kstat(&st, has_ff ? f->vn->fs_flags : 0, has_ff, &sx);
+    if (vnode_is_tmpfs(f->vn)) {
+        tmpfs_fill_statx(f->vn, &sx);
+    } else {
+        struct kstat st;
+        f->vn->ops->stat(f->vn, &st);
+        bool has_ff = (S_ISREG(f->vn->mode) || S_ISDIR(f->vn->mode));
+        fill_statx_from_kstat(&st, has_ff ? f->vn->fs_flags : 0, has_ff, &sx);
+    }
+    return (copy_to_user(ubuf, &sx, sizeof(sx)) < 0) ? -EFAULT : 0;
+}
+
+static __attribute__((noinline)) int64_t fast_sys_statx_path(proc_t *p, int dirfd, vaddr_t upath,
+                                                             int flags, uint32_t req_mask, vaddr_t ubuf) {
+    if ((flags & ~0x7900) != 0 || (flags & 0x6000) == 0x6000) return -EINVAL;
+    if ((req_mask & 0x80000000U) != 0) return -EINVAL;
+    char path[128];
+    int plen = copy_str_from_user(path, upath, sizeof(path));
+    if (plen <= 0) return FAST_SYSCALL_FALLBACK;
+    vnode_t *vn = NULL;
+    bool need_unref = false;
+    if (path[0] == '/' && vfs_lookup_path_fast_noref(p, path, (size_t)plen, &vn, NULL) == 0) {
+        /* Hit dcache/last-path without refcount churn */
+    } else {
+        const char *base = (path[0] == '/') ? "/" : (dirfd == AT_FDCWD ? p->cwd : NULL);
+        if (!base) return FAST_SYSCALL_FALLBACK;
+        if (vfs_lookup_path_mflags(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, NULL, NULL) < 0 || !vn) {
+            return FAST_SYSCALL_FALLBACK;
+        }
+        need_unref = true;
+    }
+    if (!vn->ops || !vn->ops->stat) {
+        if (need_unref) vnode_unref(vn);
+        return FAST_SYSCALL_FALLBACK;
+    }
+    struct linux_statx sx;
+    if (vnode_is_tmpfs(vn)) {
+        tmpfs_fill_statx(vn, &sx);
+    } else {
+        struct kstat st;
+        vn->ops->stat(vn, &st);
+        bool has_ff = (S_ISREG(vn->mode) || S_ISDIR(vn->mode));
+        fill_statx_from_kstat(&st, has_ff ? vn->fs_flags : 0, has_ff, &sx);
+    }
+    if (need_unref) vnode_unref(vn);
     return (copy_to_user(ubuf, &sx, sizeof(sx)) < 0) ? -EFAULT : 0;
 }
 
@@ -5093,21 +5166,27 @@ static __attribute__((noinline)) int64_t fast_sys_fstatat_path(proc_t *p, int di
         }
     }
     char path[128];
-    int rc = copy_str_from_user(path, upath, sizeof(path));
-    if (rc < 0) return FAST_SYSCALL_FALLBACK;
-    const char *base = (path[0] == '/') ? "/" : (dirfd == AT_FDCWD ? p->cwd : NULL);
-    if (!base) return FAST_SYSCALL_FALLBACK;
+    int plen = copy_str_from_user(path, upath, sizeof(path));
+    if (plen <= 0) return FAST_SYSCALL_FALLBACK;
     vnode_t *vn = NULL;
-    if (vfs_lookup_path_mflags(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, NULL, NULL) < 0 || !vn) {
-        return FAST_SYSCALL_FALLBACK;
+    bool need_unref = false;
+    if (path[0] == '/' && vfs_lookup_path_fast_noref(p, path, (size_t)plen, &vn, NULL) == 0) {
+        /* Hit dcache/last-path without refcount churn */
+    } else {
+        const char *base = (path[0] == '/') ? "/" : (dirfd == AT_FDCWD ? p->cwd : NULL);
+        if (!base) return FAST_SYSCALL_FALLBACK;
+        if (vfs_lookup_path_mflags(base, path, !(flags & AT_SYMLINK_NOFOLLOW), &vn, NULL, NULL) < 0 || !vn) {
+            return FAST_SYSCALL_FALLBACK;
+        }
+        need_unref = true;
     }
     if (!vn->ops || !vn->ops->stat) {
-        vnode_unref(vn);
+        if (need_unref) vnode_unref(vn);
         return FAST_SYSCALL_FALLBACK;
     }
     struct kstat st;
     vn->ops->stat(vn, &st);
-    vnode_unref(vn);
+    if (need_unref) vnode_unref(vn);
     return (copy_to_user(ubuf, &st, sizeof(st)) < 0) ? -EFAULT : 0;
 }
 
@@ -5125,14 +5204,15 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
         vnode_t *fp_dir = NULL;
         const char *fp_leaf = NULL;
         size_t fp_llen = 0;
+        uint32_t fp_lhash = 0;
         uint64_t fp_mf = 0;
         int lrc = (path[0] == '/')
-                  ? vfs_lookup_parent_fast(path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf)
-                  : vfs_lookup_parent_fast_rel(p, path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf);
+                  ? vfs_lookup_parent_fast(p, path, (size_t)plen, &fp_dir, &fp_leaf, &fp_llen, &fp_lhash, &fp_mf)
+                  : vfs_lookup_parent_fast_rel(p, path, (size_t)plen, &fp_dir, &fp_leaf, &fp_llen, &fp_lhash, &fp_mf);
         if (lrc == 0 &&
             fp_dir && S_ISDIR(fp_dir->mode) && vnode_is_tmpfs(fp_dir) &&
             !(fp_mf & MS_RDONLY) && !(fp_dir->fs_flags & (0x10U | 0x20U)) &&
-            vfs_check_perm(fp_dir, 2 | 1, false) == 0) {
+            (p->fsuid == 0 || vfs_check_perm(fp_dir, 2 | 1, false) == 0)) {
             vnode_t *tvn = NULL;
             bool created = false;
             gid_t ngid = (fp_dir->mode & 02000) ? fp_dir->gid : p->fsgid;
@@ -5140,31 +5220,30 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
             if (p->fsuid != 0 && (cmode & 02000) && !user_in_group(p, ngid)) {
                 cmode &= ~(mode_t)02000;
             }
-            int orc = tmpfs_open_or_create(fp_dir, fp_leaf, fp_llen, cmode,
+            int orc = tmpfs_open_or_create(fp_dir, fp_leaf, fp_llen, fp_lhash,
+                                           cmode, p->fsuid, ngid,
                                            (flags & O_EXCL) != 0, &created, &tvn);
             if (orc == 0 && tvn && (created || (!S_ISLNK(tvn->mode) && !S_ISDIR(tvn->mode)))) {
                 if (created) {
-                    tvn->mode = (tvn->mode & S_IFMT) | cmode;
-                    tvn->uid  = p->fsuid;
-                    tvn->gid  = ngid;
                     if (__builtin_expect(g_inotify_active > 0, 0)) {
                         inotify_emit(fp_dir->dev, fp_dir->ino, IN_CREATE, 0, fp_leaf);
                     }
                 } else {
-                    uint32_t acc = flags & O_ACCMODE;
-                    int want = ((acc == O_RDONLY || acc == O_RDWR) ? 4 : 0) |
-                               ((acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) ? 2 : 0);
-                    if (vfs_check_perm(tvn, want, false) < 0) {
-                        vnode_unref(tvn);
-                        vnode_unref(fp_dir);
-                        return -EACCES;
+                    if (__builtin_expect(p->fsuid != 0, 0)) {
+                        uint32_t acc = flags & O_ACCMODE;
+                        int want = ((acc == O_RDONLY || acc == O_RDWR) ? 4 : 0) |
+                                   ((acc == O_WRONLY || acc == O_RDWR || (flags & O_TRUNC)) ? 2 : 0);
+                        if (vfs_check_perm(tvn, want, false) < 0) {
+                            vnode_unref(tvn);
+                            return -EACCES;
+                        }
                     }
                     if ((flags & O_TRUNC) && S_ISREG(tvn->mode) && tvn->ops && tvn->ops->truncate) {
                         tvn->ops->truncate(tvn, 0);
                     }
                 }
                 file_t *tf = file_alloc();
-                if (!tf) { vnode_unref(tvn); vnode_unref(fp_dir); return -ENOMEM; }
+                if (!tf) { vnode_unref(tvn); return -ENOMEM; }
                 tf->type = FILE_TYPE_VNODE;
                 tf->flags = flags;
                 tf->vn = tvn;
@@ -5186,8 +5265,7 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
                         tf->path[0] = '\0';
                     }
                 }
-                int tfd = fd_alloc(p->fdt, tf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
-                vnode_unref(fp_dir);
+                int tfd = fast_fd_alloc_vnode(p, tf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
                 if (tfd < 0) { file_unref(tf); return tfd; }
                 if (__builtin_expect(g_inotify_active > 0, 0)) {
                     inotify_emit_path(tf->path, tvn, IN_OPEN);
@@ -5195,38 +5273,53 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
                 return tfd;
             }
             if (tvn) vnode_unref(tvn);
-            vnode_unref(fp_dir);
             if (orc == -EEXIST) return -EEXIST;
-        } else if (fp_dir) {
-            vnode_unref(fp_dir);
         }
         return FAST_SYSCALL_FALLBACK;
     }
 
-    if ((flags & O_CREAT) || (flags & O_TRUNC) || g_inotify_active > 0) {
+    if ((flags & O_TRUNC) || g_inotify_active > 0) {
         return FAST_SYSCALL_FALLBACK;
     }
     /* Fast non-O_CREAT dcache hit for regular files */
-    const char *base = (path[0] == '/') ? "/" : p->cwd;
     vnode_t *vn = NULL;
     uint64_t mf = 0;
-    if (vfs_lookup_path_mflags(base, path, !(flags & O_NOFOLLOW), &vn, NULL, &mf) < 0 || !vn) {
-        return FAST_SYSCALL_FALLBACK;
-    }
-    if (!S_ISREG(vn->mode) || ((flags & O_NOATIME) && p->fsuid != 0 && p->fsuid != vn->uid)) {
-        vnode_unref(vn);
-        return FAST_SYSCALL_FALLBACK;
-    }
-    uint32_t acc = flags & O_ACCMODE;
-    if ((acc == O_WRONLY || acc == O_RDWR) && (mf & MS_RDONLY)) {
-        vnode_unref(vn);
-        return -EROFS;
-    }
-    int want = ((acc == O_RDONLY || acc == O_RDWR) ? 4 : 0) |
-               ((acc == O_WRONLY || acc == O_RDWR) ? 2 : 0);
-    if (vfs_check_perm(vn, want, false) < 0) {
-        vnode_unref(vn);
-        return -EACCES;
+    if (path[0] == '/' && vfs_lookup_path_fast_noref(p, path, (size_t)plen, &vn, &mf) == 0) {
+        if (!S_ISREG(vn->mode) || ((flags & O_NOATIME) && p->fsuid != 0 && p->fsuid != vn->uid)) {
+            return FAST_SYSCALL_FALLBACK;
+        }
+        uint32_t acc = flags & O_ACCMODE;
+        if ((acc == O_WRONLY || acc == O_RDWR) && (mf & MS_RDONLY)) {
+            return -EROFS;
+        }
+        if (__builtin_expect(p->fsuid != 0, 0)) {
+            int want = ((acc == O_RDONLY || acc == O_RDWR) ? 4 : 0) |
+                       ((acc == O_WRONLY || acc == O_RDWR) ? 2 : 0);
+            if (vfs_check_perm(vn, want, false) < 0) return -EACCES;
+        }
+        vn->refcount++;
+    } else {
+        const char *base = (path[0] == '/') ? "/" : p->cwd;
+        if (vfs_lookup_path_mflags(base, path, !(flags & O_NOFOLLOW), &vn, NULL, &mf) < 0 || !vn) {
+            return FAST_SYSCALL_FALLBACK;
+        }
+        if (!S_ISREG(vn->mode) || ((flags & O_NOATIME) && p->fsuid != 0 && p->fsuid != vn->uid)) {
+            vnode_unref(vn);
+            return FAST_SYSCALL_FALLBACK;
+        }
+        uint32_t acc = flags & O_ACCMODE;
+        if ((acc == O_WRONLY || acc == O_RDWR) && (mf & MS_RDONLY)) {
+            vnode_unref(vn);
+            return -EROFS;
+        }
+        if (__builtin_expect(p->fsuid != 0, 0)) {
+            int want = ((acc == O_RDONLY || acc == O_RDWR) ? 4 : 0) |
+                       ((acc == O_WRONLY || acc == O_RDWR) ? 2 : 0);
+            if (vfs_check_perm(vn, want, false) < 0) {
+                vnode_unref(vn);
+                return -EACCES;
+            }
+        }
     }
     file_t *tf = file_alloc();
     if (!tf) { vnode_unref(vn); return -ENOMEM; }
@@ -5251,13 +5344,13 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
             tf->path[0] = '\0';
         }
     }
-    int tfd = fd_alloc(p->fdt, tf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0, 0);
+    int tfd = fast_fd_alloc_vnode(p, tf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
     if (tfd < 0) { file_unref(tf); return tfd; }
     return tfd;
 }
 
 static __attribute__((noinline)) int64_t fast_sys_unlinkat(proc_t *p, int dirfd, vaddr_t upath, int flags) {
-    if ((flags & AT_REMOVEDIR) || flags != 0 || g_inotify_active > 0 || xattr_has_entries()) {
+    if (flags != 0 || g_inotify_active > 0 || g_xattr_count > 0) {
         return FAST_SYSCALL_FALLBACK;
     }
     char path[128];
@@ -5267,24 +5360,22 @@ static __attribute__((noinline)) int64_t fast_sys_unlinkat(proc_t *p, int dirfd,
     vnode_t *fp_dir = NULL;
     const char *fp_leaf = NULL;
     size_t fp_llen = 0;
+    uint32_t fp_lhash = 0;
     uint64_t fp_mf = 0;
     int lrc;
     if (path[0] == '/') {
-        lrc = vfs_lookup_parent_fast(path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf);
+        lrc = vfs_lookup_parent_fast(p, path, (size_t)plen, &fp_dir, &fp_leaf, &fp_llen, &fp_lhash, &fp_mf);
     } else if (dirfd == AT_FDCWD) {
-        lrc = vfs_lookup_parent_fast_rel(p, path, &fp_dir, &fp_leaf, &fp_llen, &fp_mf);
+        lrc = vfs_lookup_parent_fast_rel(p, path, (size_t)plen, &fp_dir, &fp_leaf, &fp_llen, &fp_lhash, &fp_mf);
     } else {
         return FAST_SYSCALL_FALLBACK;
     }
     if (lrc == 0 &&
         fp_dir && S_ISDIR(fp_dir->mode) && vnode_is_tmpfs(fp_dir) &&
         !(fp_mf & MS_RDONLY) && !(fp_dir->fs_flags & (0x10U | 0x20U)) &&
-        vfs_check_perm(fp_dir, 2 | 1, false) == 0) {
-        int urc = tmpfs_unlink_fast(fp_dir, fp_leaf, fp_llen);
-        vnode_unref(fp_dir);
-        return urc;
+        (p->fsuid == 0 || vfs_check_perm(fp_dir, 2 | 1, false) == 0)) {
+        return tmpfs_unlink_fast(fp_dir, fp_leaf, fp_llen, fp_lhash);
     }
-    if (fp_dir) vnode_unref(fp_dir);
     return FAST_SYSCALL_FALLBACK;
 }
 
@@ -5523,11 +5614,14 @@ int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
         return fast_sys_fstat_vn(f->vn, a1);
     }
     case SYS_statx: {
-        if ((a2 & AT_EMPTY_PATH) == 0) return FAST_SYSCALL_FALLBACK;
-        char c0 = 1;
-        if (copy_from_user(&c0, a1, 1) < 0) return -EFAULT;
-        if (c0 != '\0') return FAST_SYSCALL_FALLBACK;
-        return fast_sys_statx_empty(p, (int)(int32_t)a0, a4, (uint32_t)a3, (int)a2);
+        if (a2 & AT_EMPTY_PATH) {
+            char c0 = 1;
+            if (copy_from_user(&c0, a1, 1) < 0) return -EFAULT;
+            if (c0 == '\0') {
+                return fast_sys_statx_empty(p, (int)(int32_t)a0, a4, (uint32_t)a3, (int)a2);
+            }
+        }
+        return fast_sys_statx_path(p, (int)(int32_t)a0, a1, (int)a2, (uint32_t)a3, a4);
     }
     case SYS_fstatat:
         return fast_sys_fstatat_path(p, (int)(int32_t)a0, a1, a2, (int)a3);
@@ -5537,10 +5631,10 @@ int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
         file_t *f = fd_get(p->fdt, (int)a0);
         if (!f) return -EBADF;
         if (f->type != FILE_TYPE_VNODE || g_flock_count > 0 || g_inotify_active > 0 ||
-            f->pm_qos_dma_zero) {
+            f->pm_qos_dma_zero || f->is_memfd) {
             return FAST_SYSCALL_FALLBACK;
         }
-        return fd_close(p->fdt, (int)a0);
+        return fd_close_vnode_fast(p->fdt, (int)a0);
     }
     case SYS_unlinkat:
         return fast_sys_unlinkat(p, (int)(int32_t)a0, a1, (int)a2);
