@@ -1342,33 +1342,33 @@ int mm_ensure_user_writable(mm_struct_t *mm, vaddr_t va, size_t len) {
 
 int copy_from_user(void *kdst, vaddr_t usrc, size_t len) {
     if (len == 0) return 0;
-    proc_t *p = proc_current();
-    if (!p || !p->mm) return -EFAULT;
-    if (usrc < PAGE_SIZE || usrc >= USER_VA_MAX || len > USER_VA_MAX - usrc) return -EFAULT;
+    proc_t *p = g_current;
+    if (__builtin_expect(!p || !p->mm, 0)) return -EFAULT;
+    if (__builtin_expect(usrc < PAGE_SIZE || usrc >= USER_VA_MAX || len > USER_VA_MAX - usrc, 0)) return -EFAULT;
     return arch_uaccess_copy(kdst, (const void *)usrc, len);
 }
 
 int copy_to_user(vaddr_t udst, const void *ksrc, size_t len) {
     if (len == 0) return 0;
-    proc_t *p = proc_current();
-    if (!p || !p->mm) return -EFAULT;
-    if (udst < PAGE_SIZE || udst >= USER_VA_MAX || len > USER_VA_MAX - udst) return -EFAULT;
+    proc_t *p = g_current;
+    if (__builtin_expect(!p || !p->mm, 0)) return -EFAULT;
+    if (__builtin_expect(udst < PAGE_SIZE || udst >= USER_VA_MAX || len > USER_VA_MAX - udst, 0)) return -EFAULT;
     return arch_uaccess_copy((void *)udst, ksrc, len);
 }
 
 int uaccess_is_zero(vaddr_t usrc, size_t len) {
     if (len == 0) return 1;
-    proc_t *p = proc_current();
-    if (!p || !p->mm) return -EFAULT;
-    if (usrc < PAGE_SIZE || usrc >= USER_VA_MAX || len > USER_VA_MAX - usrc) return -EFAULT;
+    proc_t *p = g_current;
+    if (__builtin_expect(!p || !p->mm, 0)) return -EFAULT;
+    if (__builtin_expect(usrc < PAGE_SIZE || usrc >= USER_VA_MAX || len > USER_VA_MAX - usrc, 0)) return -EFAULT;
     int rc = arch_uaccess_is_zero((const void *)usrc, len);
     return (rc < 0) ? -EFAULT : rc;
 }
 
 int copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen) {
-    proc_t *p = proc_current();
-    if (!p || !p->mm || maxlen == 0) return -EFAULT;
-    if (usrc < PAGE_SIZE || usrc >= USER_VA_MAX) return -EFAULT;
+    proc_t *p = g_current;
+    if (__builtin_expect(!p || !p->mm || maxlen == 0, 0)) return -EFAULT;
+    if (__builtin_expect(usrc < PAGE_SIZE || usrc >= USER_VA_MAX, 0)) return -EFAULT;
     size_t avail = (size_t)(USER_VA_MAX - usrc);
     size_t cap = maxlen - 1;
     size_t limit = (cap < avail) ? cap : avail;

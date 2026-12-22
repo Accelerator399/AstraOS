@@ -200,6 +200,10 @@ void     arch_user_access_end(void);
 int      arch_uaccess_copy(void *dst, const void *src, size_t len);
 int      arch_uaccess_is_zero(const void *src, size_t len);
 ssize_t  arch_uaccess_strncpy(char *kdst, const char *usrc, size_t limit);
+ssize_t  arch_uaccess_match_dir_leaf(const char *usrc, const char *dir_path, size_t dir_len,
+                                     char *leaf_out, uint32_t *hash_out);
+int      arch_sigframe_write(void *usp, const trapframe_t *tf, const uint64_t meta[9]);
+int      arch_sigframe_read(const void *usp, trapframe_t *tf, uint64_t out_hdr[5]);
 void     arch_zero_page(void *kva);
 void     arch_copy_page(void *dst, const void *src);
 #if defined(ARCH_LOONGARCH64)

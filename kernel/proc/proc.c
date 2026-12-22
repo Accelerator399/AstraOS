@@ -1675,15 +1675,25 @@ typedef struct sig_frame {
 
 _Static_assert(sizeof(linux_siginfo_t) == 128, "siginfo_t must be 128 bytes");
 _Static_assert(offsetof(sig_frame_t, uc) == 128, "rt_sigframe uc offset must be 128");
+_Static_assert(offsetof(sig_frame_t, uc.uc_stack_sp) == 144, "uc_stack_sp offset must be 144");
+_Static_assert(offsetof(sig_frame_t, uc.uc_stack_flags) == 152, "uc_stack_flags offset must be 152");
+_Static_assert(offsetof(sig_frame_t, uc.uc_stack_size) == 160, "uc_stack_size offset must be 160");
+_Static_assert(offsetof(sig_frame_t, uc.uc_sigmask) == 168, "uc_sigmask offset must be 168");
 _Static_assert(offsetof(sig_frame_t, saved_status) == offsetof(sig_frame_t, magic) + 8,
                "sig_frame magic and saved_status must be contiguous");
 #if defined(ARCH_RISCV64)
 _Static_assert(offsetof(sig_frame_t, uc.mc_gregs) == 304, "RV64 uc_mcontext must be at sp+304");
+_Static_assert(offsetof(sig_frame_t, magic) == 1088, "RV64 sig_frame magic must be at +1088");
+_Static_assert(offsetof(trapframe_t, sepc) == 256, "RV64 trapframe sepc must be at +256");
+_Static_assert(offsetof(trapframe_t, sstatus) == 264, "RV64 trapframe sstatus must be at +264");
 #elif defined(ARCH_LOONGARCH64)
 _Static_assert(offsetof(sig_frame_t, uc.mc_pc) == 304, "LA64 mc_pc must be at sp+304");
 _Static_assert(offsetof(sig_frame_t, uc.mc_gregs) == 312, "LA64 mc_gregs must be at sp+312");
+_Static_assert(offsetof(sig_frame_t, magic) == 576, "LA64 sig_frame magic must be at +576");
 _Static_assert(offsetof(sig_frame_t, magic) == offsetof(sig_frame_t, uc) + sizeof(linux_ucontext_t),
                "LA64 uc and magic must be contiguous");
+_Static_assert(offsetof(trapframe_t, era) == 256, "LA64 trapframe era must be at +256");
+_Static_assert(offsetof(trapframe_t, prmd) == 264, "LA64 trapframe prmd must be at +264");
 #endif
 
 #define SIGFRAME_MAGIC 0x516F52614D452026ULL
@@ -1881,52 +1891,40 @@ recheck:
             switched_alt = true;
         }
         vaddr_t usp = ALIGN_DOWN(stack_top - sizeof(sig_frame_t) - 16, 16);
-        sig_frame_t sf;
-        memset(&sf, 0, offsetof(sig_frame_t, uc.mc_gregs));
-        sf.info.si_signo = sig;
-        sf.info.si_errno = 0;
-        sf.info.si_code  = scode;
+        if (__builtin_expect(usp < PAGE_SIZE || usp >= USER_VA_MAX ||
+                             sizeof(sig_frame_t) > USER_VA_MAX - usp, 0)) {
+            int code = SIGSEGV | ((p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
+            proc_exit(code, true);
+            return;
+        }
+        uint64_t base_mask = p->has_saved_sigmask ? p->saved_sigmask : p->sig_mask;
+        int32_t uc_stack_flags = (p->sas_ss_flags & SS_DISABLE) ? SS_DISABLE :
+                                 ((on_alt ? SS_ONSTACK : 0) | (p->sas_ss_flags & (int)SS_AUTODISARM));
+        uint64_t meta[9];
+        meta[0] = (uint64_t)(uint32_t)sig;
+        meta[1] = (uint64_t)(uint32_t)scode;
         if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) && scode > 0) {
-            sf.info.si_addr = saddr;
+            meta[2] = saddr;
+            meta[3] = 0;
         } else {
             uint32_t suid = p->uid;
             if (spid > 0 && spid != p->pid) {
                 proc_t *sp = proc_find(spid);
                 if (sp) suid = sp->uid;
             }
-            sf.info.si_pid   = spid;
-            sf.info.si_uid   = suid;
-            sf.info.si_value = saddr;
+            meta[2] = (uint64_t)(uint32_t)spid | ((uint64_t)suid << 32);
+            meta[3] = saddr;
         }
-        sf.uc.uc_stack_sp    = p->sas_ss_sp;
-        sf.uc.uc_stack_flags = (p->sas_ss_flags & SS_DISABLE) ? SS_DISABLE :
-                               ((on_alt ? SS_ONSTACK : 0) | (p->sas_ss_flags & (int)SS_AUTODISARM));
-        sf.uc.uc_stack_size  = p->sas_ss_size;
-        uint64_t base_mask = p->has_saved_sigmask ? p->saved_sigmask : p->sig_mask;
-        sf.uc.uc_sigmask[0] = base_mask;
-        sf.magic = SIGFRAME_MAGIC;
-#if defined(ARCH_RISCV64)
-        sf.saved_status = tf->sstatus;
-        sf.uc.mc_gregs[0] = tf->sepc;
-        memcpy(&sf.uc.mc_gregs[1], &tf->regs[1], 31 * sizeof(uint64_t));
-        if (copy_to_user(usp, &sf, offsetof(sig_frame_t, uc.mc_fstate)) < 0 ||
-            copy_to_user(usp + offsetof(sig_frame_t, magic), &sf.magic, 16) < 0) {
+        meta[4] = p->sas_ss_sp;
+        meta[5] = (uint64_t)(uint32_t)uc_stack_flags;
+        meta[6] = p->sas_ss_size;
+        meta[7] = base_mask;
+        meta[8] = SIGFRAME_MAGIC;
+        if (__builtin_expect(arch_sigframe_write((void *)usp, tf, meta) < 0, 0)) {
             int code = SIGSEGV | ((p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
             proc_exit(code, true);
             return;
         }
-#elif defined(ARCH_LOONGARCH64)
-        sf.uc.mc_flags = 0;
-        sf.uc._mc_pad = 0;
-        sf.saved_status = tf->prmd;
-        sf.uc.mc_pc = tf->era;
-        memcpy(sf.uc.mc_gregs, tf->regs, 32 * sizeof(uint64_t));
-        if (copy_to_user(usp, &sf, sizeof(sf)) < 0) {
-            int code = SIGSEGV | ((p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
-            proc_exit(code, true);
-            return;
-        }
-#endif
 
         if (switched_alt && ((uint32_t)p->sas_ss_flags & SS_AUTODISARM)) {
             p->sas_ss_sp    = 0;
@@ -1962,55 +1960,41 @@ recheck:
 
 int64_t proc_sigreturn(trapframe_t *tf) {
     proc_t *p = g_current;
-    if (!p || !p->mm) return -EINVAL;
+    if (__builtin_expect(!p || !p->mm, 0)) return -EINVAL;
     vaddr_t usp = tf_get_sp(tf);
-    uint64_t tail[2];
-    if (copy_from_user(tail, usp + offsetof(sig_frame_t, magic), sizeof(tail)) < 0 ||
-        tail[0] != SIGFRAME_MAGIC) {
+    if (__builtin_expect(usp < PAGE_SIZE || usp >= USER_VA_MAX ||
+                         sizeof(sig_frame_t) > USER_VA_MAX - usp, 0)) {
         return -EFAULT;
     }
-    uint64_t saved_status = tail[1];
-    struct {
-        uint64_t uc_stack_sp;
-        int32_t  uc_stack_flags;
-        uint32_t _stack_pad;
-        uint64_t uc_stack_size;
-        uint64_t uc_sigmask0;
-    } hdr;
-    if (copy_from_user(&hdr, usp + offsetof(sig_frame_t, uc.uc_stack_sp), sizeof(hdr)) < 0) {
+    uint64_t hdr[5];
+    hdr[0] = SIGFRAME_MAGIC;
+    if (__builtin_expect(arch_sigframe_read((const void *)usp, tf, hdr) < 0, 0)) {
         return -EFAULT;
     }
-    p->sig_mask = hdr.uc_sigmask0 & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-    if (hdr.uc_stack_flags & SS_DISABLE) {
+    uint64_t uc_stack_sp    = hdr[0];
+    int32_t  uc_stack_flags = (int32_t)hdr[1];
+    uint64_t uc_stack_size  = hdr[2];
+    uint64_t uc_sigmask0    = hdr[3];
+    uint64_t saved_status   = hdr[4];
+
+    p->sig_mask = uc_sigmask0 & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+    if (uc_stack_flags & SS_DISABLE) {
         p->sas_ss_sp    = 0;
         p->sas_ss_size  = 0;
         p->sas_ss_flags = SS_DISABLE;
-    } else if (hdr.uc_stack_size >= MINSIGSTKSZ) {
-        p->sas_ss_sp    = hdr.uc_stack_sp;
-        p->sas_ss_size  = hdr.uc_stack_size;
-        p->sas_ss_flags = (int)((uint32_t)hdr.uc_stack_flags & SS_AUTODISARM);
+    } else if (uc_stack_size >= MINSIGSTKSZ) {
+        p->sas_ss_sp    = uc_stack_sp;
+        p->sas_ss_size  = uc_stack_size;
+        p->sas_ss_flags = (int)((uint32_t)uc_stack_flags & SS_AUTODISARM);
     }
-    /* Restore full mcontext directly into trapframe (skips 120B unused sigmask + extra copy) */
 #if defined(ARCH_RISCV64)
-    uint64_t new_pc = 0;
-    if (copy_from_user(&new_pc, usp + offsetof(sig_frame_t, uc.mc_gregs[0]), sizeof(uint64_t)) < 0 ||
-        copy_from_user(&tf->regs[1], usp + offsetof(sig_frame_t, uc.mc_gregs[1]), 31 * sizeof(uint64_t)) < 0) {
-        return -EFAULT;
-    }
-    tf->regs[0] = 0;
     tf->sstatus = (saved_status & ~((1ULL << 8) | (1ULL << 1))) | (1ULL << 5) | (1ULL << 18);
-    tf->sepc = new_pc;
 #elif defined(ARCH_LOONGARCH64)
-    uint64_t new_pc = 0;
-    if (copy_from_user(&new_pc, usp + offsetof(sig_frame_t, uc.mc_pc), sizeof(uint64_t)) < 0 ||
-        copy_from_user(&tf->regs[1], usp + offsetof(sig_frame_t, uc.mc_gregs[1]), 31 * sizeof(uint64_t)) < 0) {
-        return -EFAULT;
-    }
-    tf->regs[0] = 0;
     tf->prmd = (saved_status & ~0x7ULL) | 0x7ULL;
-    tf->era = new_pc;
 #endif
-    arch_fpu_activate(p);
+    if (__builtin_expect(!arch_fpu_is_owner(p), 0)) {
+        arch_fpu_activate(p);
+    }
     return (int64_t)tf_get_ret(tf);
 }
 

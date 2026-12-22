@@ -1379,3 +1379,357 @@ arch_uaccess_is_zero:
 .L_uaz_fault:
     li.d    $a0, -1
     jr      $ra
+
+/*
+ * ssize_t arch_uaccess_match_dir_leaf(const char *usrc, const char *dir_path,
+ *                                     size_t dir_len, char *leaf_out, uint32_t *hash_out)
+ * Single-pass user path prefix match + leaf copy + FNV1a hash with one fixup setup.
+ * Pre-zeroes leaf_out[0..7] so leaf_out can be compared as a single uint64_t when len <= 8.
+ * Returns leaf_len (1..30) on match, -1 on mismatch/fallback, -14 (-EFAULT) on fault.
+ */
+.balign 64
+.global arch_uaccess_match_dir_leaf
+arch_uaccess_match_dir_leaf:
+    /* Ensure [usrc, usrc + dir_len] (dir_len + 1 bytes) stays within one 4 KiB page */
+    andi    $t2, $a0, 4095
+    add.d   $t2, $t2, $a2
+    li.w    $t3, 4095
+    bltu    $t3, $t2, .L_umdl_miss_nofix
+
+    la.local $t0, .L_umdl_fault
+    la.local $t8, g_uaccess_fixup_pc
+    st.d    $t0, $t8, 0
+
+    li.d    $t6, 8
+.L_umdl_cmp8:
+    bltu    $a2, $t6, .L_umdl_cmp4
+    ld.d    $t2, $a0, 0
+    ld.d    $t3, $a1, 0
+    bne     $t2, $t3, .L_umdl_miss
+    addi.d  $a0, $a0, 8
+    addi.d  $a1, $a1, 8
+    addi.d  $a2, $a2, -8
+    b       .L_umdl_cmp8
+
+.L_umdl_cmp4:
+    li.d    $t6, 4
+    bltu    $a2, $t6, .L_umdl_cmp1
+    ld.wu   $t2, $a0, 0
+    ld.wu   $t3, $a1, 0
+    bne     $t2, $t3, .L_umdl_miss
+    addi.d  $a0, $a0, 4
+    addi.d  $a1, $a1, 4
+    addi.d  $a2, $a2, -4
+
+.L_umdl_cmp1:
+    beqz    $a2, .L_umdl_slash
+.L_umdl_cmp1_loop:
+    ld.bu   $t2, $a0, 0
+    ld.bu   $t3, $a1, 0
+    bne     $t2, $t3, .L_umdl_miss
+    addi.d  $a0, $a0, 1
+    addi.d  $a1, $a1, 1
+    addi.d  $a2, $a2, -1
+    bnez    $a2, .L_umdl_cmp1_loop
+
+.L_umdl_slash:
+    ld.bu   $t2, $a0, 0
+    li.w    $t3, 47                 /* '/' */
+    bne     $t2, $t3, .L_umdl_miss
+    addi.d  $a0, $a0, 1
+
+    st.d    $zero, $a3, 0           /* Pre-zero leaf_out[0..7] for name_w0 fast compare */
+    li.w    $t4, 0x811c9dc5         /* FNV1a offset basis */
+    li.w    $t5, 0x01000193         /* FNV1a prime */
+    move    $a5, $zero
+    li.d    $t6, 31
+.L_umdl_leaf:
+    ld.bu   $t2, $a0, 0
+    beqz    $t2, .L_umdl_leaf_end
+    beq     $t2, $t3, .L_umdl_miss  /* '/' in leaf -> nested subdir, fallback */
+    st.b    $t2, $a3, 0
+    xor     $t4, $t4, $t2
+    mul.w   $t4, $t4, $t5
+    addi.d  $a0, $a0, 1
+    addi.d  $a3, $a3, 1
+    addi.d  $a5, $a5, 1
+    bltu    $a5, $t6, .L_umdl_leaf
+    b       .L_umdl_miss
+
+.L_umdl_leaf_end:
+    beqz    $a5, .L_umdl_miss
+    st.b    $zero, $a3, 0
+    st.w    $t4, $a4, 0
+    st.d    $zero, $t8, 0
+    move    $a0, $a5
+    jr      $ra
+
+.L_umdl_miss:
+    st.d    $zero, $t8, 0
+.L_umdl_miss_nofix:
+    li.d    $a0, -1
+    jr      $ra
+
+.L_umdl_fault:
+    la.local $t8, g_uaccess_fixup_pc
+    st.d    $zero, $t8, 0
+    li.d    $a0, -14
+    jr      $ra
+
+/*
+ * int arch_sigframe_write(void *usp, const trapframe_t *tf, const uint64_t meta[9])
+ * Directly writes Linux LA64 rt_sigframe + kernel metadata to user stack in one pass.
+ * meta[0..3] = info words 0..3; meta[4..7] = uc_stack_{sp,flags,size}, uc_sigmask[0];
+ * meta[8]    = SIGFRAME_MAGIC.
+ * Returns 0 on success, -14 (-EFAULT) on user page fault.
+ */
+.balign 64
+.global arch_sigframe_write
+arch_sigframe_write:
+    la.local $t0, .L_sfw_fault
+    la.local $t8, g_uaccess_fixup_pc
+    st.d    $t0, $t8, 0
+
+    /* linux_siginfo_t @ +0..+127 */
+    ld.d    $t2, $a2,  0
+    st.d    $t2, $a0,  0
+    ld.d    $t2, $a2,  8
+    st.d    $t2, $a0,  8
+    ld.d    $t2, $a2, 16
+    st.d    $t2, $a0, 16
+    ld.d    $t2, $a2, 24
+    st.d    $t2, $a0, 24
+    st.d    $zero, $a0,  32
+    st.d    $zero, $a0,  40
+    st.d    $zero, $a0,  48
+    st.d    $zero, $a0,  56
+    st.d    $zero, $a0,  64
+    st.d    $zero, $a0,  72
+    st.d    $zero, $a0,  80
+    st.d    $zero, $a0,  88
+    st.d    $zero, $a0,  96
+    st.d    $zero, $a0, 104
+    st.d    $zero, $a0, 112
+    st.d    $zero, $a0, 120
+
+    /* linux_ucontext_t header @ +128..+303 */
+    st.d    $zero, $a0, 128         /* uc_flags */
+    st.d    $zero, $a0, 136         /* uc_link */
+    ld.d    $t2, $a2, 32
+    st.d    $t2, $a0, 144           /* uc_stack_sp */
+    ld.d    $t2, $a2, 40
+    st.d    $t2, $a0, 152           /* uc_stack_flags | _stack_pad */
+    ld.d    $t2, $a2, 48
+    st.d    $t2, $a0, 160           /* uc_stack_size */
+    ld.d    $t2, $a2, 56
+    st.d    $t2, $a0, 168           /* uc_sigmask[0] */
+    st.d    $zero, $a0, 176
+    st.d    $zero, $a0, 184
+    st.d    $zero, $a0, 192
+    st.d    $zero, $a0, 200
+    st.d    $zero, $a0, 208
+    st.d    $zero, $a0, 216
+    st.d    $zero, $a0, 224
+    st.d    $zero, $a0, 232
+    st.d    $zero, $a0, 240
+    st.d    $zero, $a0, 248
+    st.d    $zero, $a0, 256
+    st.d    $zero, $a0, 264
+    st.d    $zero, $a0, 272
+    st.d    $zero, $a0, 280
+    st.d    $zero, $a0, 288
+    st.d    $zero, $a0, 296         /* _mcontext_pad */
+
+    /* uc.mc_pc @ +304, uc.mc_gregs[0..31] @ +312..+567, mc_flags/_mc_pad @ +568 */
+    ld.d    $t2, $a1, (32*8)        /* tf->era */
+    st.d    $t2, $a0, 304
+    st.d    $zero, $a0, 312         /* mc_gregs[0] = 0 */
+    ld.d    $t2, $a1,  (1*8)
+    st.d    $t2, $a0, 320
+    ld.d    $t2, $a1,  (2*8)
+    st.d    $t2, $a0, 328
+    ld.d    $t2, $a1,  (3*8)
+    st.d    $t2, $a0, 336
+    ld.d    $t2, $a1,  (4*8)
+    st.d    $t2, $a0, 344
+    ld.d    $t2, $a1,  (5*8)
+    st.d    $t2, $a0, 352
+    ld.d    $t2, $a1,  (6*8)
+    st.d    $t2, $a0, 360
+    ld.d    $t2, $a1,  (7*8)
+    st.d    $t2, $a0, 368
+    ld.d    $t2, $a1,  (8*8)
+    st.d    $t2, $a0, 376
+    ld.d    $t2, $a1,  (9*8)
+    st.d    $t2, $a0, 384
+    ld.d    $t2, $a1, (10*8)
+    st.d    $t2, $a0, 392
+    ld.d    $t2, $a1, (11*8)
+    st.d    $t2, $a0, 400
+    ld.d    $t2, $a1, (12*8)
+    st.d    $t2, $a0, 408
+    ld.d    $t2, $a1, (13*8)
+    st.d    $t2, $a0, 416
+    ld.d    $t2, $a1, (14*8)
+    st.d    $t2, $a0, 424
+    ld.d    $t2, $a1, (15*8)
+    st.d    $t2, $a0, 432
+    ld.d    $t2, $a1, (16*8)
+    st.d    $t2, $a0, 440
+    ld.d    $t2, $a1, (17*8)
+    st.d    $t2, $a0, 448
+    ld.d    $t2, $a1, (18*8)
+    st.d    $t2, $a0, 456
+    ld.d    $t2, $a1, (19*8)
+    st.d    $t2, $a0, 464
+    ld.d    $t2, $a1, (20*8)
+    st.d    $t2, $a0, 472
+    ld.d    $t2, $a1, (21*8)
+    st.d    $t2, $a0, 480
+    ld.d    $t2, $a1, (22*8)
+    st.d    $t2, $a0, 488
+    ld.d    $t2, $a1, (23*8)
+    st.d    $t2, $a0, 496
+    ld.d    $t2, $a1, (24*8)
+    st.d    $t2, $a0, 504
+    ld.d    $t2, $a1, (25*8)
+    st.d    $t2, $a0, 512
+    ld.d    $t2, $a1, (26*8)
+    st.d    $t2, $a0, 520
+    ld.d    $t2, $a1, (27*8)
+    st.d    $t2, $a0, 528
+    ld.d    $t2, $a1, (28*8)
+    st.d    $t2, $a0, 536
+    ld.d    $t2, $a1, (29*8)
+    st.d    $t2, $a0, 544
+    ld.d    $t2, $a1, (30*8)
+    st.d    $t2, $a0, 552
+    ld.d    $t2, $a1, (31*8)
+    st.d    $t2, $a0, 560
+    st.d    $zero, $a0, 568         /* mc_flags | _mc_pad */
+
+    /* magic @ +576, saved_status @ +584 */
+    ld.d    $t2, $a2, 64
+    st.d    $t2, $a0, 576
+    ld.d    $t2, $a1, (33*8)        /* tf->prmd */
+    st.d    $t2, $a0, 584
+
+    st.d    $zero, $t8, 0
+    move    $a0, $zero
+    jr      $ra
+
+.L_sfw_fault:
+    la.local $t8, g_uaccess_fixup_pc
+    st.d    $zero, $t8, 0
+    li.d    $a0, -14
+    jr      $ra
+
+/*
+ * int arch_sigframe_read(const void *usp, trapframe_t *tf, uint64_t out_hdr[5])
+ * On entry: out_hdr[0] holds expected SIGFRAME_MAGIC.
+ * On success: restores tf->era and tf->regs[0..31], fills out_hdr[0..4] =
+ *   {uc_stack_sp, uc_stack_flags, uc_stack_size, uc_sigmask[0], saved_status}, returns 0.
+ * Returns -14 (-EFAULT) on fault or bad magic.
+ */
+.balign 64
+.global arch_sigframe_read
+arch_sigframe_read:
+    la.local $t0, .L_sfr_fault
+    la.local $t8, g_uaccess_fixup_pc
+    st.d    $t0, $t8, 0
+
+    ld.d    $t2, $a0, 576
+    ld.d    $t3, $a2, 0
+    bne     $t2, $t3, .L_sfr_bad
+    ld.d    $t2, $a0, 584
+    st.d    $t2, $a2, 32            /* out_hdr[4] = saved_status */
+
+    ld.d    $t2, $a0, 144
+    st.d    $t2, $a2,  0            /* out_hdr[0] = uc_stack_sp */
+    ld.d    $t2, $a0, 152
+    st.d    $t2, $a2,  8            /* out_hdr[1] = uc_stack_flags */
+    ld.d    $t2, $a0, 160
+    st.d    $t2, $a2, 16            /* out_hdr[2] = uc_stack_size */
+    ld.d    $t2, $a0, 168
+    st.d    $t2, $a2, 24            /* out_hdr[3] = uc_sigmask[0] */
+
+    ld.d    $t2, $a0, 304
+    st.d    $t2, $a1, (32*8)        /* tf->era */
+    st.d    $zero, $a1, 0           /* tf->regs[0] = 0 */
+    ld.d    $t2, $a0, 320
+    st.d    $t2, $a1,  (1*8)
+    ld.d    $t2, $a0, 328
+    st.d    $t2, $a1,  (2*8)
+    ld.d    $t2, $a0, 336
+    st.d    $t2, $a1,  (3*8)
+    ld.d    $t2, $a0, 344
+    st.d    $t2, $a1,  (4*8)
+    ld.d    $t2, $a0, 352
+    st.d    $t2, $a1,  (5*8)
+    ld.d    $t2, $a0, 360
+    st.d    $t2, $a1,  (6*8)
+    ld.d    $t2, $a0, 368
+    st.d    $t2, $a1,  (7*8)
+    ld.d    $t2, $a0, 376
+    st.d    $t2, $a1,  (8*8)
+    ld.d    $t2, $a0, 384
+    st.d    $t2, $a1,  (9*8)
+    ld.d    $t2, $a0, 392
+    st.d    $t2, $a1, (10*8)
+    ld.d    $t2, $a0, 400
+    st.d    $t2, $a1, (11*8)
+    ld.d    $t2, $a0, 408
+    st.d    $t2, $a1, (12*8)
+    ld.d    $t2, $a0, 416
+    st.d    $t2, $a1, (13*8)
+    ld.d    $t2, $a0, 424
+    st.d    $t2, $a1, (14*8)
+    ld.d    $t2, $a0, 432
+    st.d    $t2, $a1, (15*8)
+    ld.d    $t2, $a0, 440
+    st.d    $t2, $a1, (16*8)
+    ld.d    $t2, $a0, 448
+    st.d    $t2, $a1, (17*8)
+    ld.d    $t2, $a0, 456
+    st.d    $t2, $a1, (18*8)
+    ld.d    $t2, $a0, 464
+    st.d    $t2, $a1, (19*8)
+    ld.d    $t2, $a0, 472
+    st.d    $t2, $a1, (20*8)
+    ld.d    $t2, $a0, 480
+    st.d    $t2, $a1, (21*8)
+    ld.d    $t2, $a0, 488
+    st.d    $t2, $a1, (22*8)
+    ld.d    $t2, $a0, 496
+    st.d    $t2, $a1, (23*8)
+    ld.d    $t2, $a0, 504
+    st.d    $t2, $a1, (24*8)
+    ld.d    $t2, $a0, 512
+    st.d    $t2, $a1, (25*8)
+    ld.d    $t2, $a0, 520
+    st.d    $t2, $a1, (26*8)
+    ld.d    $t2, $a0, 528
+    st.d    $t2, $a1, (27*8)
+    ld.d    $t2, $a0, 536
+    st.d    $t2, $a1, (28*8)
+    ld.d    $t2, $a0, 544
+    st.d    $t2, $a1, (29*8)
+    ld.d    $t2, $a0, 552
+    st.d    $t2, $a1, (30*8)
+    ld.d    $t2, $a0, 560
+    st.d    $t2, $a1, (31*8)
+
+    st.d    $zero, $t8, 0
+    move    $a0, $zero
+    jr      $ra
+
+.L_sfr_bad:
+    st.d    $zero, $t8, 0
+    li.d    $a0, -14
+    jr      $ra
+
+.L_sfr_fault:
+    la.local $t8, g_uaccess_fixup_pc
+    st.d    $zero, $t8, 0
+    li.d    $a0, -14
+    jr      $ra

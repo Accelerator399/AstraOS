@@ -16,7 +16,7 @@
 
 #define TMPFS_INLINE_MAX   128U
 #define TMPFS_DIRECT_PAGES 4U      /* Inline direct pages for <= 16 KiB files (0 radix allocs) */
-#define TMPFS_DIR_HT_SIZE  512U    /* Lazily allocated per-dir O(1) hash buckets */
+#define TMPFS_DIR_HT_SIZE  1024U   /* Lazily allocated per-dir O(1) hash buckets */
 #define TMPFS_DIR_HT_MASK  (TMPFS_DIR_HT_SIZE - 1U)
 #define TMPFS_DIR_HT_THRESH 16U
 #define TMPFS_L1_ENTRIES   256U
@@ -29,6 +29,7 @@
 typedef struct tmpfs_dirent {
     uint32_t             hash;
     uint16_t             name_len;
+    uint64_t             name_w0;   /* Zero-padded first <=8 bytes of name for 1-insn compare */
     vnode_t             *vn;
     struct tmpfs_dirent *next;
     struct tmpfs_dirent *prev;
@@ -48,13 +49,28 @@ typedef struct tmpfs_node {
     vnode_t         *parent;
 } tmpfs_node_t;
 
-#define TMPFS_SLAB_MAX 512
+#define TMPFS_SLAB_MAX 2048
 static vnode_t        *g_tmpfs_vn_slab[TMPFS_SLAB_MAX];
 static int             g_tmpfs_vn_cnt = 0;
 static tmpfs_node_t   *g_tmpfs_tn_slab[TMPFS_SLAB_MAX];
 static int             g_tmpfs_tn_cnt = 0;
 static tmpfs_dirent_t *g_tmpfs_de_slab[TMPFS_SLAB_MAX];
 static int             g_tmpfs_de_cnt = 0;
+
+static __attribute__((noinline)) void *tmpfs_kmalloc_cold(size_t sz) {
+    return kmalloc(sz);
+}
+
+static __attribute__((noinline)) void tmpfs_kfree_cold(void *p) {
+    kfree(p);
+}
+
+static inline uint64_t tmpfs_pack_w0(const char *s, size_t nlen) {
+    uint64_t w = 0;
+    size_t m = (nlen < 8) ? nlen : 8;
+    memcpy(&w, s, m);
+    return w;
+}
 
 static inline uint32_t tmpfs_name_hash(const char *s, size_t *len_out) {
     uint32_t h = 2166136261U;
@@ -76,18 +92,20 @@ static inline int64_t tmpfs_now_sec(void) {
 }
 
 static inline vnode_t *tmpfs_alloc_vn(void) {
-    return (g_tmpfs_vn_cnt > 0) ? g_tmpfs_vn_slab[--g_tmpfs_vn_cnt]
-                                : (vnode_t *)kmalloc(sizeof(vnode_t));
+    return __builtin_expect(g_tmpfs_vn_cnt > 0, 1)
+           ? g_tmpfs_vn_slab[--g_tmpfs_vn_cnt]
+           : (vnode_t *)tmpfs_kmalloc_cold(sizeof(vnode_t));
 }
 
 static inline void tmpfs_free_vn(vnode_t *vn) {
-    if (g_tmpfs_vn_cnt < TMPFS_SLAB_MAX) g_tmpfs_vn_slab[g_tmpfs_vn_cnt++] = vn;
-    else kfree(vn);
+    if (__builtin_expect(g_tmpfs_vn_cnt < TMPFS_SLAB_MAX, 1)) g_tmpfs_vn_slab[g_tmpfs_vn_cnt++] = vn;
+    else tmpfs_kfree_cold(vn);
 }
 
 static inline tmpfs_node_t *tmpfs_alloc_tn(void) {
-    tmpfs_node_t *tn = (g_tmpfs_tn_cnt > 0) ? g_tmpfs_tn_slab[--g_tmpfs_tn_cnt]
-                                            : (tmpfs_node_t *)kmalloc(sizeof(tmpfs_node_t));
+    tmpfs_node_t *tn = __builtin_expect(g_tmpfs_tn_cnt > 0, 1)
+                       ? g_tmpfs_tn_slab[--g_tmpfs_tn_cnt]
+                       : (tmpfs_node_t *)tmpfs_kmalloc_cold(sizeof(tmpfs_node_t));
     if (tn) {
         /* Only clear metadata; inline_buf is bounded by vn->size */
         tn->uses_pages = false;
@@ -106,22 +124,23 @@ static inline tmpfs_node_t *tmpfs_alloc_tn(void) {
 }
 
 static inline void tmpfs_free_tn(tmpfs_node_t *tn) {
-    if (g_tmpfs_tn_cnt < TMPFS_SLAB_MAX) g_tmpfs_tn_slab[g_tmpfs_tn_cnt++] = tn;
-    else kfree(tn);
+    if (__builtin_expect(g_tmpfs_tn_cnt < TMPFS_SLAB_MAX, 1)) g_tmpfs_tn_slab[g_tmpfs_tn_cnt++] = tn;
+    else tmpfs_kfree_cold(tn);
 }
 
 static inline tmpfs_dirent_t *tmpfs_alloc_de(void) {
-    return (g_tmpfs_de_cnt > 0) ? g_tmpfs_de_slab[--g_tmpfs_de_cnt]
-                                : (tmpfs_dirent_t *)kmalloc(sizeof(tmpfs_dirent_t));
+    return __builtin_expect(g_tmpfs_de_cnt > 0, 1)
+           ? g_tmpfs_de_slab[--g_tmpfs_de_cnt]
+           : (tmpfs_dirent_t *)tmpfs_kmalloc_cold(sizeof(tmpfs_dirent_t));
 }
 
 static inline void tmpfs_free_de(tmpfs_dirent_t *de) {
-    if (g_tmpfs_de_cnt < TMPFS_SLAB_MAX) g_tmpfs_de_slab[g_tmpfs_de_cnt++] = de;
-    else kfree(de);
+    if (__builtin_expect(g_tmpfs_de_cnt < TMPFS_SLAB_MAX, 1)) g_tmpfs_de_slab[g_tmpfs_de_cnt++] = de;
+    else tmpfs_kfree_cold(de);
 }
 
 static ino_t g_tmpfs_next_ino = 1;
-static const vnode_ops_t tmpfs_ops;
+const vnode_ops_t g_tmpfs_ops;
 
 _Static_assert(TMPFS_L1_ENTRIES == 256 && TMPFS_L2_ENTRIES == 256 && TMPFS_L3_ENTRIES == 256,
                "tmpfs tree dimensions must be 256 for shift/mask indexing");
@@ -314,7 +333,7 @@ static inline vnode_t *tmpfs_new_node_full(mode_t mode, vnode_t *parent, dev_t d
     vn->mtime               = now;
     vn->ctime               = now;
     vn->refcount            = 1;
-    vn->ops                 = &tmpfs_ops;
+    vn->ops                 = &g_tmpfs_ops;
     vn->mnt                 = NULL;
     vn->fs_data             = tn;
     vn->lease_state         = 0;
@@ -558,22 +577,19 @@ ssize_t tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
     return err;
 }
 
-static inline bool tmpfs_name_eq(const char *a, const char *b, size_t n) {
-    if (__builtin_expect(n <= 8, 1)) {
-        for (size_t i = 0; i < n; i++) {
-            if (a[i] != b[i]) return false;
-        }
-        return true;
-    }
-    return memcmp(a, b, n) == 0;
+static inline bool tmpfs_name_eq_w0(const tmpfs_dirent_t *de, const char *name,
+                                    size_t nlen, uint64_t w0) {
+    if (de->name_w0 != w0) return false;
+    if (__builtin_expect(nlen <= 8, 1)) return true;
+    return memcmp(de->name + 8, name + 8, nlen - 8) == 0;
 }
 
-static inline tmpfs_dirent_t *tmpfs_dir_find_ent(tmpfs_node_t *tn, const char *name,
-                                                 uint32_t h, size_t nlen) {
-    if (tn->dir_ht) {
+static inline tmpfs_dirent_t *tmpfs_dir_find_ent_w0(tmpfs_node_t *tn, const char *name,
+                                                    uint32_t h, size_t nlen, uint64_t w0) {
+    if (__builtin_expect(tn->dir_ht != NULL, 1)) {
         for (tmpfs_dirent_t *de = tn->dir_ht[h & TMPFS_DIR_HT_MASK]; de; de = de->hnext) {
             if (de->hash == h && de->name_len == (uint16_t)nlen &&
-                tmpfs_name_eq(de->name, name, nlen)) {
+                tmpfs_name_eq_w0(de, name, nlen, w0)) {
                 return de;
             }
         }
@@ -581,35 +597,41 @@ static inline tmpfs_dirent_t *tmpfs_dir_find_ent(tmpfs_node_t *tn, const char *n
     }
     for (tmpfs_dirent_t *de = tn->children; de; de = de->next) {
         if (de->hash == h && de->name_len == (uint16_t)nlen &&
-            tmpfs_name_eq(de->name, name, nlen)) {
+            tmpfs_name_eq_w0(de, name, nlen, w0)) {
             return de;
         }
     }
     return NULL;
 }
 
-static void tmpfs_dir_link_ent(tmpfs_node_t *tn, tmpfs_dirent_t *de) {
+static inline tmpfs_dirent_t *tmpfs_dir_find_ent(tmpfs_node_t *tn, const char *name,
+                                                 uint32_t h, size_t nlen) {
+    return tmpfs_dir_find_ent_w0(tn, name, h, nlen, tmpfs_pack_w0(name, nlen));
+}
+
+static __attribute__((noinline)) void tmpfs_dir_ht_grow_cold(tmpfs_node_t *tn) {
+    tmpfs_dirent_t **ht = (tmpfs_dirent_t **)kzalloc(TMPFS_DIR_HT_SIZE * sizeof(tmpfs_dirent_t *));
+    if (!ht) return;
+    for (tmpfs_dirent_t *cur = tn->children; cur; cur = cur->next) {
+        uint32_t b = cur->hash & TMPFS_DIR_HT_MASK;
+        cur->hnext = ht[b];
+        ht[b] = cur;
+    }
+    tn->dir_ht = ht;
+}
+
+static inline void tmpfs_dir_link_ent(tmpfs_node_t *tn, tmpfs_dirent_t *de) {
     de->prev = NULL;
     de->next = tn->children;
     if (tn->children) tn->children->prev = de;
     tn->children = de;
     tn->dir_cnt++;
-    if (!tn->dir_ht && tn->dir_cnt >= TMPFS_DIR_HT_THRESH) {
-        tmpfs_dirent_t **ht = (tmpfs_dirent_t **)kzalloc(TMPFS_DIR_HT_SIZE * sizeof(tmpfs_dirent_t *));
-        if (ht) {
-            for (tmpfs_dirent_t *cur = tn->children; cur; cur = cur->next) {
-                uint32_t b = cur->hash & TMPFS_DIR_HT_MASK;
-                cur->hnext = ht[b];
-                ht[b] = cur;
-            }
-            tn->dir_ht = ht;
-            return;
-        }
-    }
-    if (tn->dir_ht) {
+    if (__builtin_expect(tn->dir_ht != NULL, 1)) {
         uint32_t b = de->hash & TMPFS_DIR_HT_MASK;
         de->hnext = tn->dir_ht[b];
         tn->dir_ht[b] = de;
+    } else if (__builtin_expect(tn->dir_cnt >= TMPFS_DIR_HT_THRESH, 0)) {
+        tmpfs_dir_ht_grow_cold(tn);
     } else {
         de->hnext = NULL;
     }
@@ -655,11 +677,13 @@ static int tmpfs_add_child(vnode_t *dir, const char *name, vnode_t *child) {
     size_t nlen = 0;
     uint32_t h = tmpfs_name_hash(name, &nlen);
     if (nlen > MAX_NAME) nlen = MAX_NAME;
-    if (tmpfs_dir_find_ent(tn, name, h, nlen)) return -EEXIST;
+    uint64_t w0 = tmpfs_pack_w0(name, nlen);
+    if (tmpfs_dir_find_ent_w0(tn, name, h, nlen, w0)) return -EEXIST;
     tmpfs_dirent_t *de = tmpfs_alloc_de();
     if (!de) return -ENOMEM;
     de->hash = h;
     de->name_len = (uint16_t)nlen;
+    de->name_w0 = w0;
     memcpy(de->name, name, nlen);
     de->name[nlen] = '\0';
     de->vn = child;
@@ -668,13 +692,14 @@ static int tmpfs_add_child(vnode_t *dir, const char *name, vnode_t *child) {
     return 0;
 }
 
-int tmpfs_open_or_create(vnode_t *dir, const char *name, size_t nlen,
-                         uint32_t leaf_hash, mode_t mode, uid_t uid, gid_t gid,
-                         bool excl, bool *created_out, vnode_t **out) {
+int tmpfs_open_or_create_w0(vnode_t *dir, const char *name, size_t nlen,
+                            uint32_t leaf_hash, uint64_t name_w0, mode_t mode,
+                            uid_t uid, gid_t gid, bool excl, bool *created_out,
+                            vnode_t **out) {
     tmpfs_node_t *tn = (tmpfs_node_t *)dir->fs_data;
-    if (nlen > MAX_NAME) return -ENAMETOOLONG;
-    tmpfs_dirent_t *de = tmpfs_dir_find_ent(tn, name, leaf_hash, nlen);
-    if (de) {
+    if (__builtin_expect(nlen > MAX_NAME, 0)) return -ENAMETOOLONG;
+    tmpfs_dirent_t *de = tmpfs_dir_find_ent_w0(tn, name, leaf_hash, nlen, name_w0);
+    if (__builtin_expect(de != NULL, 0)) {
         if (excl) return -EEXIST;
         de->vn->refcount++;
         *out = de->vn;
@@ -682,22 +707,35 @@ int tmpfs_open_or_create(vnode_t *dir, const char *name, size_t nlen,
         return 0;
     }
     vnode_t *vn = tmpfs_new_node_full(S_IFREG | (mode & 07777), dir, dir->dev, uid, gid);
-    if (!vn) return -ENOMEM;
+    if (__builtin_expect(!vn, 0)) return -ENOMEM;
     tmpfs_dirent_t *nde = tmpfs_alloc_de();
-    if (!nde) {
+    if (__builtin_expect(!nde, 0)) {
         vnode_unref(vn);
         return -ENOMEM;
     }
     nde->hash = leaf_hash;
     nde->name_len = (uint16_t)nlen;
-    memcpy(nde->name, name, nlen);
-    nde->name[nlen] = '\0';
+    nde->name_w0 = name_w0;
+    if (__builtin_expect(nlen <= 8, 1)) {
+        memcpy(nde->name, &name_w0, 8);
+        nde->name[nlen] = '\0';
+    } else {
+        memcpy(nde->name, name, nlen);
+        nde->name[nlen] = '\0';
+    }
     nde->vn = vn;
     vn->refcount = 2; /* 1 for caller, 1 for dirent */
     tmpfs_dir_link_ent(tn, nde);
     *out = vn;
     if (created_out) *created_out = true;
     return 0;
+}
+
+int tmpfs_open_or_create(vnode_t *dir, const char *name, size_t nlen,
+                         uint32_t leaf_hash, mode_t mode, uid_t uid, gid_t gid,
+                         bool excl, bool *created_out, vnode_t **out) {
+    return tmpfs_open_or_create_w0(dir, name, nlen, leaf_hash, tmpfs_pack_w0(name, nlen),
+                                   mode, uid, gid, excl, created_out, out);
 }
 
 static int tmpfs_create(vnode_t *dir, const char *name, mode_t mode, vnode_t **out) {
@@ -720,14 +758,52 @@ static int tmpfs_mkdir(vnode_t *dir, const char *name, mode_t mode, vnode_t **ou
     return 0;
 }
 
-int tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen, uint32_t leaf_hash) {
+static __attribute__((noinline)) void tmpfs_unlink_slow_free(vnode_t *vn, bool need_inval) {
+    vnode_unref(vn);
+    if (__builtin_expect(need_inval, 0)) vfs_dcache_invalidate();
+}
+
+int tmpfs_unlink_fast_w0(vnode_t *dir, const char *name, size_t nlen,
+                         uint32_t leaf_hash, uint64_t name_w0) {
     tmpfs_node_t *tn = (tmpfs_node_t *)dir->fs_data;
-    tmpfs_dirent_t *de = tmpfs_dir_find_ent(tn, name, leaf_hash, nlen);
-    if (!de) return -ENOENT;
+    tmpfs_dirent_t *de = NULL;
+    tmpfs_dirent_t **prev_hp = NULL;
+    if (__builtin_expect(tn->dir_ht != NULL, 1)) {
+        tmpfs_dirent_t **hp = &tn->dir_ht[leaf_hash & TMPFS_DIR_HT_MASK];
+        while (*hp) {
+            tmpfs_dirent_t *cur = *hp;
+            if (cur->hash == leaf_hash && cur->name_len == (uint16_t)nlen &&
+                tmpfs_name_eq_w0(cur, name, nlen, name_w0)) {
+                de = cur;
+                prev_hp = hp;
+                break;
+            }
+            hp = &cur->hnext;
+        }
+    } else {
+        for (tmpfs_dirent_t *cur = tn->children; cur; cur = cur->next) {
+            if (cur->hash == leaf_hash && cur->name_len == (uint16_t)nlen &&
+                tmpfs_name_eq_w0(cur, name, nlen, name_w0)) {
+                de = cur;
+                break;
+            }
+        }
+    }
+    if (__builtin_expect(!de, 0)) return -ENOENT;
     vnode_t *vn = de->vn;
-    if (vn->fs_flags & (0x10U | 0x20U)) return -EPERM;
-    if (S_ISDIR(vn->mode)) return -EISDIR;
-    tmpfs_dir_unlink_ent(tn, de);
+    if (__builtin_expect((vn->fs_flags & (0x10U | 0x20U)) != 0, 0)) return -EPERM;
+    if (__builtin_expect(S_ISDIR(vn->mode), 0)) return -EISDIR;
+
+    /* Single-pass unlink from hash chain & doubly-linked children list */
+    if (prev_hp) *prev_hp = de->hnext;
+    de->hnext = NULL;
+    if (de->prev) de->prev->next = de->next;
+    else tn->children = de->next;
+    if (de->next) de->next->prev = de->prev;
+    de->prev = NULL;
+    de->next = NULL;
+    if (tn->dir_cnt > 0) tn->dir_cnt--;
+
     bool need_inval = vn->in_dcache;
     if (vn->nlink > 0) vn->nlink--;
     tmpfs_free_de(de);
@@ -740,9 +816,12 @@ int tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen, uint32_t leaf
             return 0;
         }
     }
-    vnode_unref(vn);
-    if (__builtin_expect(need_inval, 0)) vfs_dcache_invalidate();
+    tmpfs_unlink_slow_free(vn, need_inval);
     return 0;
+}
+
+int tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen, uint32_t leaf_hash) {
+    return tmpfs_unlink_fast_w0(dir, name, nlen, leaf_hash, tmpfs_pack_w0(name, nlen));
 }
 
 static int tmpfs_unlink(vnode_t *dir, const char *name, bool is_dir) {
@@ -830,6 +909,7 @@ static int tmpfs_rename(vnode_t *old_dir, const char *old_name,
     moved->hash = tmpfs_name_hash(new_name, &nnlen);
     if (nnlen > MAX_NAME) nnlen = MAX_NAME;
     moved->name_len = (uint16_t)nnlen;
+    moved->name_w0 = tmpfs_pack_w0(new_name, nnlen);
     memcpy(moved->name, new_name, nnlen);
     moved->name[nnlen] = '\0';
     tmpfs_node_t *new_tn = (tmpfs_node_t *)new_dir->fs_data;
@@ -1082,7 +1162,7 @@ static void tmpfs_release(vnode_t *vn) {
     tmpfs_free_vn(vn);
 }
 
-static const vnode_ops_t tmpfs_ops = {
+const vnode_ops_t g_tmpfs_ops = {
     .read     = tmpfs_read,
     .write    = tmpfs_write,
     .lookup   = tmpfs_lookup,
@@ -1114,12 +1194,8 @@ vnode_t *tmpfs_create_unlinked(mode_t mode) {
     return vn;
 }
 
-bool vnode_is_tmpfs(vnode_t *vn) {
-    return vn && vn->ops == &tmpfs_ops;
-}
-
 paddr_t tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc) {
-    if (!vn || vn->ops != &tmpfs_ops || !vn->fs_data) return 0;
+    if (!vn || vn->ops != &g_tmpfs_ops || !vn->fs_data) return 0;
     tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
     if (!tn->uses_pages) {
         if (!alloc) return 0;
@@ -1129,7 +1205,7 @@ paddr_t tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc) {
 }
 
 size_t tmpfs_get_backing_pages_batch(vnode_t *vn, uint64_t pgoff, size_t max_n, paddr_t *out) {
-    if (!vn || vn->ops != &tmpfs_ops || !vn->fs_data || max_n == 0) return 0;
+    if (!vn || vn->ops != &g_tmpfs_ops || !vn->fs_data || max_n == 0) return 0;
     tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
     if (!tn->uses_pages) return 0;
     uint64_t size_pgs = ((uint64_t)vn->size + PAGE_SIZE - 1ULL) >> PAGE_SHIFT;

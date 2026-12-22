@@ -1151,3 +1151,356 @@ arch_uaccess_is_zero:
 .L_uaz_fault:
     li      a0, -1
     ret
+
+/*
+ * ssize_t arch_uaccess_match_dir_leaf(const char *usrc, const char *dir_path,
+ *                                     size_t dir_len, char *leaf_out, uint32_t *hash_out)
+ * Single-pass user path prefix match + leaf copy + FNV1a hash with one fixup setup.
+ * Pre-zeroes leaf_out[0..7] so leaf_out can be compared as a single uint64_t when len <= 8.
+ * Returns leaf_len (1..30) on match, -1 on mismatch/fallback, -14 (-EFAULT) on fault.
+ */
+.balign 64
+.global arch_uaccess_match_dir_leaf
+arch_uaccess_match_dir_leaf:
+    /* Ensure [usrc, usrc + dir_len] (dir_len + 1 bytes) stays within one 4 KiB page */
+    slli    t2, a0, 52
+    srli    t2, t2, 52
+    add     t2, t2, a2
+    li      t3, 4095
+    bgtu    t2, t3, .L_umdl_miss_nofix
+
+    la      t0, .L_umdl_fault
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+
+    li      t6, 8
+.L_umdl_cmp8:
+    bltu    a2, t6, .L_umdl_cmp4
+    ld      t2, 0(a0)
+    ld      t3, 0(a1)
+    bne     t2, t3, .L_umdl_miss
+    addi    a0, a0, 8
+    addi    a1, a1, 8
+    addi    a2, a2, -8
+    j       .L_umdl_cmp8
+
+.L_umdl_cmp4:
+    li      t6, 4
+    bltu    a2, t6, .L_umdl_cmp1
+    lwu     t2, 0(a0)
+    lwu     t3, 0(a1)
+    bne     t2, t3, .L_umdl_miss
+    addi    a0, a0, 4
+    addi    a1, a1, 4
+    addi    a2, a2, -4
+
+.L_umdl_cmp1:
+    beqz    a2, .L_umdl_slash
+.L_umdl_cmp1_loop:
+    lbu     t2, 0(a0)
+    lbu     t3, 0(a1)
+    bne     t2, t3, .L_umdl_miss
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    addi    a2, a2, -1
+    bnez    a2, .L_umdl_cmp1_loop
+
+.L_umdl_slash:
+    lbu     t2, 0(a0)
+    li      t3, 47                  /* '/' */
+    bne     t2, t3, .L_umdl_miss
+    addi    a0, a0, 1
+
+    sd      zero, 0(a3)             /* Pre-zero leaf_out[0..7] for name_w0 fast compare */
+    li      t4, 0x811c9dc5          /* FNV1a offset basis (low 32 bits exact) */
+    li      t5, 0x01000193          /* FNV1a prime */
+    li      a5, 0
+    li      t6, 31
+.L_umdl_leaf:
+    lbu     t2, 0(a0)
+    beqz    t2, .L_umdl_leaf_end
+    beq     t2, t3, .L_umdl_miss    /* '/' in leaf -> nested subdir, fallback */
+    sb      t2, 0(a3)
+    xor     t4, t4, t2
+    mul     t4, t4, t5
+    addi    a0, a0, 1
+    addi    a3, a3, 1
+    addi    a5, a5, 1
+    bltu    a5, t6, .L_umdl_leaf
+    j       .L_umdl_miss
+
+.L_umdl_leaf_end:
+    beqz    a5, .L_umdl_miss
+    sb      zero, 0(a3)
+    sw      t4, 0(a4)
+    sd      zero, 0(t1)
+    mv      a0, a5
+    ret
+
+.L_umdl_miss:
+    sd      zero, 0(t1)
+.L_umdl_miss_nofix:
+    li      a0, -1
+    ret
+
+.L_umdl_fault:
+    la      t1, g_uaccess_fixup_pc
+    sd      zero, 0(t1)
+    li      a0, -14
+    ret
+
+/*
+ * int arch_sigframe_write(void *usp, const trapframe_t *tf, const uint64_t meta[9])
+ * Directly writes Linux RV64 rt_sigframe + kernel metadata to user stack in one pass.
+ * meta[0..3] = info words 0..3; meta[4..7] = uc_stack_{sp,flags,size}, uc_sigmask[0];
+ * meta[8]    = SIGFRAME_MAGIC.
+ * Returns 0 on success, -14 (-EFAULT) on user page fault.
+ */
+.balign 64
+.global arch_sigframe_write
+arch_sigframe_write:
+    la      t0, .L_sfw_fault
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+
+    /* linux_siginfo_t @ +0..+127 */
+    ld      t2,  0(a2)
+    sd      t2,  0(a0)
+    ld      t2,  8(a2)
+    sd      t2,  8(a0)
+    ld      t2, 16(a2)
+    sd      t2, 16(a0)
+    ld      t2, 24(a2)
+    sd      t2, 24(a0)
+    sd      zero,  32(a0)
+    sd      zero,  40(a0)
+    sd      zero,  48(a0)
+    sd      zero,  56(a0)
+    sd      zero,  64(a0)
+    sd      zero,  72(a0)
+    sd      zero,  80(a0)
+    sd      zero,  88(a0)
+    sd      zero,  96(a0)
+    sd      zero, 104(a0)
+    sd      zero, 112(a0)
+    sd      zero, 120(a0)
+
+    /* linux_ucontext_t header @ +128..+303 */
+    sd      zero, 128(a0)           /* uc_flags */
+    sd      zero, 136(a0)           /* uc_link */
+    ld      t2, 32(a2)
+    sd      t2, 144(a0)             /* uc_stack_sp */
+    ld      t2, 40(a2)
+    sd      t2, 152(a0)             /* uc_stack_flags | _stack_pad */
+    ld      t2, 48(a2)
+    sd      t2, 160(a0)             /* uc_stack_size */
+    ld      t2, 56(a2)
+    sd      t2, 168(a0)             /* uc_sigmask[0] */
+    sd      zero, 176(a0)
+    sd      zero, 184(a0)
+    sd      zero, 192(a0)
+    sd      zero, 200(a0)
+    sd      zero, 208(a0)
+    sd      zero, 216(a0)
+    sd      zero, 224(a0)
+    sd      zero, 232(a0)
+    sd      zero, 240(a0)
+    sd      zero, 248(a0)
+    sd      zero, 256(a0)
+    sd      zero, 264(a0)
+    sd      zero, 272(a0)
+    sd      zero, 280(a0)
+    sd      zero, 288(a0)
+    sd      zero, 296(a0)           /* _mcontext_pad */
+
+    /* uc.mc_gregs[0..31] @ +304..+559: [0]=sepc, [1..31]=tf->regs[1..31] */
+    ld      t2, (32*8)(a1)
+    sd      t2, 304(a0)
+    ld      t2,  (1*8)(a1)
+    sd      t2, 312(a0)
+    ld      t2,  (2*8)(a1)
+    sd      t2, 320(a0)
+    ld      t2,  (3*8)(a1)
+    sd      t2, 328(a0)
+    ld      t2,  (4*8)(a1)
+    sd      t2, 336(a0)
+    ld      t2,  (5*8)(a1)
+    sd      t2, 344(a0)
+    ld      t2,  (6*8)(a1)
+    sd      t2, 352(a0)
+    ld      t2,  (7*8)(a1)
+    sd      t2, 360(a0)
+    ld      t2,  (8*8)(a1)
+    sd      t2, 368(a0)
+    ld      t2,  (9*8)(a1)
+    sd      t2, 376(a0)
+    ld      t2, (10*8)(a1)
+    sd      t2, 384(a0)
+    ld      t2, (11*8)(a1)
+    sd      t2, 392(a0)
+    ld      t2, (12*8)(a1)
+    sd      t2, 400(a0)
+    ld      t2, (13*8)(a1)
+    sd      t2, 408(a0)
+    ld      t2, (14*8)(a1)
+    sd      t2, 416(a0)
+    ld      t2, (15*8)(a1)
+    sd      t2, 424(a0)
+    ld      t2, (16*8)(a1)
+    sd      t2, 432(a0)
+    ld      t2, (17*8)(a1)
+    sd      t2, 440(a0)
+    ld      t2, (18*8)(a1)
+    sd      t2, 448(a0)
+    ld      t2, (19*8)(a1)
+    sd      t2, 456(a0)
+    ld      t2, (20*8)(a1)
+    sd      t2, 464(a0)
+    ld      t2, (21*8)(a1)
+    sd      t2, 472(a0)
+    ld      t2, (22*8)(a1)
+    sd      t2, 480(a0)
+    ld      t2, (23*8)(a1)
+    sd      t2, 488(a0)
+    ld      t2, (24*8)(a1)
+    sd      t2, 496(a0)
+    ld      t2, (25*8)(a1)
+    sd      t2, 504(a0)
+    ld      t2, (26*8)(a1)
+    sd      t2, 512(a0)
+    ld      t2, (27*8)(a1)
+    sd      t2, 520(a0)
+    ld      t2, (28*8)(a1)
+    sd      t2, 528(a0)
+    ld      t2, (29*8)(a1)
+    sd      t2, 536(a0)
+    ld      t2, (30*8)(a1)
+    sd      t2, 544(a0)
+    ld      t2, (31*8)(a1)
+    sd      t2, 552(a0)
+
+    /* magic @ +1088, saved_status @ +1096 */
+    ld      t2, 64(a2)
+    sd      t2, 1088(a0)
+    ld      t2, (33*8)(a1)
+    sd      t2, 1096(a0)
+
+    sd      zero, 0(t1)
+    li      a0, 0
+    ret
+
+.L_sfw_fault:
+    la      t1, g_uaccess_fixup_pc
+    sd      zero, 0(t1)
+    li      a0, -14
+    ret
+
+/*
+ * int arch_sigframe_read(const void *usp, trapframe_t *tf, uint64_t out_hdr[5])
+ * On entry: out_hdr[0] holds expected SIGFRAME_MAGIC.
+ * On success: restores tf->sepc and tf->regs[0..31], fills out_hdr[0..4] =
+ *   {uc_stack_sp, uc_stack_flags, uc_stack_size, uc_sigmask[0], saved_status}, returns 0.
+ * Returns -14 (-EFAULT) on fault or bad magic.
+ */
+.balign 64
+.global arch_sigframe_read
+arch_sigframe_read:
+    la      t0, .L_sfr_fault
+    la      t1, g_uaccess_fixup_pc
+    sd      t0, 0(t1)
+
+    ld      t2, 1088(a0)
+    ld      t3, 0(a2)
+    bne     t2, t3, .L_sfr_bad
+    ld      t2, 1096(a0)
+    sd      t2, 32(a2)              /* out_hdr[4] = saved_status */
+
+    ld      t2, 144(a0)
+    sd      t2,  0(a2)              /* out_hdr[0] = uc_stack_sp */
+    ld      t2, 152(a0)
+    sd      t2,  8(a2)              /* out_hdr[1] = uc_stack_flags */
+    ld      t2, 160(a0)
+    sd      t2, 16(a2)              /* out_hdr[2] = uc_stack_size */
+    ld      t2, 168(a0)
+    sd      t2, 24(a2)              /* out_hdr[3] = uc_sigmask[0] */
+
+    ld      t2, 304(a0)
+    sd      t2, (32*8)(a1)          /* tf->sepc */
+    sd      zero, 0(a1)             /* tf->regs[0] = 0 */
+    ld      t2, 312(a0)
+    sd      t2,  (1*8)(a1)
+    ld      t2, 320(a0)
+    sd      t2,  (2*8)(a1)
+    ld      t2, 328(a0)
+    sd      t2,  (3*8)(a1)
+    ld      t2, 336(a0)
+    sd      t2,  (4*8)(a1)
+    ld      t2, 344(a0)
+    sd      t2,  (5*8)(a1)
+    ld      t2, 352(a0)
+    sd      t2,  (6*8)(a1)
+    ld      t2, 360(a0)
+    sd      t2,  (7*8)(a1)
+    ld      t2, 368(a0)
+    sd      t2,  (8*8)(a1)
+    ld      t2, 376(a0)
+    sd      t2,  (9*8)(a1)
+    ld      t2, 384(a0)
+    sd      t2, (10*8)(a1)
+    ld      t2, 392(a0)
+    sd      t2, (11*8)(a1)
+    ld      t2, 400(a0)
+    sd      t2, (12*8)(a1)
+    ld      t2, 408(a0)
+    sd      t2, (13*8)(a1)
+    ld      t2, 416(a0)
+    sd      t2, (14*8)(a1)
+    ld      t2, 424(a0)
+    sd      t2, (15*8)(a1)
+    ld      t2, 432(a0)
+    sd      t2, (16*8)(a1)
+    ld      t2, 440(a0)
+    sd      t2, (17*8)(a1)
+    ld      t2, 448(a0)
+    sd      t2, (18*8)(a1)
+    ld      t2, 456(a0)
+    sd      t2, (19*8)(a1)
+    ld      t2, 464(a0)
+    sd      t2, (20*8)(a1)
+    ld      t2, 472(a0)
+    sd      t2, (21*8)(a1)
+    ld      t2, 480(a0)
+    sd      t2, (22*8)(a1)
+    ld      t2, 488(a0)
+    sd      t2, (23*8)(a1)
+    ld      t2, 496(a0)
+    sd      t2, (24*8)(a1)
+    ld      t2, 504(a0)
+    sd      t2, (25*8)(a1)
+    ld      t2, 512(a0)
+    sd      t2, (26*8)(a1)
+    ld      t2, 520(a0)
+    sd      t2, (27*8)(a1)
+    ld      t2, 528(a0)
+    sd      t2, (28*8)(a1)
+    ld      t2, 536(a0)
+    sd      t2, (29*8)(a1)
+    ld      t2, 544(a0)
+    sd      t2, (30*8)(a1)
+    ld      t2, 552(a0)
+    sd      t2, (31*8)(a1)
+
+    sd      zero, 0(t1)
+    li      a0, 0
+    ret
+
+.L_sfr_bad:
+    sd      zero, 0(t1)
+    li      a0, -14
+    ret
+
+.L_sfr_fault:
+    la      t1, g_uaccess_fixup_pc
+    sd      zero, 0(t1)
+    li      a0, -14
+    ret

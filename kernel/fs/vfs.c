@@ -37,7 +37,6 @@ static uint32_t g_mount_gen = 1;
 
 /* Direct-mapped weak-pointer positive dcache for canonical EXT4/tmpfs paths */
 #define VFS_DCACHE_SIZE     256
-#define VFS_DCACHE_PATH_MAX 128
 
 typedef struct vfs_dcache_entry {
     uint32_t gen;
@@ -48,23 +47,16 @@ typedef struct vfs_dcache_entry {
     char     path[VFS_DCACHE_PATH_MAX];
 } vfs_dcache_entry_t;
 
-typedef struct vfs_last_entry {
-    uint32_t gen;
-    uint16_t path_len;
-    uint64_t mflags;
-    vnode_t *vn;
-    char     path[VFS_DCACHE_PATH_MAX];
-} vfs_last_entry_t;
-
 static vfs_dcache_entry_t g_dcache[VFS_DCACHE_SIZE];
-static vfs_last_entry_t   g_last_dir;
+vfs_last_entry_t          g_last_dir;
 static vfs_last_entry_t   g_last_path;
-static uint32_t g_dcache_gen = 1;
+uint32_t                  g_dcache_gen = 1;
 
 void vfs_dcache_invalidate(void) {
     if (++g_dcache_gen == 0) {
         memset(g_dcache, 0, sizeof(g_dcache));
         g_last_dir.gen = 0;
+        g_last_dir.is_tmpfs_rw = false;
         g_last_path.gen = 0;
         g_dcache_gen = 1;
     }
@@ -78,6 +70,30 @@ static inline uint32_t vfs_dcache_hash(const char *s, size_t len) {
         h *= 16777619U;
     }
     return h;
+}
+
+static inline void vfs_last_dir_set(const char *path, size_t len, vnode_t *vn, uint64_t mflags) {
+    g_last_dir.gen         = g_dcache_gen;
+    g_last_dir.path_len    = (uint16_t)len;
+    g_last_dir.is_tmpfs_rw = (len > 1 && S_ISDIR(vn->mode) && vnode_is_tmpfs(vn) && !(mflags & MS_RDONLY));
+    g_last_dir.mflags      = mflags;
+    g_last_dir.vn          = vn;
+    memcpy(g_last_dir.path, path, len);
+}
+
+void vfs_dcache_put_dir(const char *path, size_t len, vnode_t *vn, uint64_t mflags) {
+    if (!path || len <= 1 || len >= VFS_DCACHE_PATH_MAX || !vn || !S_ISDIR(vn->mode)) return;
+    uint32_t dhash = vfs_dcache_hash(path, len);
+    vfs_dcache_entry_t *de = &g_dcache[dhash & (VFS_DCACHE_SIZE - 1)];
+    de->gen      = g_dcache_gen;
+    de->hash     = dhash;
+    de->path_len = (uint16_t)len;
+    de->mflags   = mflags;
+    de->vn       = vn;
+    vn->in_dcache = true;
+    memcpy(de->path, path, len);
+    de->path[len] = '\0';
+    vfs_last_dir_set(path, len, vn, mflags);
 }
 
 static void vfs_recalc_max_mount(void) {
@@ -829,11 +845,7 @@ static __attribute__((noinline)) int vfs_lookup_path_slow(const char *cwd, const
             g_last_path.vn       = cur;
             memcpy(g_last_path.path, norm, nlen);
             if (S_ISDIR(cur->mode)) {
-                g_last_dir.gen      = g_dcache_gen;
-                g_last_dir.path_len = (uint16_t)nlen;
-                g_last_dir.mflags   = mnt->flags;
-                g_last_dir.vn       = cur;
-                memcpy(g_last_dir.path, norm, nlen);
+                vfs_last_dir_set(norm, nlen, cur, mnt->flags);
             }
         }
         if (resolved_path) strcpy(resolved_path, cur_path);
@@ -1127,11 +1139,7 @@ int vfs_lookup_parent_fast(proc_t *p, const char *path, size_t plen,
     if (__builtin_expect(de->gen == g_dcache_gen && de->hash == dir_hash &&
                          de->path_len == (uint16_t)last_slash &&
                          memcmp(de->path, path, last_slash) == 0, 1)) {
-        g_last_dir.gen      = g_dcache_gen;
-        g_last_dir.path_len = (uint16_t)last_slash;
-        g_last_dir.mflags   = de->mflags;
-        g_last_dir.vn       = de->vn;
-        memcpy(g_last_dir.path, path, last_slash);
+        vfs_last_dir_set(path, last_slash, de->vn, de->mflags);
         *out_dir = de->vn;
         *out_leaf = path + last_slash + 1;
         *out_leaf_len = leaf_len;
@@ -1218,6 +1226,9 @@ int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, size_t plen,
     if (__builtin_expect(de->gen == g_dcache_gen && de->hash == dir_hash &&
                          de->path_len == (uint16_t)dlen &&
                          memcmp(de->path, dir_buf, dlen) == 0, 1)) {
+        if (S_ISDIR(de->vn->mode)) {
+            vfs_last_dir_set(dir_buf, dlen, de->vn, de->mflags);
+        }
         *out_dir = de->vn;
         *out_leaf = path + last_slash + 1;
         *out_leaf_len = leaf_len;

@@ -324,6 +324,21 @@ size_t      vfs_dump_mounts(char *buf, size_t cap);
 uint64_t    vfs_path_mount_flags(const char *path);
 uint32_t    vfs_mount_gen(void);
 void        vfs_dcache_invalidate(void);
+
+#define VFS_DCACHE_PATH_MAX 128
+
+typedef struct vfs_last_entry {
+    uint32_t gen;
+    uint16_t path_len;
+    bool     is_tmpfs_rw;
+    uint64_t mflags;
+    vnode_t *vn;
+    char     path[VFS_DCACHE_PATH_MAX] __attribute__((aligned(8)));
+} vfs_last_entry_t;
+
+extern vfs_last_entry_t g_last_dir;
+extern uint32_t         g_dcache_gen;
+void        vfs_dcache_put_dir(const char *path, size_t len, vnode_t *vn, uint64_t mflags);
 int         vfs_path_mount_id(const char *path);
 const char *vfs_path_fstype(const char *path);
 bool        vfs_is_mounted_path(const char *path);
@@ -437,16 +452,25 @@ pid_t       procfs_vnode_pid(vnode_t *vn);
 uint64_t    procfs_vnode_pid_gen(vnode_t *vn);
 bool        procfs_is_magic_ns(vnode_t *vn);
 vnode_t    *procfs_magic_fd_vnode(vnode_t *vn);
+extern const vnode_ops_t g_tmpfs_ops;
 vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_root_dev(dev_t dev);
 vnode_t    *tmpfs_create_unlinked(mode_t mode);
-bool        vnode_is_tmpfs(vnode_t *vn);
+static inline bool vnode_is_tmpfs(vnode_t *vn) {
+    return vn && vn->ops == &g_tmpfs_ops;
+}
 ssize_t     tmpfs_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
 ssize_t     tmpfs_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off);
 int         tmpfs_open_or_create(vnode_t *dir, const char *name, size_t nlen,
                                  uint32_t leaf_hash, mode_t mode, uid_t uid, gid_t gid,
                                  bool excl, bool *created_out, vnode_t **out);
+int         tmpfs_open_or_create_w0(vnode_t *dir, const char *name, size_t nlen,
+                                    uint32_t leaf_hash, uint64_t name_w0, mode_t mode,
+                                    uid_t uid, gid_t gid, bool excl, bool *created_out,
+                                    vnode_t **out);
 int         tmpfs_unlink_fast(vnode_t *dir, const char *name, size_t nlen, uint32_t leaf_hash);
+int         tmpfs_unlink_fast_w0(vnode_t *dir, const char *name, size_t nlen,
+                                 uint32_t leaf_hash, uint64_t name_w0);
 void        tmpfs_fill_statx(vnode_t *vn, struct linux_statx *sx);
 paddr_t     tmpfs_get_backing_page(vnode_t *vn, uint64_t pgoff, bool alloc);
 size_t      tmpfs_get_backing_pages_batch(vnode_t *vn, uint64_t pgoff, size_t max_n, paddr_t *out);
