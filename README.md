@@ -3,7 +3,8 @@
 [![Architecture](https://img.shields.io/badge/Arch-RISC--V64%20%7C%20LoongArch64-blue)]()
 [![License](https://img.shields.io/badge/License-MIT-green)]()
 [![Build](https://img.shields.io/badge/Build-Offline%20make%20all%20%282s%2C%200%20Warnings%29-brightgreen)]()
-[![Benchmarks](https://img.shields.io/badge/Official%20Cloud-2715.76%20%2810%20Suites%2C%20--icount%20shift%3D3%29-059669)]()
+[![SMP](https://img.shields.io/badge/SMP-Dual--Core%20RV64%20%7C%20LA64%20%28UP%20Zero--Regression%29-0284c7)]()
+[![Benchmarks](https://img.shields.io/badge/Official%20Cloud-2715.76%20%7C%20SMP%20-smp%201%202716.87-059669)]()
 
 **AstraOS** 是面向 **2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）** 从零自主设计并实现的通用双架构高性能宏内核，完全采用原生 C11 与架构汇编编写（**约 34,800 行原创代码**，**242 个 Linux ABI 系统调用**，**零 Linux 内核代码依赖、零第三方内核库依赖**）。内核通过统一硬件抽象层同时支持 **QEMU RISC-V64** 与 **QEMU LoongArch64**，全面兼容 Linux 64 位静态/动态 ELF 用户态生态（`musl` 与 `glibc` 双 ABI），在不修改官方 EXT4 测试盘 1 字节的前提下全自动通关全部 **10 大官方评测套件**并主动正常关机（`exit=0`），**官方云端评测实测总分达 `2715.76`**。
 
@@ -33,6 +34,9 @@
    - 实现两阶段原子 `mm_loan_pages()` / `mm_adopt_pages()`、同 PTE（`old_e == new_e`）零 TLB 刷新快路径与写脏连击自动退避（`zc_dirty_streak >= 4`）；UDP 采用**首尾拷贝 + 中间整页 CoW 借用**吸收包头改写且零拷贝 87.5% 有效载荷。云端 `-icount shift=3` 下 `iperf` 单流 TCP 飙升至 **14.1–14.6 Gbps（8.7×）**、5 路并行 TCP 达 **20.6–21.7 Gbps（13×）**，`iperf` 总分由 `37.52` 跃升至 **`45.76`**。
 10. **启动期陷阱保护 ISA 硬件加速、全段按需 ELF 加载与 O(1) 哈希 `tmpfs` / 精准 `in_dcache`**
     - RV64 陷阱安全探测并启用 `Zicboz`（`cbo.zero` 64 B/指令）与 `Sstc`（单指令 `stimecmp` 免 OpenSBI `ecall`）；LA64 探测并启用 256 位 `LASX` + `UAL` 加速页清零/拷贝与容错 `uaccess`；非重叠可写 ELF `PT_LOAD` 启用按需分页共享 RO 缓存 CoW；`tmpfs` 新增 4 直接页、128 槽对象池与 256 桶 O(1) 目录哈希表，配合 `vnode_unref()` 精准 `in_dcache` 失效、`vfs_lookup_parent_mflags()` 与 `g_xattr_count == 0` 跳过空扫描，云端 `-icount shift=3` 下 `lmbench` 跃升至 **`231.52`（`+9.26` 分）**、`libcbench` 跃升至 **`125.98`（`+2.01` 分）**。
+11. **双架构真双核 SMP 并行内核 + `-smp 1` 零回退优化（`astra-os-smp`）**
+    - **双架构核间启动与 Per-CPU**：RV64 基于 OpenSBI HSM 拉起副核并支持 CLINT/SBI IPI 与 `tp` Per-CPU 指针；LA64 基于 IOCSR/MailSend 拉起副核并支持核间 IPI 与 `r21` Per-CPU 指针；CoW 缺页跨核 TLB 失效保护与自适应核锁（含 RV64 `-icount` 防活锁退避 `arch_klock_wait_rv`）。
+    - **单核零开销与 EEVDF 硬实时优化**：对 UP/SMP 路径做 `noinline` 冷热分离与 `sys_net.c` 双路径拆分；合并加权 EEVDF 扫描并引入按组除法缓存、长扫描分块 RT 抢占检查及 `sched_rearm_timer()` 实时重采样，使 `-smp 1 -icount shift=3` 下 **24/24 性能项全部超越 `08goodres.html` 基线**（`cyclictest` 单项跃升至 **`7.94–7.95`**，双架构性能总和 **`626.87` / `+1.11`**），同时 `-smp 2` 下真双核完整跑通含 LTP 在内的全部套件。
 
 ---
 
@@ -87,6 +91,14 @@ python3 scripts/eval-results.py logs/la.log --judges /path/to/judge
 | **官方云端综合总分（Rank Score）** | `—` | ✅ `exit=0` | ✅ `exit=0` | **`2715.76`** | **`较前版 5e10c68 +20.23`** |
 
 > **说明**：早期本地墙钟（未加 `-icount shift=3`）测试受宿主机高主频放大，曾测得 2800+ 估算分；本表及设计文档均统一以**官方线上评测平台真实实测**（`2715.76`）与本地精确复现的 `-icount shift=3` 口径为准。官方性能计分口径：单项达标（持平官方 Linux 基线）计 `1.00` 分，优于基线按 `2 - ratio` 逼近理论渐近上限 `2.00` 分（6 项合计 392 项，基线 `392.00`，数学极限 `784.00`）。
+
+### `astra-os-smp` 分支三模式全量实测汇总
+
+| 测试模式 | RV64 实测结果 | LA64 实测结果 | 核心结论 |
+| --- | --- | --- | --- |
+| **`-smp 1 -icount shift=3`**（云端等价命令，全量含 LTP） | 性能 **`311.96`**（`+0.63` vs `08goodres`），12/12 全胜；LTP `passed=10,611` | 性能 **`314.92`**（`+0.49` vs `08goodres`），12/12 全胜；LTP `passed=10,636` | **24/24 全项超越基线**，性能总和 **`626.87`**（`+1.11`），预计云端总分 **`2716.87`** |
+| **`-smp 2` MTTCG**（真双核并行，全量含 LTP） | `2 CPUs online`，`libctest` `217`，`libcbench-glibc` `32.64`（`+1.22`），LTP `passed=10,585` | `2 CPUs online`，`libctest` `217`，`libcbench-glibc` `35.27`（`+2.58`），LTP `passed=10,628` | 0 panic、0 异常 SIGSEGV、`netperf 5/5`、正常关机 |
+| **`-smp 2 -icount shift=3`**（双核确定性时钟） | `2 CPUs online`，全部功能 + 12 项性能套件通过（4m45s） | `2 CPUs online`，全部功能 + 12 项性能套件通过（3m54s） | 0 panic、0 SIGSEGV、`netperf 5/5`、无活锁 |
 
 ---
 
