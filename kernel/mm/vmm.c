@@ -1041,8 +1041,12 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                         arch_pte_is_valid(pte[-1]) && arch_pte_is_valid(pte[-2]));
     if (seq_trigger) {
         size_t max_extra = 15;
-        if (i0 >= 16 && page_va >= vma->start + 16 * PAGE_SIZE &&
-            arch_pte_is_valid(pte[-8]) && arch_pte_is_valid(pte[-16])) {
+        if ((is_shared_file && vma->vn && vnode_is_tmpfs(vma->vn)) ||
+            (used_ro_cache && vma->vn)) {
+            /* Resident file fault-ahead: zero page allocation, map up to 128 pages per trap */
+            max_extra = 127;
+        } else if (i0 >= 16 && page_va >= vma->start + 16 * PAGE_SIZE &&
+                   arch_pte_is_valid(pte[-8]) && arch_pte_is_valid(pte[-16])) {
             max_extra = 31;
         }
         size_t l0_rem = 511 - i0;
