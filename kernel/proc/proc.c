@@ -136,8 +136,10 @@ static void proc_user_trampoline(void) {
     if (p->mm && p->mm->pgtbl_pa != arch_pgtbl_current()) {
         arch_pgtbl_switch(p->mm->pgtbl_pa);
     }
+    trapframe_t *tf = p->tf;
     arch_fpu_activate(p);
-    arch_return_to_user(p->tf);
+    p->tf = NULL;
+    arch_return_to_user(tf);
 }
 
 /* Kernel thread trampoline for PID 1 contest runner */

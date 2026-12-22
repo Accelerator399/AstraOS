@@ -1583,6 +1583,7 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
                 }
                 return 0;
             }
+            cur->tf = NULL; /* fast C path has no trapframe_t on stack */
             sched_sleep(p, 0);
             if (__builtin_expect(cur->sig_pending != 0 || cur->tracer_pid != 0 ||
                                  cur->has_saved_sigmask || cur->syscall_restart ||

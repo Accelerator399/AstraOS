@@ -914,14 +914,9 @@ _Static_assert(FILE_TYPE_VNODE == 0, "FILE_TYPE_VNODE == 0");
 _Static_assert(FILE_TYPE_PIPE == 1, "FILE_TYPE_PIPE == 1");
 _Static_assert(MAX_FD == 512, "MAX_FD == 512");
 
-void la_trap_handler(trapframe_t *tf) {
+static inline void la_trap_handler_body(trapframe_t *tf, bool from_user) {
     uint64_t estat = tf->estat;
     uint32_t ecode = (uint32_t)((estat >> 16) & 0x3F);
-    bool from_user = (tf->prmd & 0x3) == 3;
-
-    if (from_user && g_current) {
-        g_current->tf = tf;
-    }
 
     if (ecode == 0) {
         /* Interrupt */
@@ -1042,4 +1037,18 @@ void la_trap_handler(trapframe_t *tf) {
 
     kpanic("Unhandled kernel trap on LA64: ecode=0x%x estat=0x%lx badv=%p era=%p sp=%p",
            ecode, estat, (void *)tf->badv, (void *)tf->era, (void *)tf->regs[3]);
+}
+
+void la_trap_handler(trapframe_t *tf) {
+    bool from_user = (tf->prmd & 0x3) == 3;
+
+    if (from_user && g_current) {
+        g_current->tf = tf;
+    }
+
+    la_trap_handler_body(tf, from_user);
+
+    if (from_user && g_current) {
+        g_current->tf = NULL;
+    }
 }

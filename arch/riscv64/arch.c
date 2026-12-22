@@ -867,18 +867,10 @@ _Static_assert(FILE_TYPE_VNODE == 0, "FILE_TYPE_VNODE == 0");
 _Static_assert(FILE_TYPE_PIPE == 1, "FILE_TYPE_PIPE == 1");
 _Static_assert(MAX_FD == 512, "MAX_FD == 512");
 
-void rv_trap_handler(trapframe_t *tf) {
+static inline void rv_trap_handler_body(trapframe_t *tf, bool from_user) {
     uint64_t scause = tf->scause;
     bool is_irq = (scause >> 63) != 0;
     uint64_t code = scause & 0x7FFFFFFFFFFFFFFFULL;
-    bool from_user = (tf->sstatus & (1ULL << 8)) == 0;
-
-    if (from_user && g_current) {
-        g_current->tf = tf;
-        if (g_fpu_owner != g_current) {
-            tf->sstatus &= ~(3ULL << 13);
-        }
-    }
 
     if (is_irq) {
         if (code == 5) { /* Supervisor timer interrupt */
@@ -993,4 +985,24 @@ void rv_trap_handler(trapframe_t *tf) {
 
     kpanic("Unhandled kernel trap on RV64: scause=0x%lx stval=%p sepc=%p sp=%p",
            scause, (void *)tf->stval, (void *)tf->sepc, (void *)tf->regs[2]);
+}
+
+void rv_trap_handler(trapframe_t *tf) {
+    bool from_user = (tf->sstatus & (1ULL << 8)) == 0;
+
+    if (from_user && g_current) {
+        g_current->tf = tf;
+        if (g_fpu_owner != g_current) {
+            tf->sstatus &= ~(3ULL << 13);
+        }
+    }
+
+    rv_trap_handler_body(tf, from_user);
+
+    /* Never leave a dangling stack pointer in g_current->tf after returning to U-mode:
+     * fast C syscalls (e.g. pipe_read_fast sleeping) do not build a trapframe_t, so a
+     * stale tf would alias live kernel stack frames if arch_fpu_activate() touched tf->sstatus. */
+    if (from_user && g_current) {
+        g_current->tf = NULL;
+    }
 }
