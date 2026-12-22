@@ -1724,6 +1724,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         file_ref(f);
         p->fdt->entries[newfd].file = f;
         p->fdt->entries[newfd].fd_flags = (flags & O_CLOEXEC) ? FD_CLOEXEC : 0;
+        fdt_vnode_mask_set(p->fdt, newfd, f);
         if (newfd >= p->fdt->max_fd) p->fdt->max_fd = newfd + 1;
         return newfd;
     }
@@ -3709,6 +3710,24 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 uint64_t ww = a2 ? wmask[w] : 0;
                 uint64_t ew = a3 ? emask[w] : 0;
                 uint64_t active = rw | ww | ew;
+                if (!active) continue;
+                if (__builtin_expect(fdt != NULL && (active & ~fdt->vnode_mask[w]) == 0, 1)) {
+                    if (rw) {
+                        uint64_t x = rw;
+                        x = x - ((x >> 1) & 0x5555555555555555ULL);
+                        x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+                        or_m[w] = rw;
+                        ready += (int)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+                    }
+                    if (ww) {
+                        uint64_t x = ww;
+                        x = x - ((x >> 1) & 0x5555555555555555ULL);
+                        x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+                        ow_m[w] = ww;
+                        ready += (int)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+                    }
+                    continue;
+                }
                 while (active) {
                     int b = fs_ctz64(active);
                     uint64_t bit = 1ULL << b;

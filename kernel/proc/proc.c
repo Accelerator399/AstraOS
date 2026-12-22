@@ -370,6 +370,7 @@ static void attach_stdio(fd_table_t *fdt) {
         strcpy(f->path, "/dev/console");
         fdt->entries[fd].file = f;
         fdt->entries[fd].fd_flags = 0;
+        fdt_vnode_mask_set(fdt, fd, f);
         if (fd >= fdt->max_fd) fdt->max_fd = fd + 1;
     }
     vnode_unref(con);

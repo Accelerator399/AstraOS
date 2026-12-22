@@ -291,9 +291,18 @@ typedef struct fd_entry {
 
 typedef struct fd_table {
     fd_entry_t entries[MAX_FD];
+    uint64_t   vnode_mask[MAX_FD / 64]; /* Bitmask of open FILE_TYPE_VNODE fds for O(words) select */
     uint32_t   refcount;
     int        max_fd; /* High-water mark: 1 + highest allocated fd index */
 } fd_table_t;
+
+static inline void fdt_vnode_mask_set(fd_table_t *t, int fd, file_t *f) {
+    uint64_t bit = 1ULL << (fd & 63);
+    if (f && f->type == FILE_TYPE_VNODE)
+        t->vnode_mask[fd >> 6] |= bit;
+    else
+        t->vnode_mask[fd >> 6] &= ~bit;
+}
 
 /* VFS API */
 void        vfs_init(void);

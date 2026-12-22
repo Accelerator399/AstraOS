@@ -1934,6 +1934,8 @@ fd_table_t *fd_table_clone(fd_table_t *src) {
         }
     }
     dst->max_fd = new_max;
+    int nwords = (new_max + 63) >> 6;
+    for (int w = 0; w < nwords; w++) dst->vnode_mask[w] = src->vnode_mask[w];
     return dst;
 }
 
@@ -1953,6 +1955,8 @@ void fd_table_unref(fd_table_t *t) {
                 t->entries[i].fd_flags = 0;
             }
         }
+        int nwords = (lim + 63) >> 6;
+        for (int w = 0; w < nwords; w++) t->vnode_mask[w] = 0;
         t->max_fd = 0;
         if (g_fdt_cache_cnt < FD_TABLE_CACHE_MAX) {
             g_fdt_cache[g_fdt_cache_cnt++] = t;
@@ -1973,6 +1977,7 @@ int fd_alloc(fd_table_t *t, file_t *f, uint32_t fd_flags, int min_fd) {
         if (!t->entries[i].file) {
             t->entries[i].file = f;
             t->entries[i].fd_flags = fd_flags;
+            fdt_vnode_mask_set(t, i, f);
             if (i >= t->max_fd) t->max_fd = i + 1;
             return i;
         }
@@ -1990,6 +1995,7 @@ int fd_close(fd_table_t *t, int fd) {
     file_t *f = t->entries[fd].file;
     t->entries[fd].file = NULL;
     t->entries[fd].fd_flags = 0;
+    t->vnode_mask[fd >> 6] &= ~(1ULL << (fd & 63));
     if (fd + 1 == t->max_fd) {
         int m = fd;
         while (m > 0 && !t->entries[m - 1].file) m--;
