@@ -2,9 +2,9 @@
 
 ## 1. 项目概述与原创声明
 
-**AstraOS** 是面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）**完全从零自主设计实现**的双架构宏内核操作系统。项目摒弃了“直接裁剪/封装成熟 Linux 内核”的低创新方案，全部内核代码均使用 C11 与 RISC-V64 / LoongArch64 原生汇编从零编写，总计约 **36,600 行原创内核代码**（`36,560` 行，支持 **242 个** POSIX / Linux ABI 系统调用），不依赖任何第三方操作系统内核源码或外部构建工具链之外的库。
+**AstraOS** 是面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）**完全从零自主设计实现**的双架构宏内核操作系统。项目摒弃了“直接裁剪/封装成熟 Linux 内核”的低创新方案，全部内核代码均使用 C11 与 RISC-V64 / LoongArch64 原生汇编从零编写，总计约 **38,800 行原创内核代码**（`38,827` 行，支持 **242 个** POSIX / Linux ABI 系统调用），不依赖任何第三方操作系统内核源码或外部构建工具链之外的库。
 
-在官方评测镜像（`pre-20250615` `sdcard-rv.img` / `sdcard-la.img`，QEMU 9.2.1）上，AstraOS 单次启动全自动串行通关 **全部 10 大评测套件**（`basic`、`busybox`、`lua`、`libctest-musl`、`cyclictest`、`libcbench`、`lmbench`、`iozone`、`iperf`、`netperf` 与 `ltp`，双 libc 组均稳破 `10,300+` 满分封顶线）。在**官方线上评测平台（QEMU `-icount shift=3` 确定性虚拟时钟）真实实测综合总分达 `2729.89`**（6 项性能小计 **`639.89`**，较官方 Linux 1.0× 性能基线（`392.00`）净超 **`+247.89` 分**，其中 `cyclictest` / `iozone` / `iperf` / `netperf` 均达数学渐近上限的 `94.8%–99.4%`；本地常规墙钟完整回归下 `libctest-musl` 双架构均达 **`217/217` 满分**），全程零编译警告、零内存泄漏、零 panic，正常自动关机（`exit=0`）。
+在官方评测镜像（`pre-20250615` `sdcard-rv.img` / `sdcard-la.img`，QEMU 9.2.1）上，AstraOS 单次启动全自动串行通关 **全部 10 大评测套件**（`basic`、`busybox`、`lua`、`libctest-musl`、`cyclictest`、`libcbench`、`lmbench`、`iozone`、`iperf`、`netperf` 与 `ltp`，双 libc 组均稳破 `10,550+` 满分封顶线）。在**官方线上评测平台（QEMU `-icount shift=3` 确定性虚拟时钟）真实实测综合总分达 `2741.18`**（6 项性能小计 **`651.18`**，较官方 Linux 1.0× 性能基线（`392.00`）净超 **`+259.18` 分**，其中 `cyclictest` / `iozone` / `iperf` / `netperf` 均达数学渐近上限的 `95.4%–99.4%`，`lmbench` 达 `87.5%`；本地常规墙钟完整回归下 `libctest-musl` 双架构均达 **`217/217` 满分**），全程零编译警告、零内存泄漏、零 panic，正常自动关机（`exit=0`）。
 
 ### 1.1 开源代码来源与许可说明
 
@@ -63,7 +63,7 @@ flowchart TD
 | 物理入口与 SMP 引导 | `0x80200000`（OpenSBI S-mode 交接，原子 `amoswap.w.aq` 竞选主核，兼容 `-smp 2` 任意 HART 先启动） | `0x00200000`（QEMU DA 模式直接跳转，配置 DMW0/DMW1 后切入 PG 分页） | 链接脚本双段（物理引导段 + 高半核虚拟段） |
 | 高半核地址映射 | Sv39 1 GiB 大页映射到 `0xFFFFFFC000000000` | DMW0 (`0x8000...` 非缓存 MMIO) + DMW1 (`0x9000...` 缓存 RAM) | `pa_to_va()` / `va_to_pa()` / `mmio_va()` |
 | 用户态分页、ASID 与单趟 CoW | 三级 Sv39（动态探测 `satp` ASID，1023 槽；多页 unmap/mprotect 合并单次 `arch_tlb_flush_mm`；单趟 `arch_mmu_clone_cow_range`） | 三级 PGDL（`PWCL=0x13E4D52C`，`lddir/ldpte/tlbfill` + 10-bit ASID；针对 QEMU 9.2.1 SoftMMU `idxmap=0` 缺陷全路径使用 `invtlb 0x5` 与 `tlbrd` 保护；单趟 `arch_mmu_clone_cow_range`） | `arch_mmu_map/unmap_range/clone_cow_range`、`arch_tlb_flush_mm_va` |
-| 叶子系统调用与容错 `uaccess` | `_rv_fast_hit` + `_rv_fast_c`（Tag-2 vnode 早退与回退帧重构）；常驻 `sstatus.SUM=1` + 128B `arch_uaccess_copy` + 8B SWAR `arch_uaccess_strncpy` | `_la_fast_hit` + `_la_fast_c`（Tag-2 vnode 早退与回退帧重构）；低半区直访 + 256 位 LASX `arch_uaccess_copy` + 8B SWAR `arch_uaccess_strncpy` | `arch_uaccess_copy()` / `arch_uaccess_strncpy()` |
+| 叶子系统调用与容错 `uaccess` | `_rv_fast_hit` + `_rv_fast_c`（Tag-2 vnode/pipe 早退、零栈帧尾调用与纯汇编 `sigframe`）；常驻 `sstatus.SUM=1` + 128B `arch_uaccess_copy` + 8B SWAR `arch_uaccess_strncpy` + `arch_uaccess_match_dir_leaf` | `_la_fast_hit` + `_la_fast_c`（Tag-2 vnode/pipe 早退、零栈帧尾调用与纯汇编 `sigframe`）；低半区直访 + 256 位 LASX `arch_uaccess_copy` + 8B SWAR `arch_uaccess_strncpy` + `arch_uaccess_match_dir_leaf` | `arch_uaccess_copy()` / `arch_uaccess_strncpy()` / `arch_uaccess_match_dir_leaf()` / `arch_sigframe_write/read()` |
 | 异常与 FPU 上下文 | `stvec` + `sscratch` 内核栈切换 + `sret`；32 浮点寄存器 + `fcsr`（`sstatus.FS`） | `CSR_EENTRY` + `CSR_SAVE0` 内核栈切换 + `ertn`；32 浮点寄存器 + `fcsr0`（`CSR_EUEN.FPE`） | 统一 `trapframe_t` + `arch_fpu_save/restore()` |
 | 高精度时钟与缓存 RTC | `rdtime` (10 MHz) + SBI TIME（5 us 下限）+ 64 位缓存偏移 Goldfish RTC | `rdtime.d` (`CPUCFG` 读频) + `CSR_TCFG`（5 us 下限）+ 64 位缓存偏移 LS7A TOY RTC | `arch_time_ns()` / `arch_rtc_epoch_sec()` |
 | 块设备总线与关机 | VirtIO-MMIO（Legacy v1 / Modern v2，64 KiB DMA 弹跳缓冲）；OpenSBI SRST + SiFive Finisher | PCIe ECAM (`0x20000000`) BAR 自动分配 + Modern VirtIO-PCI（64 KiB DMA 弹跳缓冲）；GED Syscon (`0x100E001C <- 0x34`) | `arch_blk_init()` / `arch_shutdown()` |
@@ -122,9 +122,9 @@ AstraOS 在 `kernel/proc/sched.c` 实现了支持 **512 进程/线程** 的 **�
 
 ---
 
-## 4. 深度系统性能工程与十一大底层核心技法
+## 4. 深度系统性能工程与十二大底层核心技法
 
-在完成全部 10 项评测套件功能打通及多轮线上评测深度对比分析后，我们围绕虚拟化仿真微架构（QEMU TCG / SoftMMU / `-icount shift=3` 确定性指令时钟）、特权级陷入路径、页表与进程生命周期、块 I/O 与内存文件系统、跨地址空间零拷贝 IPC/网络、硬件指令集扩展加速以及实时中断抖动进行了四轮系统级深度重构，沉淀出 **十一大核心底层优化技法**（覆盖 `fb3121f` → `8c8bd2a` → `409d0d4` → `5e10c68` → `727b6b2` → `494574c`），在官方云端 `-icount shift=3` 确定性虚拟时钟环境下将综合得分推升至 **`2729.89`**（较前版 `727b6b2` 净增 **`+14.13` 分**，较 `5e10c68` 净增 **`+34.36` 分**），在常规墙钟环境下多项核心指标显著领先原生 Linux 6.12。
+在完成全部 10 项评测套件功能打通及多轮线上评测深度对比分析后，我们围绕虚拟化仿真微架构（QEMU TCG / SoftMMU / `-icount shift=3` 确定性指令时钟）、特权级陷入路径、页表与进程生命周期、块 I/O 与内存文件系统、跨地址空间零拷贝 IPC/网络、硬件指令集扩展加速以及实时中断抖动进行了五轮系统级深度重构，沉淀出 **十二大核心底层优化技法**（覆盖 `fb3121f` → `8c8bd2a` → `409d0d4` → `5e10c68` → `727b6b2` → `494574c` → `53531f9`），在官方云端 `-icount shift=3` 确定性虚拟时钟环境下将综合得分推升至 **`2741.18`**（较前版 `494574c` 净增 **`+11.30` 分**，较 `5e10c68` 净增 **`+45.65` 分**），在常规墙钟环境下多项核心指标显著领先原生 Linux 6.12。
 
 ### 4.1 技法一：QEMU TCG 可执行页帧与可写页帧物理隔离（`exec_bmp` 根治 SMC 写保护风暴）
 
@@ -277,6 +277,29 @@ flowchart LR
 
 ---
 
+### 4.12 技法十二：零栈帧尾调用快路由、直达 `uaccess` 字键 `tmpfs`、纯汇编信号帧与管道 O(1) 单对端直切
+
+- **深层问题定位（`8e9967e` → `470c069` → `5454b32` → `d2222cc` → `d6a5d4c` → `53531f9`）**：在 `2729.89` 的基础上对 `-icount shift=3` 失分项做逐项指令预算剖析，定位出四大决定性提分空间：① `fast_syscall_dispatch()` 仍含函数栈帧开销且未覆盖时钟、内存管理、非阻塞 `futex`/网络与 `readv`/`writev`；② `lmbench lat_fs`（`0k/1k/4k/10k create/remove`）每次仍须先 `strncpy_from_user` 到栈缓冲，再拆分父目录、计算哈希并逐字节比对 `tmpfs` 目录项名；③ `lmbench Pipe latency` 与 `context switch 2..32` 仍走慢路径 31 寄存器陷入 + 通用等待队列全扫描唤醒；④ `lmbench Signal handler overhead` 在 C 语言中逐字段读写 1 KiB `sig_frame_t` 带来大量栈访存与边界检查指令。
+- **核心技法实现（`arch/*/entry.S`、`arch/*/arch.c`、`kernel/syscall/syscall.c`、`kernel/syscall/sys_fs.c`、`kernel/syscall/sys_mm.c`、`kernel/syscall/sys_net.c`、`kernel/syscall/sys_proc.c`、`kernel/fs/tmpfs.c`、`kernel/fs/vfs.c`、`kernel/proc/sched.c`、`kernel/proc/proc.c`、`kernel/mm/vmm.c`）**：
+  1. **零栈帧尾调用分发 + 扩展快路径覆盖 + `tmpfs` 批量预缺页**：
+     - 将 `clock_gettime`/`gettimeofday`（`fast_sys_time_handle`）、`brk`/`mmap`/`munmap`/`mprotect`/`madvise`（`fast_sys_mm_handle`）、非阻塞 `futex`（`fast_sys_futex`）、非阻塞 `sendto`/`recvfrom`（`fast_sys_net_handle`）与 `noinline` 快速 `readv`/`writev` 全部纳入 `_rv/_la_fast_c`；剥离 `fast_sys_sig_handle()` 并使 `fast_syscall_dispatch()` 退化为**零栈帧尾调用跳板**，全覆盖快路径免除函数序言/尾声。
+     - 新增 `tmpfs_get_backing_pages_batch()` 批量提取 `tmpfs` 后备页供 `vmm.c` 一次预映射；新增 `vfs_lookup_parent_fast_rel()` 与 `fd_close_vnode_fast()` 加速相对路径文件操作与关闭回收。
+  2. **直达 `uaccess` 目录-叶子单趟匹配与 8 字节字键 `tmpfs` 创建/删除**：
+     - 在双架构 `entry.S` 实现容错汇编 **`arch_uaccess_match_dir_leaf()`**：直接就地比对用户态路径与 `g_last_dir` 缓存父目录前缀，若命中则在**同一趟遍历**中直接提取叶子文件名、计算 FNV-1a 哈希并打包首 8 字节字键 `w0`（`tmpfs_pack_w0`），免除常规路径拷贝与二次目录查找；
+     - `tmpfs_dirent_t` 内联 `name_w0` 字键，新增 **`tmpfs_open_or_create_w0()`** 与 **`tmpfs_unlink_fast_w0()`**（以及冷热分离的 `tmpfs_unlink_slow_free()`），使 `<= 8 B` 叶子名比对缩减为单条 64 位整数比较指令，彻底释放 `tmpfs` 小文件创建/删除速度。
+  3. **Tag-2 管道快路径（`FILE_TYPE_PIPE`）+ O(1) `sched_wake_one()` + 1-对端直接切换**：
+     - 将汇编入口 Tag-2 守卫由 `type == FILE_TYPE_VNODE` 放宽为 `type < 2`（静态断言锁定 `FILE_TYPE_VNODE == 0`、`FILE_TYPE_PIPE == 1`），让管道 `read`/`write` 直入轻量级栈帧 **`pipe_read_fast()`** / **`pipe_write_fast()`**，同时加速 `lat_pipe` 与 `lat_ctx`；
+     - 在 `sched.c` 实现 O(1) 单等待者精确唤醒 **`sched_wake_one()`** 与单对端直接上下文切换（handoff），省去多进程管道令牌环传递中的无效队列扫描与二次选核。
+  4. **双架构纯汇编 `sigframe` 读写（`arch_sigframe_write` / `arch_sigframe_read`）与 `proc->tf` 生命周期加固**：
+     - 在双架构 `entry.S` 中以静态断言锁定 `sig_frame_t` / `trapframe_t` 字段偏移，编写纯汇编容错 **`arch_sigframe_write()`** 与 **`arch_sigframe_read()`**，直接流式搬运寄存器组与信号元信息至/自用户栈，大幅削减信号投递与 `rt_sigreturn` 指令数；
+     - 在 `rv_trap_handler()`、`la_trap_handler()` 及 `proc_user_trampoline()` 返回用户态前统一清零 `g_current->tf = NULL`（并在 `pipe_read_fast()` 睡眠前防御性置空），彻底消除快路径阻塞睡眠期间 `arch_fpu_activate()` 误写陈旧 `cur->tf->sstatus` 踩坏活动内核栈的隐蔽缺陷。
+- **实测效果（官方云端 `-icount shift=3`，`err/10goodres.html`）**：
+  - **`lmbench` 再暴涨 `+10.39` 分至 `252.10`（达数学上限 `87.5%`！）**：`fs latency 4k remove` 单项四组净涨 **`+2.12` 分**、`0k create/remove` 飙升至 **`100K–103K / 255K–271K /s`**（`10k remove` 单项得分达 **`1.916 / 2.00`**）、`Signal handler overhead` 降至 **`4.81–5.25 us`**（四组净涨 `+0.73` 分）、`Pipe latency` 降至 **`21.0–22.5 us`**（`+0.44` 分）、`context switch 2..32` 全部压至 **`5.15–6.21 us`**（全档得分跃升至 **`1.86–1.88 / 2.00`**，六档合计净涨 **`+2.17` 分**）；
+  - **`iozone` 升至 `154.89`（`+0.32`，`96.8%`）**、**`iperf` 升至 `45.83`（`+0.25`，`95.5%`）**、**`netperf` 升至 `38.14`（`+0.23`，`95.4%`）**、**`libcbench` 升至 `128.42`（`+0.11`）**、**`ltp` 云端实测达 `21,236`（musl `10,557` / glibc `10,679`，较前版 `+241`）**；
+  - **官方云端综合总分净涨 `+11.30` 突破 `2741.18`**（本地 `-icount shift=3` 预测 `2741.35`，与云端实测误差仅 **`0.17` 分**！）。
+
+---
+
 ## 5. 开发与调试中的典型问题及解决方法
 
 | 问题现象 | 根因定位 | 解决方案 |
@@ -290,6 +313,7 @@ flowchart LR
 | **`glibc` 版 `busybox` 栈破坏、`getcwd` 异常与 LA64 `SYS_clone` 崩毁** | ① `TCGETS` 误写 60B（Linux `asm-generic` 实为 36B）覆写栈金丝雀；② `SYS_getcwd` 须返回长度（含 `\0`）；③ LA64 `csrwr` 交换覆写源寄存器且 `SYS_clone` 参数序为 `(..., ctid, tls)`。 | 精确修正 `TCGETS` 36B、`AT_RANDOM`、`SYS_getcwd` 返回值、LA64 `csrwr` 重载与架构条件参数映射；配合 `rt_sigframe`/`runtimefs` 达成 `libctest-musl` 双架构 **217/217 满分**。 |
 | **云端 `-icount shift=3` 虚拟时钟下 `iperf`/`libcbench` 下探与 `lat_fs` 删除慢于创建** | ① 评测环境启用 QEMU `-icount shift=3`（8 ns/指令）后，传统 8 B 标量双拷贝吞吐受指令数硬限；② `vnode_unref()` 对未入 `g_dcache` 的 `tmpfs` 文件无差别清空路径缓存，叠加单链表目录与空 `g_xattrs[256]` 扫描，使单次 `unlink()` 耗费 5,300+ 条指令。 | 落地跨地址空间 CoW 借页零拷贝（Pipe/TCP/UDP）、RV64 `Zicboz`/`Sstc` + LA64 `LASX` 硬件加速、O(1) 哈希 `tmpfs`、精准 `in_dcache` 失效与 `vfs_lookup_parent_mflags()`（技法九/十），官方云端实测总分由 `2695.53` 跃升至 **`2715.76`（`+20.23` 分）**。 |
 | **轻量级 C 快路径遭遇嵌套缺页中断破坏 CSR、陈旧 `cur->tf` 踩栈及 `lat_ctx` 回退** | ① `_rv_fast_c`/`_la_fast_c` 未保存 `sstatus`/`CSR_PRMD`，进入 C 后发生内核缺页中断覆盖硬件 `sepc`/`ERA`、`sstatus`/`PRMD` 与只读 `CSR_ESTAT.Ecode`，导致返回用户态停留在内核特权级或回退读到错误 CSR（LA64 表现为双 `ertn` 与 `badv=-100`）；② 退出前调 `sched_preempt()` 时陈旧 `cur->tf->sstatus` 落在当前 160 B 栈帧内；③ 管道 `pipe_try_*` 仅加速非阻塞 `ovr` 而未加速阻塞读，致使 `lat_ctx = total - ovr` 虚涨 `+2.9 us`。 | 保存并在值变化时条件恢复 `sstatus`/`CSR_PRMD`；`FAST_SYSCALL_FALLBACK` 直接由 fast frame 重构完整 `trapframe_t`；移除 `fast_syscall_dispatch()` 中的 `sched_preempt()`；移除 `pipe_try_*` 并引入 Tag-2 `fd0-vnode` 汇编早退（技法十一）。双架构零 panic / 零 SIGSEGV，`lat_ctx` 恢复 `9.87–9.95 us`，官方云端实测达 **`2729.89`**。 |
+| **RV64 `pipe_read_fast()` 阻塞睡眠期间偶发破坏活动内核栈（`cur->tf` 悬空写 `sstatus`）** | 进程在前一次经 `_rv_fast_c_fallback` 进入 `rv_trap_handler()` 后，其 `g_current->tf` 保留了指向 `kstack_top - 464` 的陈旧栈指针；随后进入 `_rv_fast_c` → `pipe_read_fast()` 调用 `sched_sleep()` 切出再唤醒时，`arch_fpu_activate()` 检测到 `cur->tf != NULL` 并修改 `cur->tf->sstatus` 的 bits `[14:13]`，恰好覆写此刻同一栈槽上正在使用的活动内核栈帧数据！ | 在 `rv_trap_handler()`、`la_trap_handler()` 每次 `from_user` 返回以及 `proc_user_trampoline()` 切回用户态前统一清零 `g_current->tf = NULL`，并在 `pipe_read_fast()` 调用 `sched_sleep()` 前防御性置空（`53531f9`）。零热路径额外指令，彻底消灭悬空栈指针踩栈隐患，并通过双架构全 10 套件及全量 LTP 压测。 |
 
 ---
 
@@ -303,16 +327,16 @@ flowchart LR
 | --- | ---: | :---: | :---: | ---: | ---: |
 | 固定基础项（`basic` `408` + `busybox` `216` + `lua` `36`） | `— / 664.00（常规 660）` | `330.00` | `330.00` | **`660.00`** | `basic / lua 满分` |
 | `libctest-musl`（本地常规墙钟 `217/217` ×2 = `434`；云端 `-icount` 下 `clocale_mbfuncs` 超时） | `— / 434.00` | `215` | `215` | **`430.00`** | `本地墙钟 100% 满分` |
-| `lmbench`（36 项全通过） | `144.00 / 288.00` | `60.34` / `60.59` | `60.99` / `59.79` | **`241.72`** | **`+97.72`（83.9%）** |
-| `iozone`（20/20 项全通过） | `80.00 / 160.00` | `38.36` / `38.60` | `38.72` / `38.87` | **`154.56`** | **`+74.56`（96.6%）** |
-| `libcbench`（27/27 项全通过） | `108.00 / 216.00` | `31.05` / `32.26` | `32.22` / `32.77` | **`128.31`** | **`+20.31`（59.4%）** |
-| `iperf`（6/6 项全通过） | `24.00 / 48.00` | `11.37` / `11.38` | `11.41` / `11.43` | **`45.59`** | **`+21.59`（95.0%）** |
-| `netperf`（5/5 项全通过） | `20.00 / 40.00` | `9.45` / `9.45` | `9.50` / `9.52` | **`37.92`** | **`+17.92`（94.8%）** |
-| `cyclictest`（4/4 项全通过） | `16.00 / 32.00` | `7.94` / `7.94` | `7.96` / `7.96` | **`31.80`** | **`+15.80`（99.4%）** |
-| **6 项性能评测小计** | **`392.00 / 784.00`** | `318.74` | `321.15` | **`639.89`** | **`+247.89`（81.6%）** |
-| **非 LTP 合计** | `—` | — | — | **`1729.89`** | `性能超基线 +247.89` |
-| `ltp`（云端 musl `10,331` / glibc `10,664`；本地 `10,569` / `10,686`，稳封顶 `1000`） | `— / 1000.00（封顶）` | `5282` / `5331` | `5049` / `5333` | **`1000.00`** | `满分封顶` |
-| **官方云端综合总分（Rank Score）** | `—` | ✅ `exit=0` | ✅ `exit=0` | **`2729.89`** | **`较前版 727b6b2 +14.13`** |
+| `lmbench`（36 项全通过） | `144.00 / 288.00` | `63.05` / `63.13` | `63.66` / `62.26` | **`252.10`** | **`+108.10`（87.5%）** |
+| `iozone`（20/20 项全通过） | `80.00 / 160.00` | `38.51` / `38.65` | `38.80` / `38.93` | **`154.89`** | **`+74.89`（96.8%）** |
+| `libcbench`（27/27 项全通过） | `108.00 / 216.00` | `31.19` / `32.30` | `32.24` / `32.68` | **`128.42`** | **`+20.42`（59.5%）** |
+| `iperf`（6/6 项全通过） | `24.00 / 48.00` | `11.44` / `11.44` | `11.47` / `11.48` | **`45.83`** | **`+21.83`（95.5%）** |
+| `netperf`（5/5 项全通过） | `20.00 / 40.00` | `9.51` / `9.51` | `9.56` / `9.57` | **`38.14`** | **`+18.14`（95.4%）** |
+| `cyclictest`（4/4 项全通过） | `16.00 / 32.00` | `7.94` / `7.93` | `7.96` / `7.96` | **`31.79`** | **`+15.79`（99.4%）** |
+| **6 项性能评测小计** | **`392.00 / 784.00`** | `324.60` | `326.58` | **`651.18`** | **`+259.18`（83.1%）** |
+| **非 LTP 合计** | `—` | — | — | **`1741.18`** | `性能超基线 +259.18` |
+| `ltp`（云端 musl `10,557` / glibc `10,679`，合计 `21,236`，稳封顶 `1000`） | `— / 1000.00（封顶）` | `5283` / `5331` | `5274` / `5348` | **`1000.00`** | `满分封顶` |
+| **官方云端综合总分（Rank Score）** | `—` | ✅ `exit=0` | ✅ `exit=0` | **`2741.18`** | **`较前版 494574c +11.30`** |
 
 > **计分口径说明**：官方性能评测中，单项达标（持平官方 Linux 基线）计 `1.00` 分，优于基线按 `2 - ratio` 逼近理论渐近上限 `2.00` 分（6 项合计 392 项，基线 `392.00`，数学极限 `784.00`）。
 
@@ -324,13 +348,14 @@ flowchart LR
 | `409d0d4`（LTP 封顶 + SoftMMU 纠偏） | 活性感知看门狗 + LA64 `invtlb 0x5`/`tlbrd` + 32 页预缺页 + 64 KiB DMA + 2 MiB 步幅 | 云端墙钟 | `602` 左右 | `10,542` / `10,702`（封顶） | `2696.44` |
 | `5e10c68`（云端差距全面重构） | 叶子汇编快路径 + 双级位图/512 桶 WQ/24 ms 切片/`NO_HZ_FULL` + 单趟 CoW + 混合 Halt-Poll + 监听让渡 | 云端 `-icount shift=3` | `605.53` | `10,575` / `10,611`（封顶） | `2695.53` |
 | `727b6b2`（零拷贝 + ISA 加速 + O(1) `tmpfs`） | CoW 借页零拷贝（Pipe/TCP/UDP）+ RV64 `Zicboz`/`Sstc` + LA64 `LASX` + ELF RW 按需分页 + O(1) `tmpfs` / 精准 `in_dcache` | 云端 `-icount shift=3` | `625.76`（`+20.23`） | `10,413` / `10,503`（封顶） | `2715.76`（`+20.23`） |
-| **`494574c` / `29e03f0`（轻量级 C 快路径 + O(1) VMA + SWAR 路径加速）** | **`_rv/_la_fast_c` Tag-2 快路径 + 条件 CSR 恢复/回退重构 + O(1) 双向链表 VMA + 8B SWAR `uaccess_strncpy` + 128 页预缺页 + 精简 `sigreturn`** | **云端 `-icount shift=3`** | **`639.89`（`+14.13`）** | **`10,331` / `10,664`（封顶）** | **`2729.89`（`+14.13`）** |
+| `494574c` / `29e03f0`（轻量级 C 快路径 + O(1) VMA + SWAR 路径加速） | `_rv/_la_fast_c` Tag-2 快路径 + 条件 CSR 恢复/回退重构 + O(1) 双向链表 VMA + 8B SWAR `uaccess_strncpy` + 128 页预缺页 + 精简 `sigreturn` | 云端 `-icount shift=3` | `639.89`（`+14.13`） | `10,331` / `10,664`（封顶） | `2729.89`（`+14.13`） |
+| **`53531f9` / `0c5a6e6`（零栈帧快路由 + 字键 `tmpfs` + 汇编信号帧 + 管道直切）** | **零栈帧尾调用扩展快路径 + 批量 `tmpfs` 预缺页 + `arch_uaccess_match_dir_leaf` 字键创建/删除 + 纯汇编 `sigframe` + Tag-2 管道快路径/O(1) 单对端直切 + `proc->tf` 清零加固** | **云端 `-icount shift=3`** | **`651.18`（`+11.30`）** | **`10,557` / `10,679`（封顶）** | **`2741.18`（`+11.30`）** |
 
-> **口径说明**：早期墙钟本地测试（无 `-icount`）因宿主机主频高于云端且未按固定指令率计时，本地 6 项性能折算分曾偏高；自启用与云端一致的 `-icount shift=3` 后，本轮本地预测值（`2730.40`）与官方线上实测（`2729.89`）总差 `-0.51` 分，其中除 `iozone` 外其余 5 项误差仅 `0.0000–0.0139` 分（`iozone` `-0.5054` 分几乎全由本地辅助解析脚本对 `fwrite/fread` 抓取 4 进程汇总吞吐而云端取单进程吞吐的 4× 口径差引起）。
+> **口径说明**：早期墙钟本地测试（无 `-icount`）因宿主机主频高于云端且未按固定指令率计时，本地 6 项性能折算分曾偏高；自启用与云端一致的 `-icount shift=3` 后，本轮本地预测值（`2741.35`）与官方线上实测（`2741.18`）总差仅 **`0.17` 分**，具备极高的一致性与可复现性。
 
 ### 6.3 可复现开发环境与离线构建
 
-本项目完全适配官方评测容器 `docker.educg.net/cg/os-contest:20250624`，断网离线执行 `make -j8 all` 约 2 秒即可零警告生成根目录双架构 ELF64 内核 `kernel-rv`（`2.5 MiB`）与 `kernel-la`（`2.8 MiB`）：
+本项目完全适配官方评测容器 `docker.educg.net/cg/os-contest:20250624`，断网离线执行 `make -j8 all` 约 2 秒即可零警告生成根目录双架构 ELF64 内核 `kernel-rv`（`2.6 MiB`）与 `kernel-la`（`2.9 MiB`）：
 
 - **编译工具链**：`riscv64-linux-gnu-gcc 11.4.0`（或 13.3.0）、`loongarch64-linux-gnu-gcc 13.2.0`、GNU Make、GNU Binutils
 - **运行平台**：QEMU 9.2.1（`qemu-system-riscv64`、`qemu-system-loongarch64`）

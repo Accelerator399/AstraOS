@@ -77,11 +77,13 @@
       "missed": []
     },
     "libctest-musl": {
-      "passed": 217,
+      "passed": 215,
       "total": 220,
       "missed": [
+        "libctest static clocale_mbfuncs",
         "libctest static crypt",
         "libctest static pleval",
+        "libctest dynamic clocale_mbfuncs",
         "libctest dynamic crypt"
       ]
     },
@@ -98,245 +100,245 @@
     "musl": [
       {
         "name": "iozone write/read 4 initial writers (kb/sec)",
-        "result": 221061.81,
+        "result": 92135.81,
         "baseline": 3524.04,
-        "score": 1.984058576196404
+        "score": 1.9617516793958831
       },
       {
         "name": "iozone write/read 4 rewriters (kb/sec)",
-        "result": 374132.41,
+        "result": 121396.67,
         "baseline": 7471.07,
-        "score": 1.980030946797686
+        "score": 1.9384573728422698
       },
       {
         "name": "iozone write/read 4 readers (kb/sec)",
-        "result": 392635.84,
+        "result": 125262.95,
         "baseline": 13135.64,
-        "score": 1.9665449796941614
+        "score": 1.8951354730189574
       },
       {
         "name": "iozone write/read 4 re-readers (kb/sec)",
-        "result": 390991.66,
+        "result": 125504.52,
         "baseline": 13064.75,
-        "score": 1.9665856044090557
+        "score": 1.8959021555558317
       },
       {
         "name": "iozone random-read 4 initial writers (kb/sec)",
-        "result": 249020.89,
+        "result": 92210.98,
         "baseline": 3401.72,
-        "score": 1.9863396199411223
+        "score": 1.9631093824184496
       },
       {
         "name": "iozone random-read 4 rewriters (kb/sec)",
-        "result": 332262.78,
+        "result": 121396.67,
         "baseline": 7196.32,
-        "score": 1.9783414801982937
+        "score": 1.940720614494615
       },
       {
         "name": "iozone random-read 4 random readers (kb/sec)",
-        "result": 288283.47,
+        "result": 101125.6,
         "baseline": 11082.03,
-        "score": 1.9615585659489945
+        "score": 1.890413208920392
       },
       {
         "name": "iozone random-read 4 random writers (kb/sec)",
-        "result": 210347.7,
+        "result": 98214.2,
         "baseline": 7140.81,
-        "score": 1.9660523504654437
+        "score": 1.927293507456152
       },
       {
         "name": "iozone read-backwards 4 initial writers (kb/sec)",
-        "result": 324153.22,
+        "result": 91995.7,
         "baseline": 3331.39,
-        "score": 1.9897227922030205
+        "score": 1.9637875465918515
       },
       {
         "name": "iozone read-backwards 4 rewriters (kb/sec)",
-        "result": 378417.69,
+        "result": 121400.1,
         "baseline": 4906.05,
-        "score": 1.9870353576758
+        "score": 1.959587759812389
       },
       {
         "name": "iozone read-backwards 4 reverse readers (kb/sec)",
-        "result": 278247.03,
+        "result": 102430.35,
         "baseline": 10743.42,
-        "score": 1.9613889140164407
+        "score": 1.8951148756203606
       },
       {
         "name": "iozone stride-read 4 initial writers (kb/sec)",
-        "result": 339635.72,
+        "result": 92260.5,
         "baseline": 3468.09,
-        "score": 1.9897887948888298
+        "score": 1.9624098070138358
       },
       {
         "name": "iozone stride-read 4 rewriters (kb/sec)",
-        "result": 402383.88,
+        "result": 121400.1,
         "baseline": 7004.64,
-        "score": 1.9825921455899278
+        "score": 1.9423012007403617
       },
       {
         "name": "iozone stride-read 4 stride readers (kb/sec)",
-        "result": 259376.62,
+        "result": 100966.32,
         "baseline": 11848.11,
-        "score": 1.9543208250612565
+        "score": 1.8826528489896432
       },
       {
         "name": "iozone fwrite/fread 4 fwriters (kb/sec)",
-        "result": 289519.62,
+        "result": 84502.33,
         "baseline": 3204.25,
-        "score": 1.9889325289940627
+        "score": 1.962080927235971
       },
       {
         "name": "iozone fwrite/fread 4 freaders (kb/sec)",
-        "result": 276384.88,
+        "result": 33392.01,
         "baseline": 7123.18,
-        "score": 1.9742273166317925
+        "score": 1.7866801070076344
       },
       {
         "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
-        "result": 290990.78,
+        "result": 95051.66,
         "baseline": 3724.0,
-        "score": 1.987202343661885
+        "score": 1.9608213049619543
       },
       {
         "name": "iozone pwrite/pread 4 pread readers (kb/sec)",
-        "result": 409598.22,
+        "result": 132915.11,
         "baseline": 14183.61,
-        "score": 1.9653718954149753
+        "score": 1.8932882047797275
       },
       {
         "name": "iozone pwritev/preadv 4 initial writers (kb/sec)",
-        "result": 283743.31,
+        "result": 92260.5,
         "baseline": 3609.25,
-        "score": 1.9872798763079207
+        "score": 1.9608797914600506
       },
       {
         "name": "iozone pwritev/preadv 4 rewriters (kb/sec)",
-        "result": 339958.31,
+        "result": 121413.83,
         "baseline": 8305.9,
-        "score": 1.9755678865446766
+        "score": 1.9315901656343433
       }
     ],
     "glibc": [
       {
         "name": "iozone write/read 4 initial writers (kb/sec)",
-        "result": 228725.72,
+        "result": 91812.8,
         "baseline": 3524.04,
-        "score": 1.9845927252956073
+        "score": 1.9616171165676246
       },
       {
         "name": "iozone write/read 4 rewriters (kb/sec)",
-        "result": 353239.25,
+        "result": 123359.71,
         "baseline": 7471.07,
-        "score": 1.9788498305327056
+        "score": 1.9394367091167772
       },
       {
         "name": "iozone write/read 4 readers (kb/sec)",
-        "result": 449885.28,
+        "result": 129196.77,
         "baseline": 13135.64,
-        "score": 1.970802245407985
+        "score": 1.898328417962771
       },
       {
         "name": "iozone write/read 4 re-readers (kb/sec)",
-        "result": 346905.31,
+        "result": 129422.57,
         "baseline": 13064.75,
-        "score": 1.9623391466680058
+        "score": 1.8990535422067418
       },
       {
         "name": "iozone random-read 4 initial writers (kb/sec)",
-        "result": 271613.25,
+        "result": 92997.65,
         "baseline": 3401.72,
-        "score": 1.9874758687214265
+        "score": 1.9634214412944844
       },
       {
         "name": "iozone random-read 4 rewriters (kb/sec)",
-        "result": 367694.44,
+        "result": 123356.16,
         "baseline": 7196.32,
-        "score": 1.980428531908179
+        "score": 1.9416622566720625
       },
       {
         "name": "iozone random-read 4 random readers (kb/sec)",
-        "result": 308417.88,
+        "result": 104192.12,
         "baseline": 11082.03,
-        "score": 1.9640681337930213
+        "score": 1.893638501644846
       },
       {
         "name": "iozone random-read 4 random writers (kb/sec)",
-        "result": 236600.73,
+        "result": 99649.8,
         "baseline": 7140.81,
-        "score": 1.9698191548267836
+        "score": 1.9283409500069242
       },
       {
         "name": "iozone read-backwards 4 initial writers (kb/sec)",
-        "result": 268909.31,
+        "result": 92981.54,
         "baseline": 3331.39,
-        "score": 1.9876114739203339
+        "score": 1.9641714903840053
       },
       {
         "name": "iozone read-backwards 4 rewriters (kb/sec)",
-        "result": 384550.28,
+        "result": 123373.88,
         "baseline": 4906.05,
-        "score": 1.9872421104465194
+        "score": 1.9602342894622427
       },
       {
         "name": "iozone read-backwards 4 reverse readers (kb/sec)",
-        "result": 283743.31,
+        "result": 105817.05,
         "baseline": 10743.42,
-        "score": 1.9621368341688832
+        "score": 1.898471749117935
       },
       {
         "name": "iozone stride-read 4 initial writers (kb/sec)",
-        "result": 246925.09,
+        "result": 93015.77,
         "baseline": 3468.09,
-        "score": 1.9859548902057704
+        "score": 1.9627150320854194
       },
       {
         "name": "iozone stride-read 4 rewriters (kb/sec)",
-        "result": 376757.94,
+        "result": 123359.71,
         "baseline": 7004.64,
-        "score": 1.9814081157785288
+        "score": 1.9432177653465625
       },
       {
         "name": "iozone stride-read 4 stride readers (kb/sec)",
-        "result": 261285.91,
+        "result": 104149.17,
         "baseline": 11848.11,
-        "score": 1.9546546157043065
+        "score": 1.886239035798365
       },
       {
         "name": "iozone fwrite/fread 4 fwriters (kb/sec)",
-        "result": 233424.59,
+        "result": 71136.27,
         "baseline": 3204.25,
-        "score": 1.986272868681059
+        "score": 1.95495617074103
       },
       {
         "name": "iozone fwrite/fread 4 freaders (kb/sec)",
-        "result": 414780.09,
+        "result": 113175.52,
         "baseline": 7123.18,
-        "score": 1.9828266106022592
+        "score": 1.9370607707391139
       },
       {
         "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
-        "result": 254097.88,
+        "result": 96339.43,
         "baseline": 3724.0,
-        "score": 1.9853442303414732
+        "score": 1.9613450069198042
       },
       {
         "name": "iozone pwrite/pread 4 pread readers (kb/sec)",
-        "result": 412430.12,
+        "result": 137028.47,
         "baseline": 14183.61,
-        "score": 1.965609664977912
+        "score": 1.8964915101219477
       },
       {
         "name": "iozone pwritev/preadv 4 initial writers (kb/sec)",
-        "result": 200665.55,
+        "result": 90197.03,
         "baseline": 3609.25,
-        "score": 1.9820136042285286
+        "score": 1.9599848243340163
       },
       {
         "name": "iozone pwritev/preadv 4 rewriters (kb/sec)",
-        "result": 378958.41,
+        "result": 123359.71,
         "baseline": 8305.9,
-        "score": 1.978082291405012
+        "score": 1.9326692645435046
       }
     ]
   },
@@ -346,11 +348,11 @@
     "Features: Unified HAL | CoW + Demand Paging | LRU-2 BCache",
     "Scheduler Testsuite Program",
     "Scheduler Testsuite Program",
-    "VMM CoW    : shared=1233138 faults=267972 fast_promote=83177 copies=184795",
-    "VMM Demand : zero_faults=245809 file_mmap_faults=744559",
-    "BCache     : hits=3974335 misses=105702 hit_rate=97% prefetch=8346 (hits=7356) wb=57038",
-    "Scheduler  : switches=2013170 eevdf_picks=1949492 io_boosts=1562365 timer_irqs=173091",
-    "Tasks      : created=41721 execs=7417 syscalls=27538690 free_pages=87276"
+    "VMM CoW    : shared=1230528 faults=261943 fast_promote=83002 copies=178941",
+    "VMM Demand : zero_faults=230945 file_mmap_faults=681395",
+    "BCache     : hits=3548692 misses=105650 hit_rate=97% prefetch=8339 (hits=7354) wb=52605",
+    "Scheduler  : switches=3519582 eevdf_picks=3455438 io_boosts=2971528 timer_irqs=257100",
+    "Tasks      : created=40432 execs=7328 syscalls=26161572 free_pages=104759"
   ],
   "clean_shutdown": true
 }
