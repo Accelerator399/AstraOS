@@ -3,13 +3,13 @@
 [![Architecture](https://img.shields.io/badge/Arch-RISC--V64%20%7C%20LoongArch64-blue)]()
 [![License](https://img.shields.io/badge/License-MIT-green)]()
 [![Build](https://img.shields.io/badge/Build-Offline%20make%20all%20%282s%2C%200%20Warnings%29-brightgreen)]()
-[![Benchmarks](https://img.shields.io/badge/Official%20Cloud-2741.18%20%2810%20Suites%2C%20--icount%20shift%3D3%29-059669)]()
+[![Benchmarks](https://img.shields.io/badge/Official%20Cloud-2791.42%20%2810%20Suites%2C%20--icount%20shift%3D1%29-059669)]()
 
-**AstraOS** 是面向 **2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）** 从零自主设计并实现的通用双架构高性能宏内核，完全采用原生 C11 与架构汇编编写（**约 38,800 行原创代码**，**242 个 Linux ABI 系统调用**，**零 Linux 内核代码依赖、零第三方内核库依赖**）。内核通过统一硬件抽象层同时支持 **QEMU RISC-V64** 与 **QEMU LoongArch64**，全面兼容 Linux 64 位静态/动态 ELF 用户态生态（`musl` 与 `glibc` 双 ABI），在不修改官方 EXT4 测试盘 1 字节的前提下全自动通关全部 **10 大官方评测套件**并主动正常关机（`exit=0`），**官方云端评测实测总分达 `2741.18`**。
+**AstraOS** 是面向 **2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）** 从零自主设计并实现的通用双架构高性能宏内核，完全采用原生 C11 与架构汇编编写（**约 48,900 行原创代码**，**242 个 Linux ABI 系统调用**，**零 Linux 内核代码依赖、零第三方内核库依赖**）。内核通过统一硬件抽象层同时支持 **QEMU RISC-V64** 与 **QEMU LoongArch64**，全面兼容 Linux 64 位静态/动态 ELF 用户态生态（`musl` 与 `glibc` 双 ABI），在不修改官方 EXT4 测试盘 1 字节的前提下全自动通关全部 **10 大官方评测套件**并主动正常关机（`exit=0`），**官方云端评测实测总分达 `2791.42`**。
 
 ---
 
-## 核心架构与十二大底层系统性能优化技法
+## 核心架构与十三大底层系统性能优化技法
 
 1. **统一双架构 HAL、硬件 ASID 标签化 TLB 与 QEMU 9.2.1 SoftMMU 精准纠偏**
    - 极简 HAL 统一封装 **RISC-V64**（原子 `amoswap.w.aq` SMP 引导、Sv39 三级分页、常驻 `sstatus.SUM=1`、OpenSBI、Goldfish RTC、64 KiB DMA VirtIO-MMIO）与 **LoongArch64**（DMW0/DMW1 + PGDL `lddir/ldpte` TLB 重填、LS7A RTC、PCIe ECAM + 64 KiB DMA VirtIO-PCI、GED 关机），90%+ 核心代码双架构复用。
@@ -39,12 +39,16 @@
 12. **零栈帧尾调用快路由、直达 `uaccess` 字键 `tmpfs`、纯汇编信号帧与管道 O(1) 单对端直切**
     - 扩展 `_rv_fast_c`/`_la_fast_c` 覆盖时钟、内存（`brk/mmap/munmap/mprotect/madvise`）、非阻塞 `futex`/网络与 `readv/writev`，并将 `fast_syscall_dispatch()` 改写为零栈帧尾调用分发；扩展 `tmpfs` 批量预缺页（`tmpfs_get_backing_pages_batch`）与 `fd_close_vnode_fast()`。
     - 汇编实现 `arch_uaccess_match_dir_leaf()`（单趟零拷贝直匹目录前缀 + 提取叶子名/FNV-1a/首 8B 打包字键 `w0`），配合 `tmpfs_open_or_create_w0()` / `tmpfs_unlink_fast_w0()` 实现热路径零字符串扫描创建与删除；双架构 `entry.S` 纯汇编 `arch_sigframe_write()` / `arch_sigframe_read()` 压缩信号投递/返回指令数；Tag-2 放开 `FILE_TYPE_PIPE` 进入 `pipe_read_fast()` / `pipe_write_fast()`，联动 O(1) `sched_wake_one()` 与单对端直切唤醒（并在 `rv/la_trap_handler` 与 `proc_user_trampoline` 返回用户态时清零 `proc->tf`，根治快路径睡眠期悬空 `tf->sstatus` 踩栈隐患）。云端 `-icount shift=3` 下 **`lmbench` 再暴涨 `+10.39` 至 `252.10`（达上限 `87.5%`）**、`iozone` 达 **`154.89`**、`iperf` 达 **`45.83`**、`netperf` 达 **`38.14`**，综合总分净涨 **`+11.30`** 突破 **`2741.18`**。
+13. **双架构纯汇编叶子系统调用集群、`ext4` 直连块缓存指针、Socket O(1) 单对端直切与线程/内存快路径**
+    - **纯汇编叶子系统调用集群（Tags `2..11`）与 LA64 HAL 对齐**：在双架构 `entry.S` 扩展纯汇编叶子路径覆盖 `rt_sigaction`/`rt_sigprocmask`/`unlinkat`/`openat`/`rt_sigreturn`/`kill`/`fstatat`/`statx`/`pselect6`（Tags `3..11`）以及 Tag-2 `close`/`fstat`/`fastdev`/`lseek`/`ext4_rw`/`tmpfs_write`；补齐 LA64 `arch_pgtbl_switch_mm`、8 项全零跳扫、`pmm_ref_{inc,dec}_fast` 与懒 FPU `fpu_used` 追踪。
+    - **`ext4` 512 槽直连块缓存指针与 Socket O(1) 单对端直切**：`ext4` 新增基于 `g_bcache_evict_gen` 的 512 槽直连块缓存指针、`bcache_mark_dirty_fast()`、1-iovec `preadv`/`pwritev` 与纯汇编 `_rv/_la_leaf_{lseek,ext4_rw}`，绕过 ~78% `bcache_get()` 哈希查表；网络层新增 `fast_wait_slot` / `sched_{sleep,wake}_slot_fast` 单对端直切、放宽 `ITIMER_REAL` 快路径检查并内联非零拷贝 `recvfrom`/`sendto`。
+    - **线程/内存快路径与实测收益**：`proc_alloc_raw(for_clone)` 跳过克隆期冗余栈清零与 `rlimits`/`cwd` 复制，配合 `arch_uaccess_copy` TID 回填、退出 `fast_sys_futex`、`SYS_mremap` 快路径与单 VMA `MADV_DONTNEED`/`mprotect`。同口径 `-icount shift=3` 下净增 **`+9.40`** 至 **`2750.58`**；官方云端新脚本 `-icount shift=1`（[err/12goodres.html](err/12goodres.html)）实测总分达 **`2791.42`**（`libctest-musl` 云端双架构 **`217/217` 满分**）。
 
 ---
 
 ## 快速构建（离线可复现）
 
-使用大赛官方评测镜像在完全断网环境下约 **2 秒**即可零警告完成双架构构建，根目录生成 ELF64 内核 `kernel-rv`（`2.6 MiB`）与 `kernel-la`（`2.9 MiB`）：
+使用大赛官方评测镜像在完全断网环境下约 **2 秒**即可零警告完成双架构构建，根目录生成 ELF64 内核 `kernel-rv`（`2.75 MiB`）与 `kernel-la`（`3.04 MiB`）：
 
 ```sh
 docker run --rm --network none \
@@ -76,23 +80,23 @@ python3 scripts/eval-results.py logs/la.log --judges /path/to/judge
 
 ## 双架构全 10 大评测套件官方云端实测成绩总览
 
-以下为 **官方线上评测平台真实实测成绩**（QEMU 9.2.1 `-icount shift=3` 确定性虚拟时钟，未修改官方 `sdcard-rv.img` / `sdcard-la.img`，零警告、零泄漏、零 panic，退出码 `0`；本地常规墙钟模式下 `libctest-musl` 双架构均达成 `217/217` 满分）：
+以下为 **官方线上评测平台真实实测成绩**（提交 `0526965` / `contest/main` `c917c32`，QEMU 9.2.1 `-icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm` 确定性虚拟时钟，未修改官方 `sdcard-rv.img` / `sdcard-la.img`，零警告、零泄漏、零 panic，退出码 `0`）：
 
 | 评测套件 | Linux 基线 / 理论上限 | RV64 (musl / glibc) | LA64 (musl / glibc) | **官方云端实测合计** | 相对基线 / 达成度 |
 | --- | ---: | :---: | :---: | ---: | ---: |
 | **固定基础项**（`basic` `408` + `busybox` `216` + `lua` `36`） | `— / 664.00（常规 660）` | `330.00`（满） | `330.00`（满） | **`660.00`** | `basic / lua 满分` |
-| **`libctest-musl`**（常规墙钟 `217/217` ×2；云端 `-icount` 下 `clocale_mbfuncs` 纯用户态超时） | `— / 434.00` | `215`（本地 `217`） | `215`（本地 `217`） | **`430.00`** | `本地墙钟 100% 满分` |
-| **`lmbench`**（36 项全通过，直达字键 `tmpfs` + 纯汇编信号帧 + 管道直切） | `144.00 / 288.00` | `63.05` / `63.13` | `63.66` / `62.26` | **`252.10`** | **`+108.10`（87.5%）** |
-| **`iozone`**（20/20 项全通过，24 ms 切片 + 128 页预缺页 + `LASX`） | `80.00 / 160.00` | `38.51` / `38.65` | `38.80` / `38.93` | **`154.89`** | **`+74.89`（96.8%）** |
-| **`libcbench`**（27/27 项全通过，O(1) 双向 VMA + `Zicboz` + `LASX`） | `108.00 / 216.00` | `31.19` / `32.30` | `32.24` / `32.68` | **`128.42`** | **`+20.42`（59.5%）** |
-| **`iperf`**（6/6 项全通过，CoW 借页零拷贝） | `24.00 / 48.00` | `11.44` / `11.44` | `11.47` / `11.48` | **`45.83`** | **`+21.83`（95.5%）** |
-| **`netperf`**（5/5 项全通过） | `20.00 / 40.00` | `9.51` / `9.51` | `9.56` / `9.57` | **`38.14`** | **`+18.14`（95.4%）** |
-| **`cyclictest`**（4/4 项全通过，混合 Halt-Poll） | `16.00 / 32.00` | `7.94` / `7.93` | `7.96` / `7.96` | **`31.79`** | **`+15.79`（99.4%）** |
-| **6 项性能评测小计 / 非 LTP 总分** | `392.00 / 784.00`（性能） | `324.60`（性能） | `326.58`（性能） | **`651.18 / 1741.18`** | **`+259.18`（83.1%）** |
-| **`ltp`**（云端 musl `10,557` / glibc `10,679`，总计 `21,236`） | `— / 1000.00（封顶）` | `5283` / `5331` | `5274` / `5348` | **`1000.00`** | `满分封顶` |
-| **官方云端综合总分（Rank Score）** | `—` | ✅ `exit=0` | ✅ `exit=0` | **`2741.18`** | **`较前版 494574c +11.30`** |
+| **`libctest-musl`**（静 107 + 动 110 全通过） | `— / 434.00` | **`217`** | **`217`** | **`434.00`** | **`云端双架构 100% 满分`** |
+| **`lmbench`**（36 项全通过，纯汇编叶子集群 + 字键 `tmpfs` + 管道直切） | `144.00 / 288.00` | `68.50` / `68.52` | `68.56` / `68.14` | **`273.73`** | **`+129.73`（95.0%）** |
+| **`iozone`**（20/20 项全通过，`ext4` 直连块缓存指针 + 24 ms 切片 + `LASX`） | `80.00 / 160.00` | `39.68` / `39.70` | `39.75` / `39.79` | **`158.92`** | **`+78.92`（99.3%）** |
+| **`libcbench`**（27/27 项全通过，线程/内存快路径 + `Zicboz` + `LASX`） | `108.00 / 216.00` | `34.82` / `37.17` | `36.16` / `37.50` | **`145.64`** | **`+37.64`（67.4%）** |
+| **`iperf`**（6/6 项全通过，CoW 借页零拷贝 + Socket 直切） | `24.00 / 48.00` | `11.87` / `11.87` | `11.88` / `11.88` | **`47.49`** | **`+23.49`（98.9%）** |
+| **`netperf`**（5/5 项全通过，放宽 `ITIMER_REAL` + 内联非 ZC 收发） | `20.00 / 40.00` | `9.91` / `9.91` | `9.92` / `9.92` | **`39.66`** | **`+19.66`（99.1%）** |
+| **`cyclictest`**（4/4 项全通过，混合 Halt-Poll） | `16.00 / 32.00` | `7.99` / `7.99` | `7.99` / `7.99` | **`31.97`** | **`+15.97`（99.9%）** |
+| **6 项性能评测小计 / 非 LTP 总分** | `392.00 / 784.00`（性能） | `347.94`（性能） | `349.49`（性能） | **`697.42 / 1791.42`** | **`+305.42`（89.0%）** |
+| **`ltp`**（云端 musl `10,545` / glibc `10,323`，总计 `20,868`） | `— / 1000.00（封顶）` | `5271` / `4987` | `5274` / `5336` | **`1000.00`** | `满分封顶` |
+| **官方云端综合总分（Rank Score）** | `—` | ✅ `exit=0` | ✅ `exit=0` | **`2791.42`** | **`较前版 53531f9 +50.24（同口径 shift=3 +9.40）`** |
 
-> **说明**：早期本地墙钟（未加 `-icount shift=3`）测试受宿主机高主频放大，曾测得 2800+ 估算分；本表及设计文档均统一以**官方线上评测平台真实实测**（`2741.18`）与本地精确复现的 `-icount shift=3` 口径为准。官方性能计分口径：单项达标（持平官方 Linux 基线）计 `1.00` 分，优于基线按 `2 - ratio` 逼近理论渐近上限 `2.00` 分（6 项合计 392 项，基线 `392.00`，数学极限 `784.00`）。
+> **说明**：官方评测脚本于 `2026-12-25` 由 `-icount shift=3` 调整为 `-icount shift=1`（`2 ns/指令`），本表以 [err/12goodres.html](err/12goodres.html) 官方线上真实实测（`2791.42`）为准；在同口径 `-icount shift=3` 下，当前版本较前版 `53531f9`（`2741.18`）净增 **`+9.40`** 至 **`2750.58`**。官方性能计分口径：单项达标（持平官方 Linux 基线）计 `1.00` 分，优于基线按 `2 - ratio` 逼近理论渐近上限 `2.00` 分（6 项合计 392 项，基线 `392.00`，数学极限 `784.00`）。
 
 ---
 
@@ -113,13 +117,13 @@ python3 scripts/eval-results.py logs/la.log --judges /path/to/judge
 │   └── syscall/            # 242 Linux/POSIX 系统调用、热点快路由、SysV IPC、事件驱动双栈环回网络栈
 ├── scripts/                # QEMU 启动脚本、运行时嵌入生成脚本与评分汇总脚本
 └── docs/
-    ├── design.md           # 详细内核设计文档（架构、十二大底层优化技法、调试攻关、演进验证）
+    ├── design.md           # 详细内核设计文档（架构、十三大底层优化技法、调试攻关、演进验证）
     ├── progress.pptx       # 16 页进展汇报与答辩演示幻灯片（含 7 张高分辨率数据可视化图）
     ├── demo.mp4            # 双架构离线构建与真机(QEMU)运行演示视频
     └── results/            # 双架构全量测试结果与遥测报告
 ```
 
-- [详细内核设计与实现文档（含十二大底层性能技法详解）](docs/design.md)
+- [详细内核设计与实现文档（含十三大底层性能技法详解）](docs/design.md)
 - [双架构全 10 大套件测试与遥测报告](docs/results/README.md)
 - [16 页进展汇报与答辩演示幻灯片](docs/progress.pptx)
 - [作品演示视频](docs/demo.mp4)
