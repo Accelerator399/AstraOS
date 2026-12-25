@@ -54,6 +54,7 @@ static lru_list_t    tier_list[2]; /* 0 = probation, 1 = protected */
 static bool          prefetch_enabled = true;
 static bcache_buf_t *last_hit_buf = NULL;
 static uint8_t      *g_stage_buf = NULL; /* 64 KiB contiguous DMA staging buffer */
+uint64_t             g_bcache_evict_gen = 1;
 
 /* Sequential stream detector */
 static blk_dev_t *last_miss_dev = NULL;
@@ -169,6 +170,7 @@ static bcache_buf_t *evict_victim(void) {
         for (bcache_buf_t *b = tier_list[t].tail; b; b = b->lru_prev) {
             if (b->refcount == 0) {
                 if (b == last_hit_buf) last_hit_buf = NULL;
+                g_bcache_evict_gen++;
                 flush_buf(b);
                 hash_remove(b);
                 lru_remove(b);
@@ -382,6 +384,7 @@ void bcache_discard(blk_dev_t *dev, uint64_t block_no) {
     }
     if (!b || b->refcount > 0) return;
     if (b == last_hit_buf) last_hit_buf = NULL;
+    g_bcache_evict_gen++;
     hash_remove(b);
     lru_remove(b);
     b->valid = false;

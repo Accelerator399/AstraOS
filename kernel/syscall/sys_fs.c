@@ -87,7 +87,7 @@ typedef struct flock_rec {
 } flock_rec_t;
 
 static flock_rec_t g_flocks[MAX_FLOCKS];
-static int         g_flock_count = 0;
+int                g_flock_count = 0;
 static pid_t       g_flock_blocked_on[MAX_PROCS];
 static int         g_flock_wait_chan;
 
@@ -1364,15 +1364,6 @@ static int smart_vfs_lookup(const char *base, const char *path, bool follow_last
     return smart_vfs_lookup_mflags(base, path, follow_last, out_vn, resolved_path, NULL);
 }
 
-static inline uint32_t sysfs_fnv1a(const char *s, size_t n) {
-    uint32_t h = 2166136261U;
-    for (size_t i = 0; i < n; i++) {
-        h ^= (uint8_t)s[i];
-        h *= 16777619U;
-    }
-    return h;
-}
-
 static void fill_statx_from_kstat(const struct kstat *st, uint32_t fs_flags, bool has_fs_flags,
                                   struct linux_statx *sx) {
     sx->stx_mask            = 0x7FFU; /* STATX_BASIC_STATS */
@@ -1482,7 +1473,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                     if (p->fsuid != 0 && (cmode & 02000) && !user_in_group(p, ngid)) {
                         cmode &= ~(mode_t)02000;
                     }
-                    int orc = tmpfs_open_or_create(cdir, path, llen, sysfs_fnv1a(path, llen),
+                    int orc = tmpfs_open_or_create(cdir, path, llen, tmpfs_hash_bytes(path, llen),
                                                    cmode, p->fsuid, ngid,
                                                    (flags & O_EXCL) != 0, &created, &tvn);
                     if (orc == 0 && tvn && (created || (!S_ISLNK(tvn->mode) && !S_ISDIR(tvn->mode)))) {
@@ -1579,6 +1570,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
             vn->uid     = p->fsuid;
             vn->gid     = ngid;
             vn->no_link = (flags & O_EXCL) != 0;
+            if (vn->no_link) vn->unlink_dirty = 1;
             newly_created = true;
             strcpy(resolved, "/tmp/(unlinked)");
         } else {
@@ -1663,7 +1655,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                             if (p->fsuid != 0 && (cmode & 02000) && !user_in_group(p, ngid)) {
                                 cmode &= ~(mode_t)02000;
                             }
-                            int orc = tmpfs_open_or_create(fast_parent, fast_leaf, ll, sysfs_fnv1a(fast_leaf, ll),
+                            int orc = tmpfs_open_or_create(fast_parent, fast_leaf, ll, tmpfs_hash_bytes(fast_leaf, ll),
                                                            cmode, p->fsuid, ngid,
                                                            (flags & O_EXCL) != 0, &created, &tvn);
                             if (orc == 0 && tvn && (created || (!S_ISLNK(tvn->mode) && !S_ISDIR(tvn->mode)))) {
@@ -2402,6 +2394,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (rc == 0 && out) {
             out->mode = ftype | perm;
             out->rdev = rdev;
+            if (rdev != 0 || !S_ISREG(ftype)) out->unlink_dirty = 1;
             out->uid  = p->fsuid;
             out->gid  = ngid;
             if (g_inotify_active > 0) inotify_emit(parent->dev, parent->ino, IN_CREATE, 0, leaf);
@@ -2512,7 +2505,7 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                     !(cmf & MS_RDONLY) && !(cdir->fs_flags & (0x10U | 0x20U)) &&
                     (p->fsuid == 0 || vfs_check_perm(cdir, 2 | 1, false) == 0)) {
                     size_t nlen = (size_t)(sl - path);
-                    int urc = tmpfs_unlink_fast(cdir, path, nlen, sysfs_fnv1a(path, nlen));
+                    int urc = tmpfs_unlink_fast(cdir, path, nlen, tmpfs_hash_bytes(path, nlen));
                     vnode_unref(cdir);
                     return urc;
                 }
@@ -3596,12 +3589,14 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 if (f->vn->lease_state == 2 && f->vn->lease_file != f) return -EAGAIN;
                 f->vn->lease_state = 1;
                 f->vn->lease_file  = f;
+                f->vn->unlink_dirty = 1;
                 return 0;
             }
             /* F_WRLCK */
             if (f->vn->refcount > 1) return -EAGAIN;
             f->vn->lease_state = 2;
             f->vn->lease_file  = f;
+            f->vn->unlink_dirty = 1;
             return 0;
         }
         case F_GETLEASE:
@@ -3764,6 +3759,8 @@ int64_t sys_fs_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                 return -EPERM;
             }
             f->vn->fs_flags = (uint32_t)fl;
+            if (fl != 0) f->vn->unlink_dirty = 1;
+            vfs_fast_dir_invalidate();
             return 0;
         }
         if (f->type == FILE_TYPE_SOCKET && f->sock && (req & 0xFF00) == 0x8900) {
@@ -5108,8 +5105,38 @@ static inline int fast_fd_alloc_vnode(proc_t *p, file_t *f, uint32_t fd_flags) {
 
 static __attribute__((noinline)) int64_t fast_sys_fstat_vn(vnode_t *vn, vaddr_t ubuf) {
     struct kstat st;
-    vn->ops->stat(vn, &st);
-    return (copy_to_user(ubuf, &st, sizeof(st)) < 0) ? -EFAULT : 0;
+    if (__builtin_expect(vnode_is_tmpfs(vn), 1)) {
+        tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
+        st.st_dev        = vn->dev;
+        st.st_ino        = vn->ino;
+        st.st_mode       = vn->mode;
+        st.st_nlink      = vn->nlink;
+        st.st_uid        = vn->uid;
+        st.st_gid        = vn->gid;
+        st.st_rdev       = vn->rdev;
+        st.__pad1        = 0;
+        st.st_size       = vn->size;
+        st.st_blksize    = 4096;
+        st.__pad2        = 0;
+        st.st_blocks     = (tn && tn->uses_pages)
+                           ? (int64_t)(tn->alloc_pages * (PAGE_SIZE / 512))
+                           : (vn->size + 511) / 512;
+        st.st_atime_sec  = vn->atime;
+        st.st_atime_nsec = 0;
+        st.st_mtime_sec  = vn->mtime;
+        st.st_mtime_nsec = 0;
+        st.st_ctime_sec  = vn->ctime;
+        st.st_ctime_nsec = 0;
+        st.__unused[0]   = 0;
+        st.__unused[1]   = 0;
+    } else {
+        vn->ops->stat(vn, &st);
+    }
+    if (__builtin_expect(ubuf < PAGE_SIZE || ubuf >= USER_VA_MAX ||
+                         sizeof(st) > USER_VA_MAX - ubuf, 0)) {
+        return -EFAULT;
+    }
+    return (arch_uaccess_copy((void *)ubuf, &st, sizeof(st)) < 0) ? -EFAULT : 0;
 }
 
 static __attribute__((noinline)) int64_t fast_sys_statx_empty(proc_t *p, int dirfd, vaddr_t ubuf,
@@ -5130,7 +5157,11 @@ static __attribute__((noinline)) int64_t fast_sys_statx_empty(proc_t *p, int dir
         bool has_ff = (S_ISREG(f->vn->mode) || S_ISDIR(f->vn->mode));
         fill_statx_from_kstat(&st, has_ff ? f->vn->fs_flags : 0, has_ff, &sx);
     }
-    return (copy_to_user(ubuf, &sx, sizeof(sx)) < 0) ? -EFAULT : 0;
+    if (__builtin_expect(ubuf < PAGE_SIZE || ubuf >= USER_VA_MAX ||
+                         sizeof(sx) > USER_VA_MAX - ubuf, 0)) {
+        return -EFAULT;
+    }
+    return (arch_uaccess_copy((void *)ubuf, &sx, sizeof(sx)) < 0) ? -EFAULT : 0;
 }
 
 static __attribute__((noinline)) int64_t fast_sys_statx_path(proc_t *p, int dirfd, vaddr_t upath,
@@ -5172,9 +5203,10 @@ static __attribute__((noinline)) int64_t fast_sys_statx_path(proc_t *p, int dirf
 static __attribute__((noinline)) int64_t fast_sys_fstatat_path(proc_t *p, int dirfd, vaddr_t upath,
                                                                vaddr_t ubuf, int flags) {
     if (flags & AT_EMPTY_PATH) {
-        char c0 = 1;
-        if (copy_from_user(&c0, upath, 1) < 0) return -EFAULT;
-        if (c0 == '\0') {
+        if (__builtin_expect(upath < PAGE_SIZE || upath >= USER_VA_MAX, 0)) return -EFAULT;
+        int c0 = arch_uaccess_read_u8((const void *)upath);
+        if (__builtin_expect(c0 < 0, 0)) return -EFAULT;
+        if (c0 == 0) {
             file_t *f = fd_get(p->fdt, dirfd);
             if (!f) return -EBADF;
             if (f->type == FILE_TYPE_VNODE && f->vn && f->vn->ops && f->vn->ops->stat) {
@@ -5384,7 +5416,7 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
             uint32_t lhash = 0;
             size_t dlen = (size_t)g_last_dir.path_len;
             ssize_t llen = arch_uaccess_match_dir_leaf((const char *)upath,
-                                                       g_last_dir.path, dlen,
+                                                       g_last_dir.path, dlen + 1,
                                                        leaf, &lhash);
             if (__builtin_expect(llen > 0, 1)) {
                 if (__builtin_expect(!(leaf[0] == '.' && (llen == 1 || (llen == 2 && leaf[1] == '.'))), 1)) {
@@ -5405,17 +5437,26 @@ static __attribute__((noinline)) int64_t fast_sys_openat(proc_t *p, int dirfd, v
                                 tvn->ops->truncate(tvn, 0);
                             }
                         }
-                        file_t *tf = file_alloc();
-                        if (__builtin_expect(!tf, 0)) { vnode_unref(tvn); return -ENOMEM; }
+                        file_t *tf = g_file_free;
+                        if (__builtin_expect(tf != NULL, 1)) {
+                            g_file_free = (file_t *)tf->vn;
+                            tf->refcount = 1;
+                        } else {
+                            tf = file_alloc();
+                            if (__builtin_expect(!tf, 0)) { vnode_unref(tvn); return -ENOMEM; }
+                        }
                         tf->type = FILE_TYPE_VNODE;
                         tf->flags = flags;
                         tf->vn = tvn;
                         tf->offset = (flags & O_APPEND) ? tvn->size : 0;
                         tf->mount_flags = g_last_dir.mflags;
                         tf->mount_gen = vfs_mount_gen();
-                        memcpy(tf->path, g_last_dir.path, dlen);
-                        tf->path[dlen] = '/';
-                        memcpy(tf->path + dlen + 1, leaf, (size_t)llen + 1);
+                        memcpy(tf->path, g_last_dir.path, dlen + 1);
+                        if (__builtin_expect(llen < 8, 1)) {
+                            memcpy(tf->path + dlen + 1, &leaf_words[0], 8);
+                        } else {
+                            memcpy(tf->path + dlen + 1, leaf, (size_t)llen + 1);
+                        }
                         int tfd = fast_fd_alloc_vnode(p, tf, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0);
                         if (__builtin_expect(tfd < 0, 0)) { file_unref(tf); return tfd; }
                         return tfd;
@@ -5473,7 +5514,7 @@ static __attribute__((noinline)) int64_t fast_sys_unlinkat(proc_t *p, int dirfd,
             uint32_t lhash = 0;
             ssize_t llen = arch_uaccess_match_dir_leaf((const char *)upath,
                                                        g_last_dir.path,
-                                                       (size_t)g_last_dir.path_len,
+                                                       (size_t)g_last_dir.path_len + 1,
                                                        leaf, &lhash);
             if (__builtin_expect(llen > 0, 1)) {
                 if (__builtin_expect(!(leaf[0] == '.' && (llen == 1 || (llen == 2 && leaf[1] == '.'))), 1)) {
@@ -5487,46 +5528,36 @@ static __attribute__((noinline)) int64_t fast_sys_unlinkat(proc_t *p, int dirfd,
     return fast_sys_unlinkat_slow(p, dirfd, upath);
 }
 
-static __attribute__((noinline)) int64_t fast_sys_pselect6(proc_t *p, int nfds, vaddr_t ur,
-                                                           vaddr_t uw, vaddr_t ue,
-                                                           vaddr_t uto, vaddr_t usig) {
-    if (nfds < 0) return -EINVAL;
-    if (nfds > MAX_FD) nfds = MAX_FD;
-    fd_table_t *fdt = p->fdt;
-    if (!fdt) return FAST_SYSCALL_FALLBACK;
-    bool zero_to = false;
-    if (uto) {
-        struct timespec ts;
-        if (copy_from_user(&ts, uto, sizeof(ts)) < 0) return -EFAULT;
-        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL) return -EINVAL;
-        zero_to = (ts.tv_sec == 0 && ts.tv_nsec == 0);
-    }
-    if (usig) {
-        struct { uint64_t ss_ptr; size_t ss_len; } sigarg;
-        if (copy_from_user(&sigarg, usig, sizeof(sigarg)) < 0) return -EFAULT;
-        if (sigarg.ss_ptr != 0) return FAST_SYSCALL_FALLBACK;
-    }
+static inline int swar_popcount64(uint64_t x) {
+    x -= (x >> 1) & 0x5555555555555555ULL;
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    return (int)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+}
+
+static __attribute__((noinline)) int64_t fast_sys_pselect6_wide(fd_table_t *fdt, int nfds,
+                                                                vaddr_t ur, vaddr_t uw, vaddr_t ue,
+                                                                bool zero_to, bool has_to) {
     int nwords = (nfds + 63) >> 6;
-    if (nwords == 0) {
-        return (uto && zero_to) ? 0 : FAST_SYSCALL_FALLBACK;
-    }
     uint64_t rmask[MAX_FD / 64];
     uint64_t wmask[MAX_FD / 64];
     uint64_t emask[MAX_FD / 64];
-    size_t mask_bytes = (size_t)((nfds + 7) / 8);
+    size_t mask_bytes = (size_t)((nfds + 7) >> 3);
     if (mask_bytes > sizeof(rmask)) mask_bytes = sizeof(rmask);
     size_t zbytes = (size_t)nwords * sizeof(uint64_t);
     if (ur) {
         memset(rmask, 0, zbytes);
-        if (copy_from_user(rmask, ur, mask_bytes) < 0) return -EFAULT;
+        if (ur < PAGE_SIZE || ur >= USER_VA_MAX || mask_bytes > USER_VA_MAX - ur ||
+            arch_uaccess_copy(rmask, (const void *)ur, mask_bytes) < 0) return -EFAULT;
     }
     if (uw) {
         memset(wmask, 0, zbytes);
-        if (copy_from_user(wmask, uw, mask_bytes) < 0) return -EFAULT;
+        if (uw < PAGE_SIZE || uw >= USER_VA_MAX || mask_bytes > USER_VA_MAX - uw ||
+            arch_uaccess_copy(wmask, (const void *)uw, mask_bytes) < 0) return -EFAULT;
     }
     if (ue) {
         memset(emask, 0, zbytes);
-        if (copy_from_user(emask, ue, mask_bytes) < 0) return -EFAULT;
+        if (ue < PAGE_SIZE || ue >= USER_VA_MAX || mask_bytes > USER_VA_MAX - ue ||
+            arch_uaccess_copy(emask, (const void *)ue, mask_bytes) < 0) return -EFAULT;
     }
     int tail_bits = nfds & 63;
     uint64_t tail_mask = tail_bits ? ((1ULL << tail_bits) - 1ULL) : ~0ULL;
@@ -5546,23 +5577,130 @@ static __attribute__((noinline)) int64_t fast_sys_pselect6(proc_t *p, int nfds, 
         uint64_t active = rw | ww | ew;
         if (!active) continue;
         if ((active & ~fdt->vnode_mask[w]) != 0) return FAST_SYSCALL_FALLBACK;
-        if (rw) {
-            uint64_t x = rw;
-            x -= (x >> 1) & 0x5555555555555555ULL;
-            x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
-            ready += (int)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+        if (rw) ready += swar_popcount64(rw);
+        if (ww) ready += swar_popcount64(ww);
+    }
+    if (ready == 0 && !(has_to && zero_to)) return FAST_SYSCALL_FALLBACK;
+    if (ur && r_dirty && arch_uaccess_copy((void *)ur, rmask, mask_bytes) < 0) return -EFAULT;
+    if (uw && w_dirty && arch_uaccess_copy((void *)uw, wmask, mask_bytes) < 0) return -EFAULT;
+    if (ue && e_dirty && arch_uaccess_copy((void *)ue, emask, mask_bytes) < 0) return -EFAULT;
+    return ready;
+}
+
+static __attribute__((noinline)) int64_t fast_sys_pselect6(proc_t *p, int nfds, vaddr_t ur,
+                                                           vaddr_t uw, vaddr_t ue,
+                                                           vaddr_t uto, vaddr_t usig) {
+    if (__builtin_expect(nfds < 0, 0)) return -EINVAL;
+    if (__builtin_expect(nfds > MAX_FD, 0)) nfds = MAX_FD;
+    fd_table_t *fdt = p->fdt;
+    if (__builtin_expect(!fdt, 0)) return FAST_SYSCALL_FALLBACK;
+    bool zero_to = false;
+    if (uto) {
+        struct timespec ts;
+        if (__builtin_expect(uto < PAGE_SIZE || uto >= USER_VA_MAX ||
+                             sizeof(ts) > USER_VA_MAX - uto ||
+                             arch_uaccess_copy(&ts, (const void *)uto, sizeof(ts)) < 0, 0)) {
+            return -EFAULT;
         }
-        if (ww) {
-            uint64_t x = ww;
-            x -= (x >> 1) & 0x5555555555555555ULL;
-            x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
-            ready += (int)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);
+        if (__builtin_expect(ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL, 0)) {
+            return -EINVAL;
         }
+        zero_to = (ts.tv_sec == 0 && ts.tv_nsec == 0);
+    }
+    if (__builtin_expect(usig != 0, 0)) {
+        struct { uint64_t ss_ptr; size_t ss_len; } sigarg;
+        if (usig < PAGE_SIZE || usig >= USER_VA_MAX ||
+            sizeof(sigarg) > USER_VA_MAX - usig ||
+            arch_uaccess_copy(&sigarg, (const void *)usig, sizeof(sigarg)) < 0) {
+            return -EFAULT;
+        }
+        if (sigarg.ss_ptr != 0) return FAST_SYSCALL_FALLBACK;
+    }
+    if (__builtin_expect(nfds == 0, 0)) {
+        return (uto && zero_to) ? 0 : FAST_SYSCALL_FALLBACK;
+    }
+    if (__builtin_expect(nfds > 128, 0)) {
+        return fast_sys_pselect6_wide(fdt, nfds, ur, uw, ue, zero_to, uto != 0);
+    }
+
+    size_t mask_bytes = (size_t)((nfds + 7) >> 3);
+    if (__builtin_expect(ur != 0 && uw == 0 && ue == 0, 1)) {
+        uint64_t rmask[2] = { 0, 0 };
+        if (__builtin_expect(ur < PAGE_SIZE || ur >= USER_VA_MAX ||
+                             mask_bytes > USER_VA_MAX - ur ||
+                             arch_uaccess_copy(rmask, (const void *)ur, mask_bytes) < 0, 0)) {
+            return -EFAULT;
+        }
+        int ready = 0;
+        if (nfds <= 64) {
+            uint64_t tm = (nfds == 64) ? ~0ULL : ((1ULL << nfds) - 1ULL);
+            uint64_t rw0 = rmask[0] & tm;
+            if (__builtin_expect((rw0 & ~fdt->vnode_mask[0]) != 0, 0)) return FAST_SYSCALL_FALLBACK;
+            if (rw0) ready = swar_popcount64(rw0);
+            if (__builtin_expect(ready == 0 && !(uto && zero_to), 0)) return FAST_SYSCALL_FALLBACK;
+            if (__builtin_expect(rmask[0] != rw0, 0)) {
+                rmask[0] = rw0;
+                if (arch_uaccess_copy((void *)ur, rmask, mask_bytes) < 0) return -EFAULT;
+            }
+            return ready;
+        }
+        uint64_t tm = (nfds == 128) ? ~0ULL : ((1ULL << (nfds - 64)) - 1ULL);
+        uint64_t rw0 = rmask[0];
+        uint64_t rw1 = rmask[1] & tm;
+        if (__builtin_expect(((rw0 & ~fdt->vnode_mask[0]) | (rw1 & ~fdt->vnode_mask[1])) != 0, 0)) {
+            return FAST_SYSCALL_FALLBACK;
+        }
+        if (rw0) ready += swar_popcount64(rw0);
+        if (rw1) ready += swar_popcount64(rw1);
+        if (__builtin_expect(ready == 0 && !(uto && zero_to), 0)) return FAST_SYSCALL_FALLBACK;
+        if (__builtin_expect(rmask[1] != rw1, 0)) {
+            rmask[1] = rw1;
+            if (arch_uaccess_copy((void *)ur, rmask, mask_bytes) < 0) return -EFAULT;
+        }
+        return ready;
+    }
+
+    int nwords = (nfds + 63) >> 6;
+    uint64_t rmask[2] = { 0, 0 };
+    uint64_t wmask[2] = { 0, 0 };
+    uint64_t emask[2] = { 0, 0 };
+    if (ur) {
+        if (ur < PAGE_SIZE || ur >= USER_VA_MAX || mask_bytes > USER_VA_MAX - ur ||
+            arch_uaccess_copy(rmask, (const void *)ur, mask_bytes) < 0) return -EFAULT;
+    }
+    if (uw) {
+        if (uw < PAGE_SIZE || uw >= USER_VA_MAX || mask_bytes > USER_VA_MAX - uw ||
+            arch_uaccess_copy(wmask, (const void *)uw, mask_bytes) < 0) return -EFAULT;
+    }
+    if (ue) {
+        if (ue < PAGE_SIZE || ue >= USER_VA_MAX || mask_bytes > USER_VA_MAX - ue ||
+            arch_uaccess_copy(emask, (const void *)ue, mask_bytes) < 0) return -EFAULT;
+    }
+    int tail_bits = nfds & 63;
+    uint64_t tail_mask = tail_bits ? ((1ULL << tail_bits) - 1ULL) : ~0ULL;
+    bool r_dirty = false, w_dirty = false, e_dirty = false;
+    int ready = 0;
+    for (int w = 0; w < nwords; w++) {
+        uint64_t tm = (w == nwords - 1) ? tail_mask : ~0ULL;
+        uint64_t raw_r = ur ? rmask[w] : 0;
+        uint64_t raw_w = uw ? wmask[w] : 0;
+        uint64_t raw_e = ue ? emask[w] : 0;
+        uint64_t rw = raw_r & tm;
+        uint64_t ww = raw_w & tm;
+        uint64_t ew = raw_e & tm;
+        if (raw_r != rw) { rmask[w] = rw; r_dirty = true; }
+        if (raw_w != ww) { wmask[w] = ww; w_dirty = true; }
+        if (raw_e != 0)  { emask[w] = 0;  e_dirty = true; }
+        uint64_t active = rw | ww | ew;
+        if (!active) continue;
+        if ((active & ~fdt->vnode_mask[w]) != 0) return FAST_SYSCALL_FALLBACK;
+        if (rw) ready += swar_popcount64(rw);
+        if (ww) ready += swar_popcount64(ww);
     }
     if (ready == 0 && !(uto && zero_to)) return FAST_SYSCALL_FALLBACK;
-    if (ur && r_dirty && copy_to_user(ur, rmask, mask_bytes) < 0) return -EFAULT;
-    if (uw && w_dirty && copy_to_user(uw, wmask, mask_bytes) < 0) return -EFAULT;
-    if (ue && e_dirty && copy_to_user(ue, emask, mask_bytes) < 0) return -EFAULT;
+    if (ur && r_dirty && arch_uaccess_copy((void *)ur, rmask, mask_bytes) < 0) return -EFAULT;
+    if (uw && w_dirty && arch_uaccess_copy((void *)uw, wmask, mask_bytes) < 0) return -EFAULT;
+    if (ue && e_dirty && arch_uaccess_copy((void *)ue, emask, mask_bytes) < 0) return -EFAULT;
     return ready;
 }
 
@@ -5584,7 +5722,65 @@ static __attribute__((noinline)) int64_t fast_sys_iov(proc_t *p, uint64_t nr, ui
     if (iovcnt == 0) return 0;
     if (iovcnt < 0 || iovcnt > 8) return FAST_SYSCALL_FALLBACK;
     struct iovec iovs[8];
-    if (copy_from_user(iovs, a1, (size_t)iovcnt * sizeof(struct iovec)) < 0) return -EFAULT;
+    size_t iov_bytes = (size_t)iovcnt * sizeof(struct iovec);
+    if (__builtin_expect(a1 < PAGE_SIZE || a1 >= USER_VA_MAX || iov_bytes > USER_VA_MAX - a1 ||
+                         arch_uaccess_copy(iovs, (const void *)a1, iov_bytes) < 0, 0)) {
+        if (copy_from_user(iovs, a1, iov_bytes) < 0) return -EFAULT;
+    }
+    /* Fast path for 1-iovec preadv/pwritev (iozone pwritev/preadv) */
+    if (__builtin_expect(is_pos && iovcnt == 1, 0)) {
+        vaddr_t u0 = iovs[0].iov_base;
+        size_t l0 = iovs[0].iov_len;
+        if ((ssize_t)l0 < 0) return -EINVAL;
+        if (l0 == 0) return 0;
+        if (u0 == 0 || u0 >= USER_VA_MAX) return -EFAULT;
+        return is_tmpfs
+               ? (is_rd ? tmpfs_read_user(f->vn, u0, l0, off) : tmpfs_write_user(f->vn, u0, l0, off))
+               : (is_rd ? ext4_read_user(f->vn, u0, l0, off) : ext4_write_user(f->vn, u0, l0, off));
+    }
+    /* Fast path for 1- or 2-iovec ext4/tmpfs readv/writev (musl stdio fread/fwrite) */
+    if (__builtin_expect(!is_pos && iovcnt <= 2, 1)) {
+        vaddr_t u0 = iovs[0].iov_base;
+        size_t l0 = iovs[0].iov_len;
+        if (iovcnt == 1) {
+            if ((ssize_t)l0 < 0) return -EINVAL;
+            if (l0 == 0) return 0;
+            if (u0 == 0 || u0 >= USER_VA_MAX) return -EFAULT;
+            return is_tmpfs
+                   ? (is_rd ? file_tmpfs_read_user(f, u0, l0) : file_tmpfs_write_user(f, u0, l0))
+                   : (is_rd ? file_ext4_read_user(f, u0, l0) : file_ext4_write_user(f, u0, l0));
+        }
+        vaddr_t u1 = iovs[1].iov_base;
+        size_t l1 = iovs[1].iov_len;
+        if ((ssize_t)l0 < 0 || (ssize_t)l1 < 0 || l0 + l1 < l0 || l0 + l1 > 0x7FFFFFFFFFFFFFFFULL) {
+            return -EINVAL;
+        }
+        if (l0 == 0 && l1 == 0) return 0;
+        if (is_ext4 && l0 > 0 && l1 > 0 && u0 >= PAGE_SIZE && u1 >= PAGE_SIZE) {
+            ssize_t r2 = is_rd ? file_ext4_readv2_user(f, u0, l0, u1, l1)
+                               : file_ext4_writev2_user(f, u0, l0, u1, l1);
+            if (__builtin_expect(r2 >= 0, 1)) return r2;
+        }
+        ssize_t total = 0;
+        if (l0 > 0) {
+            if (u0 == 0 || u0 >= USER_VA_MAX) return -EFAULT;
+            ssize_t r0 = is_tmpfs
+                         ? (is_rd ? file_tmpfs_read_user(f, u0, l0) : file_tmpfs_write_user(f, u0, l0))
+                         : (is_rd ? file_ext4_read_user(f, u0, l0) : file_ext4_write_user(f, u0, l0));
+            if (r0 < 0) return r0;
+            total = r0;
+            if ((size_t)r0 < l0) return total;
+        }
+        if (l1 > 0) {
+            if (u1 == 0 || u1 >= USER_VA_MAX) return total > 0 ? total : -EFAULT;
+            ssize_t r1 = is_tmpfs
+                         ? (is_rd ? file_tmpfs_read_user(f, u1, l1) : file_tmpfs_write_user(f, u1, l1))
+                         : (is_rd ? file_ext4_read_user(f, u1, l1) : file_ext4_write_user(f, u1, l1));
+            if (r1 < 0) return total > 0 ? total : r1;
+            total += r1;
+        }
+        return total;
+    }
     uint64_t sum = 0;
     for (int i = 0; i < iovcnt; i++) {
         size_t ilen = iovs[i].iov_len;
@@ -5665,7 +5861,35 @@ int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
                     return (a1 < PAGE_SIZE || len > USER_VA_MAX - a1) ? -EFAULT : (int64_t)len;
                 }
             }
-            if (file_is_tmpfs_fast(f)) return file_tmpfs_write_user(f, a1, len);
+            if (file_is_tmpfs_fast(f)) {
+                vnode_t *vn = f->vn;
+                tmpfs_node_t *tn = (tmpfs_node_t *)vn->fs_data;
+                off_t off = f->offset;
+                if (__builtin_expect(g_inotify_active == 0 &&
+                                     !(f->flags & O_APPEND) &&
+                                     !vn->ro_cached &&
+                                     tn && tn->alloc_pages == 0 &&
+                                     len > TMPFS_INLINE_MAX && len <= 65536 &&
+                                     (tn->uses_pages || vn->size == 0) &&
+                                     off >= 0 && (uint64_t)off <= TMPFS_MAX_SIZE - len &&
+                                     a1 >= PAGE_SIZE && len <= USER_VA_MAX - a1, 1)) {
+                    int zrc = mm_uaccess_is_zero_fast(p->mm, a1, len);
+                    if (__builtin_expect(zrc == 1, 1)) {
+                        tn->uses_pages = true;
+                        uint64_t end = (uint64_t)off + len;
+                        if ((int64_t)end > vn->size) vn->size = (int64_t)end;
+                        uint64_t ticks = arch_time_ticks();
+                        int64_t now = __builtin_expect(g_rt_sec_valid &&
+                                                       (int64_t)(g_rt_next_sec_ticks - ticks) > 0, 1)
+                                      ? g_rt_sec_cached : clock_realtime_sec();
+                        vn->mtime = vn->ctime = now;
+                        f->offset = (off_t)end;
+                        return (int64_t)len;
+                    }
+                    if (__builtin_expect(zrc < 0, 0)) return -EFAULT;
+                }
+                return file_tmpfs_write_user(f, a1, len);
+            }
             if (file_is_ext4_fast(f)) return file_ext4_write_user(f, a1, len);
         } else if (f->type == FILE_TYPE_PIPE) {
             return pipe_write_fast(p, f, a1, len);
@@ -5727,9 +5951,10 @@ int64_t fast_sys_fs_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
     }
     case SYS_statx: {
         if (a2 & AT_EMPTY_PATH) {
-            char c0 = 1;
-            if (copy_from_user(&c0, a1, 1) < 0) return -EFAULT;
-            if (c0 == '\0') {
+            if (__builtin_expect(a1 < PAGE_SIZE || a1 >= USER_VA_MAX, 0)) return -EFAULT;
+            int c0 = arch_uaccess_read_u8((const void *)a1);
+            if (__builtin_expect(c0 < 0, 0)) return -EFAULT;
+            if (c0 == 0) {
                 return fast_sys_statx_empty(p, (int)(int32_t)a0, a4, (uint32_t)a3, (int)a2);
             }
         }

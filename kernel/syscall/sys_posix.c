@@ -1070,6 +1070,7 @@ static int64_t do_inotify_init1(uint32_t flags) {
     in->used    = true;
     in->next_wd = 1;
     g_inotify_active++;
+    vfs_fast_dir_invalidate();
 
     file_t *f = file_alloc();
     if (!f) {
@@ -1362,6 +1363,7 @@ static int64_t do_setxattr(bool is_fd, uint64_t target, bool follow,
         free_slot->val  = kval;
         free_slot->len  = size;
         g_xattr_count++;
+        vfs_fast_dir_invalidate();
     }
 
     inotify_emit_path(resolved, vn, IN_ATTRIB);

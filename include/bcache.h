@@ -25,12 +25,17 @@ typedef struct bcache_buf {
     struct bcache_buf *lru_next;
 } bcache_buf_t;
 
+extern uint64_t g_bcache_evict_gen;
+
 void          bcache_init(size_t num_buffers);
 bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no);
 bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no);
 bcache_buf_t *bcache_get_overwrite(blk_dev_t *dev, uint64_t block_no);
 void          bcache_discard(blk_dev_t *dev, uint64_t block_no);
 void          bcache_mark_dirty(bcache_buf_t *buf);
+static inline void bcache_mark_dirty_fast(bcache_buf_t *buf) {
+    if (buf && !buf->dirty) buf->dirty = true;
+}
 void          bcache_put(bcache_buf_t *buf);
 void          bcache_flush_range(blk_dev_t *dev, uint64_t pblk0, uint32_t count);
 void          bcache_sync_all(void);

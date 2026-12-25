@@ -1110,6 +1110,7 @@ static vnode_t *dev_make_vnode(enum dev_kind kind, mode_t mode, dev_t rdev, ino_
     vn->dev = 2;
     vn->rdev = rdev;
     vn->refcount = 1;
+    vn->fast_dev = (kind == DEV_NULL) ? 1 : (kind == DEV_ZERO) ? 2 : 0;
     vn->ops = &devfs_ops;
     vn->fs_data = (void *)(uintptr_t)kind;
     return vn;

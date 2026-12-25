@@ -218,7 +218,7 @@ proc_t *proc_find(pid_t pid) {
 
 static void proc_reap(proc_t *p);
 
-proc_t *proc_alloc(void) {
+static proc_t *proc_alloc_raw(bool for_clone) {
     /* First reap any exited detached/non-leader threads (ppid == 0 && ZOMBIE) */
     if (g_detached_sm) {
         uint64_t sm = g_detached_sm;
@@ -252,6 +252,7 @@ proc_t *proc_alloc(void) {
         g_alloc_hint = (i + 1) % MAX_PROCS;
         proc_t *p = &g_procs[i];
         memset(p, 0, sizeof(*p));
+        p->proc_idx = (uint16_t)i;
         proc_used_set(i);
         paddr_t kspa = kstack_alloc_pa();
         if (!kspa) {
@@ -259,7 +260,9 @@ proc_t *proc_alloc(void) {
             return NULL;
         }
         p->kstack = (uint8_t *)pa_to_va(kspa);
-        memset(p->kstack + KSTACK_SIZE - 1024, 0, 1024);
+        if (!for_clone) {
+            memset(p->kstack + KSTACK_SIZE - 1024, 0, 1024);
+        }
         pid_t new_pid = alloc_pid();
         if (new_pid < 0) {
             kstack_free_pa(kspa);
@@ -290,12 +293,18 @@ proc_t *proc_alloc(void) {
         p->timer_slack_ns = 50000ULL;
         p->dumpable = 1;
         p->sas_ss_flags = SS_DISABLE;
-        strcpy(p->cwd, "/");
-        init_default_rlimits(p);
+        if (!for_clone) {
+            strcpy(p->cwd, "/");
+            init_default_rlimits(p);
+        }
         g_stats.procs_created++;
         return p;
     }
     return NULL;
+}
+
+proc_t *proc_alloc(void) {
+    return proc_alloc_raw(false);
 }
 
 static void proc_reap(proc_t *p) {
@@ -593,7 +602,7 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     proc_t *parent = g_current;
     if (!parent || !parent->mm || !parent->tf) return -EINVAL;
 
-    proc_t *child = proc_alloc();
+    proc_t *child = proc_alloc_raw(true);
     if (!child) return -ENOMEM;
 
     if (flags & CLONE_THREAD) {
@@ -634,7 +643,12 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     child->sgid  = parent->sgid;
     child->fsgid = parent->fsgid;
     child->ngroups = parent->ngroups;
-    memcpy(child->groups, parent->groups, sizeof(parent->groups));
+    if (__builtin_expect(parent->ngroups > 0, 0)) {
+        size_t ng = (size_t)parent->ngroups;
+        size_t max_ng = sizeof(child->groups) / sizeof(child->groups[0]);
+        if (ng > max_ng) ng = max_ng;
+        memcpy(child->groups, parent->groups, ng * sizeof(child->groups[0]));
+    }
     child->cap_effective   = parent->cap_effective;
     child->cap_permitted   = parent->cap_permitted;
     child->cap_inheritable = parent->cap_inheritable;
@@ -670,8 +684,11 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     memcpy(child->sig_actions, parent->sig_actions, sizeof(parent->sig_actions));
     child->sig_mask = parent->sig_mask;
     memcpy(child->rlimits, parent->rlimits, sizeof(parent->rlimits));
-    arch_fpu_flush(parent);
-    memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
+    child->fpu_used = parent->fpu_used;
+    if (__builtin_expect(parent->fpu_used, 0)) {
+        arch_fpu_flush(parent);
+        memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
+    }
 
     if (flags & CLONE_VM) {
         child->mm = parent->mm;
@@ -714,13 +731,21 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
 
     if (flags & CLONE_PARENT_SETTID && ptid) {
         int32_t tid = child->pid;
-        copy_to_user(ptid, &tid, sizeof(tid));
+        if (__builtin_expect(ptid >= PAGE_SIZE && ptid < USER_VA_MAX && sizeof(tid) <= USER_VA_MAX - ptid &&
+                             arch_uaccess_copy((void *)ptid, &tid, sizeof(tid)) == 0, 1)) {
+        } else {
+            copy_to_user(ptid, &tid, sizeof(tid));
+        }
     }
     if (flags & CLONE_CHILD_SETTID && ctid) {
         child->set_child_tid = ctid;
         int32_t tid = child->pid;
         if (child->mm == parent->mm) {
-            copy_to_user(ctid, &tid, sizeof(tid));
+            if (__builtin_expect(ctid >= PAGE_SIZE && ctid < USER_VA_MAX && sizeof(tid) <= USER_VA_MAX - ctid &&
+                                 arch_uaccess_copy((void *)ctid, &tid, sizeof(tid)) == 0, 1)) {
+            } else {
+                copy_to_user(ctid, &tid, sizeof(tid));
+            }
         } else {
             paddr_t saved_pt = arch_pgtbl_current();
             arch_pgtbl_switch(child->mm->pgtbl_pa);
@@ -813,7 +838,10 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     p->sas_ss_flags = SS_DISABLE;
     posix_timers_cleanup_tgid(p->tgid);
     arch_fpu_drop(p);
-    memset(p->fpu_state, 0, sizeof(p->fpu_state));
+    if (p->fpu_used) {
+        memset(p->fpu_state, 0, sizeof(p->fpu_state));
+        p->fpu_used = false;
+    }
 
     if (p->vfork_parent) {
         p->vfork_parent = 0;
@@ -924,9 +952,16 @@ void proc_exit(int exit_status, bool group_exit) {
 
     /* Clear child_tid and wake any futex waiter (pthread_join!) */
     if (p->clear_child_tid && p->mm) {
+        vaddr_t ctid = p->clear_child_tid;
         int32_t zero = 0;
-        copy_to_user(p->clear_child_tid, &zero, sizeof(zero));
-        do_futex(p->clear_child_tid, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+        if (__builtin_expect(ctid >= PAGE_SIZE && ctid < USER_VA_MAX && sizeof(zero) <= USER_VA_MAX - ctid &&
+                             arch_uaccess_copy((void *)ctid, &zero, sizeof(zero)) == 0, 1)) {
+        } else {
+            copy_to_user(ctid, &zero, sizeof(zero));
+        }
+        if (fast_sys_futex(p, ctid, 1 /* FUTEX_WAKE */, 1) == FAST_SYSCALL_FALLBACK) {
+            do_futex(ctid, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
+        }
         p->clear_child_tid = 0;
     }
 
@@ -1765,7 +1800,7 @@ recheck:
     }
     uint64_t unmask = (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1));
     uint64_t deliverable = (p->sig_pending & ~p->sig_mask) | (p->sig_pending & unmask) | sync_fatal;
-    if (!deliverable) {
+    if (__builtin_expect(!deliverable, 0)) {
         if (p->has_saved_sigmask) {
             p->sig_mask = p->saved_sigmask;
             p->has_saved_sigmask = false;
@@ -1790,13 +1825,13 @@ recheck:
         p->sig_pid[sig]  = 0;
         p->sig_addr[sig] = 0;
 
-        if (sig == SIGKILL) {
+        if (__builtin_expect(sig == SIGKILL, 0)) {
             proc_exit(sig, true);
             return;
         }
 
         /* Ptrace signal-delivery-stop */
-        if (p->tracer_pid > 0) {
+        if (__builtin_expect(p->tracer_pid > 0, 0)) {
             if (p->ptrace_resume_sig == sig) {
                 p->ptrace_resume_sig = 0;
             } else {
@@ -1837,8 +1872,8 @@ recheck:
         }
 
         ksigaction_t *act = &p->sig_actions[sig];
-        if (sig == SIGSTOP ||
-            (act->sa_handler == SIG_DFL && (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU))) {
+        if (__builtin_expect(sig == SIGSTOP ||
+            (act->sa_handler == SIG_DFL && (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)), 0)) {
             p->stop_sig      = sig;
             p->stop_reported = false;
             p->cont_pending  = false;
@@ -1854,14 +1889,14 @@ recheck:
             sched_stop();
             goto recheck;
         }
-        if ((sig == SIGSEGV || sig == SIGILL || sig == SIGBUS) && scode > 0 &&
-            (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN || (p->sig_mask & bit))) {
+        if (__builtin_expect((sig == SIGSEGV || sig == SIGILL || sig == SIGBUS) && scode > 0 &&
+            (act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN || (p->sig_mask & bit)), 0)) {
             int code = sig | ((sig_is_coredump(sig) && p->rlimits[4].rlim_cur > 0) ? 0x80 : 0);
             proc_exit(code, true);
             return;
         }
-        if (act->sa_handler == SIG_IGN) continue;
-        if (act->sa_handler == SIG_DFL) {
+        if (__builtin_expect(act->sa_handler == SIG_IGN, 0)) continue;
+        if (__builtin_expect(act->sa_handler == SIG_DFL, 0)) {
             /* Default ignore for SIGCHLD, SIGCONT, SIGURG, SIGWINCH */
             if (sig == SIGCHLD || sig == SIGCONT || sig == 23 || sig == 28) continue;
             /* Default terminate (with WCOREDUMP bit when RLIMIT_CORE > 0) */
@@ -1871,7 +1906,7 @@ recheck:
         }
 
         /* Handle restartable syscall before snapshotting trapframe into rt_sigframe */
-        if (p->syscall_restart) {
+        if (__builtin_expect(p->syscall_restart, 0)) {
             if (act->sa_flags & SA_RESTART) {
                 tf_set_pc(tf, tf_get_pc(tf) - 4);
                 tf_set_arg(tf, 0, p->syscall_orig_a0);
@@ -1883,14 +1918,16 @@ recheck:
 
         /* Deliver to user handler: push exact Linux rt_sigframe onto user stack (or altstack) */
         vaddr_t cur_sp = tf_get_sp(tf);
-        bool on_alt = (!(p->sas_ss_flags & SS_DISABLE) && p->sas_ss_size > 0 &&
-                       cur_sp >= p->sas_ss_sp && cur_sp < p->sas_ss_sp + p->sas_ss_size);
+        bool sas_dis = (p->sas_ss_flags & SS_DISABLE) != 0;
+        bool on_alt = false;
         vaddr_t stack_top = cur_sp;
         bool switched_alt = false;
-        if ((act->sa_flags & SA_ONSTACK) && !(p->sas_ss_flags & SS_DISABLE) &&
-            p->sas_ss_size > 0 && !on_alt) {
-            stack_top = p->sas_ss_sp + p->sas_ss_size;
-            switched_alt = true;
+        if (__builtin_expect(!sas_dis && p->sas_ss_size > 0, 0)) {
+            on_alt = (cur_sp >= p->sas_ss_sp && cur_sp < p->sas_ss_sp + p->sas_ss_size);
+            if ((act->sa_flags & SA_ONSTACK) && !on_alt) {
+                stack_top = p->sas_ss_sp + p->sas_ss_size;
+                switched_alt = true;
+            }
         }
         vaddr_t usp = ALIGN_DOWN(stack_top - sizeof(sig_frame_t) - 16, 16);
         if (__builtin_expect(usp < PAGE_SIZE || usp >= USER_VA_MAX ||
@@ -1899,18 +1936,18 @@ recheck:
             proc_exit(code, true);
             return;
         }
-        uint64_t base_mask = p->has_saved_sigmask ? p->saved_sigmask : p->sig_mask;
-        int32_t uc_stack_flags = (p->sas_ss_flags & SS_DISABLE) ? SS_DISABLE :
+        uint64_t base_mask = __builtin_expect(p->has_saved_sigmask, 0) ? p->saved_sigmask : p->sig_mask;
+        int32_t uc_stack_flags = __builtin_expect(sas_dis, 1) ? SS_DISABLE :
                                  ((on_alt ? SS_ONSTACK : 0) | (p->sas_ss_flags & (int)SS_AUTODISARM));
         uint64_t meta[9];
         meta[0] = (uint64_t)(uint32_t)sig;
         meta[1] = (uint64_t)(uint32_t)scode;
-        if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) && scode > 0) {
+        if (__builtin_expect((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP) && scode > 0, 0)) {
             meta[2] = saddr;
             meta[3] = 0;
         } else {
             uint32_t suid = p->uid;
-            if (spid > 0 && spid != p->pid) {
+            if (__builtin_expect(spid > 0 && spid != p->pid, 0)) {
                 proc_t *sp = proc_find(spid);
                 if (sp) suid = sp->uid;
             }
@@ -1928,7 +1965,7 @@ recheck:
             return;
         }
 
-        if (switched_alt && ((uint32_t)p->sas_ss_flags & SS_AUTODISARM)) {
+        if (__builtin_expect(switched_alt && ((uint32_t)p->sas_ss_flags & SS_AUTODISARM), 0)) {
             p->sas_ss_sp    = 0;
             p->sas_ss_size  = 0;
             p->sas_ss_flags = SS_DISABLE;
@@ -1939,7 +1976,7 @@ recheck:
         p->sig_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
         p->has_saved_sigmask = false;
         vaddr_t handler = act->sa_handler;
-        if (act->sa_flags & SA_RESETHAND) act->sa_handler = SIG_DFL;
+        if (__builtin_expect((act->sa_flags & SA_RESETHAND) != 0, 0)) act->sa_handler = SIG_DFL;
 
         tf_set_sp(tf, usp);
         tf_set_ra(tf, USER_SIGTRAMP_VA);
@@ -1990,13 +2027,14 @@ int64_t proc_sigreturn(trapframe_t *tf) {
         p->sas_ss_flags = (int)((uint32_t)uc_stack_flags & SS_AUTODISARM);
     }
 #if defined(ARCH_RISCV64)
-    tf->sstatus = (saved_status & ~((1ULL << 8) | (1ULL << 1))) | (1ULL << 5) | (1ULL << 18);
+    uint64_t ns = (saved_status & ~((1ULL << 8) | (1ULL << 1))) | (1ULL << 5) | (1ULL << 18);
+    if (__builtin_expect(g_fpu_owner != p, 0)) {
+        ns &= ~(3ULL << 13); /* FS = Off until lazy FPU trap */
+    }
+    tf->sstatus = ns;
 #elif defined(ARCH_LOONGARCH64)
     tf->prmd = (saved_status & ~0x7ULL) | 0x7ULL;
 #endif
-    if (__builtin_expect(!arch_fpu_is_owner(p), 0)) {
-        arch_fpu_activate(p);
-    }
     return (int64_t)tf_get_ret(tf);
 }
 

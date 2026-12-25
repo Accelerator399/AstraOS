@@ -270,7 +270,30 @@ struct ksocket {
     uint16_t        udp_cache_port;
     int             udp_cache_domain;
     bool            udp_cache_v4;
+
+    /* Single fast-path sleeping waiter (reader or blocked stream writer) */
+    struct proc    *fast_waiter;
 };
+
+static inline void sock_wake_one(ksocket_t *s) {
+    if (__builtin_expect(!s, 0)) return;
+    if (__builtin_expect(s->fast_waiter != NULL, 1)) {
+        sched_wake_slot_fast(&s->fast_waiter);
+        if (__builtin_expect(g_sched_hot.sm_multi_wait != 0, 0)) sched_wake_one(s);
+        return;
+    }
+    if (__builtin_expect(sched_chan_has_waiters(s) || g_sched_hot.sm_multi_wait != 0, 0)) {
+        sched_wake_one(s);
+    }
+}
+
+static inline void sock_wake_all(ksocket_t *s) {
+    if (!s) return;
+    if (__builtin_expect(s->fast_waiter != NULL, 0)) {
+        sched_wake_slot_fast(&s->fast_waiter);
+    }
+    sched_wake(s);
+}
 
 static ksocket_t *g_socks[MAX_SOCKETS];
 static int        g_max_sock_slot = -1;
@@ -641,9 +664,20 @@ static int ring_copy_in(ksocket_t *dst, bool from_user, uint64_t src_ptr, size_t
     if (len == 0) return 0;
     size_t first = MIN(len, dst->rx_cap - dst->rx_tail);
     if (from_user) {
-        if (copy_from_user(dst->rx_buf + dst->rx_tail, (vaddr_t)src_ptr, first) < 0) return -EFAULT;
-        if (len > first) {
-            if (copy_from_user(dst->rx_buf, (vaddr_t)(src_ptr + first), len - first) < 0) return -EFAULT;
+        if (__builtin_expect(src_ptr >= PAGE_SIZE && src_ptr < USER_VA_MAX && len <= USER_VA_MAX - src_ptr, 1)) {
+            if (__builtin_expect(arch_uaccess_copy(dst->rx_buf + dst->rx_tail, (const void *)src_ptr, first) < 0, 0)) {
+                if (copy_from_user(dst->rx_buf + dst->rx_tail, (vaddr_t)src_ptr, first) < 0) return -EFAULT;
+            }
+            if (__builtin_expect(len > first, 0)) {
+                if (__builtin_expect(arch_uaccess_copy(dst->rx_buf, (const void *)(src_ptr + first), len - first) < 0, 0)) {
+                    if (copy_from_user(dst->rx_buf, (vaddr_t)(src_ptr + first), len - first) < 0) return -EFAULT;
+                }
+            }
+        } else {
+            if (copy_from_user(dst->rx_buf + dst->rx_tail, (vaddr_t)src_ptr, first) < 0) return -EFAULT;
+            if (len > first) {
+                if (copy_from_user(dst->rx_buf, (vaddr_t)(src_ptr + first), len - first) < 0) return -EFAULT;
+            }
         }
     } else {
         const uint8_t *p = (const uint8_t *)(uintptr_t)src_ptr;
@@ -661,9 +695,20 @@ static int ring_copy_out(ksocket_t *s, size_t offset, bool to_user, uint64_t dst
     if (len == 0) return 0;
     size_t first = MIN(len, s->rx_cap - offset);
     if (to_user) {
-        if (copy_to_user((vaddr_t)dst_ptr, s->rx_buf + offset, first) < 0) return -EFAULT;
-        if (len > first) {
-            if (copy_to_user((vaddr_t)(dst_ptr + first), s->rx_buf, len - first) < 0) return -EFAULT;
+        if (__builtin_expect(dst_ptr >= PAGE_SIZE && dst_ptr < USER_VA_MAX && len <= USER_VA_MAX - dst_ptr, 1)) {
+            if (__builtin_expect(arch_uaccess_copy((void *)dst_ptr, s->rx_buf + offset, first) < 0, 0)) {
+                if (copy_to_user((vaddr_t)dst_ptr, s->rx_buf + offset, first) < 0) return -EFAULT;
+            }
+            if (__builtin_expect(len > first, 0)) {
+                if (__builtin_expect(arch_uaccess_copy((void *)(dst_ptr + first), s->rx_buf, len - first) < 0, 0)) {
+                    if (copy_to_user((vaddr_t)(dst_ptr + first), s->rx_buf, len - first) < 0) return -EFAULT;
+                }
+            }
+        } else {
+            if (copy_to_user((vaddr_t)dst_ptr, s->rx_buf + offset, first) < 0) return -EFAULT;
+            if (len > first) {
+                if (copy_to_user((vaddr_t)(dst_ptr + first), s->rx_buf, len - first) < 0) return -EFAULT;
+            }
         }
     } else {
         uint8_t *p = (uint8_t *)(uintptr_t)dst_ptr;
@@ -854,7 +899,7 @@ static ssize_t dgram_enqueue(ksocket_t *dst, const ksocket_t *src,
     }
     dst->dg_tail = (dst->dg_tail + 1) & (DGRAM_Q_CAP - 1);
     dst->dg_cnt++;
-    sched_wake(dst);
+    sock_wake_one(dst);
     return (ssize_t)len;
 }
 
@@ -976,7 +1021,7 @@ static ssize_t dgram_dequeue(ksocket_t *s, bool to_user, uint64_t ptr, size_t le
             s->rx_cnt -= m_rx_bytes;
             s->dg_head = (s->dg_head + 1) & (DGRAM_Q_CAP - 1);
         }
-        if (s->peer) sched_wake(s->peer);
+        if (s->peer) sock_wake_one(s->peer);
     }
     return (flags & MSG_TRUNC) ? (ssize_t)m_len : (ssize_t)cpy;
 }
@@ -1105,8 +1150,8 @@ static ssize_t stream_read_ex(ksocket_t *s, bool to_user, uint64_t ptr, size_t l
         }
 
         if (s->peer) {
-            if (s->zc_cnt == 0 && s->rx_cnt == 0) sched_wake(s->peer);
-            else sched_wake_n(s->peer, 1);
+            if (s->zc_cnt == 0 && s->rx_cnt == 0) sock_wake_one(s->peer);
+            else sock_wake_one(s->peer);
         }
         if (!waitall || total >= len) return (ssize_t)total;
     }
@@ -1484,14 +1529,14 @@ void ksocket_close(ksocket_t *s) {
     }
     if (s->type == SOCK_DGRAM) g_udp_table_gen++;
     s->closed = true;
-    sched_wake(s);
+    sock_wake_all(s);
     if (s->peer) {
         ksocket_t *peer = s->peer;
         s->peer = NULL;
         if (peer->peer == s) {
             peer->peer = NULL;
             peer->peer_closed = true;
-            sched_wake(peer);
+            sock_wake_all(peer);
         }
     }
     if (s->accept_q) {
@@ -2827,13 +2872,13 @@ int64_t sys_net_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (!f->sock->connected) return -ENOTCONN;
         if (how == 0 || how == 2) {
             f->sock->shut_rd = true;
-            sched_wake(f->sock);
+            sock_wake_all(f->sock);
         }
         if (how == 1 || how == 2) {
             f->sock->shut_wr = true;
             if (f->sock->peer) {
                 f->sock->peer->peer_shut_wr = true;
-                sched_wake(f->sock->peer);
+                sock_wake_all(f->sock->peer);
             }
         }
         return 0;
@@ -2876,13 +2921,35 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
             size_t ring_free = dst->rx_cap - dst->rx_cnt;
             size_t total_free = (max_cap > total_used) ? (max_cap - total_used) : 0;
             size_t avail = MIN(ring_free, total_free);
-            if (len > avail) return FAST_SYSCALL_FALLBACK;
+            if (__builtin_expect(len > avail, 0)) {
+                bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0) || ((f->flags & O_NONBLOCK) != 0);
+                if (nb || s->sndtimeo_ns != 0 || dst->rx_cap < max_cap) {
+                    return FAST_SYSCALL_FALLBACK;
+                }
+                bool was_fpu_owner = (g_fpu_owner == p);
+                while (len > avail) {
+                    if (dst->closed || dst->shut_rd || s->peer_closed) return FAST_SYSCALL_FALLBACK;
+                    sock_wake_one(dst);
+                    p->tf = NULL;
+                    sched_sleep_slot_fast(p, s, &s->fast_waiter);
+                    if (__builtin_expect(p->sig_pending != 0 || p->tracer_pid != 0 ||
+                                         p->has_saved_sigmask || p->syscall_restart ||
+                                         p->need_resched || g_rt_timer_earliest_ns != 0 ||
+                                         (was_fpu_owner && g_fpu_owner != p), 0)) {
+                        return FAST_SYSCALL_FALLBACK;
+                    }
+                    total_used = sock_stream_total_bytes(dst);
+                    ring_free = dst->rx_cap - dst->rx_cnt;
+                    total_free = (max_cap > total_used) ? (max_cap - total_used) : 0;
+                    avail = MIN(ring_free, total_free);
+                }
+            }
             if (dst->rx_cnt == 0) {
                 dst->rx_head = 0;
                 dst->rx_tail = 0;
             }
             if (ring_copy_in(dst, true, a1, len) < 0) return -EFAULT;
-            sched_wake(dst);
+            sock_wake_one(dst);
             return (ssize_t)len;
         }
 
@@ -2895,21 +2962,44 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
             if (a4) {
                 int32_t dlen = (int32_t)a5;
                 if (dlen < 16 || dlen > 128) return FAST_SYSCALL_FALLBACK;
-                uint8_t dest_sa[128];
-                if (copy_from_user(dest_sa, a4, (size_t)dlen) < 0) return -EFAULT;
-                uint16_t fam = *(const uint16_t *)dest_sa;
-                if (fam == AF_INET) {
-                    dst_port = (uint16_t)((dest_sa[2] << 8) | dest_sa[3]);
-                    dst_domain = AF_INET;
-                    dst_is_v4 = true;
-                } else if (fam == AF_INET6) {
-                    if (dlen < 28) return -EINVAL;
-                    dst_port = (uint16_t)((dest_sa[2] << 8) | dest_sa[3]);
-                    dst_domain = AF_INET6;
-                    uint32_t v4 = 0;
-                    dst_is_v4 = ip6_is_v4mapped(dest_sa + 8, &v4);
+                uint16_t fam;
+                uint16_t port_be;
+                if (__builtin_expect(dlen == 16 && a4 >= PAGE_SIZE && a4 < USER_VA_MAX &&
+                                     16 <= USER_VA_MAX - a4, 1)) {
+                    uint8_t sa16[16];
+                    if (__builtin_expect(arch_uaccess_copy(sa16, (const void *)a4, 16) != 0, 0)) {
+                        if (copy_from_user(sa16, a4, 16) < 0) return -EFAULT;
+                    }
+                    fam = *(const uint16_t *)sa16;
+                    if (__builtin_expect(fam == AF_INET, 1)) {
+                        dst_port = (uint16_t)((sa16[2] << 8) | sa16[3]);
+                        dst_domain = AF_INET;
+                        dst_is_v4 = true;
+                    } else {
+                        return (fam == AF_INET6) ? -EINVAL : -EAFNOSUPPORT;
+                    }
                 } else {
-                    return -EAFNOSUPPORT;
+                    uint8_t dest_sa[128];
+                    if (__builtin_expect(a4 >= PAGE_SIZE && a4 < USER_VA_MAX && (size_t)dlen <= USER_VA_MAX - a4 &&
+                                         arch_uaccess_copy(dest_sa, (const void *)a4, (size_t)dlen) == 0, 1)) {
+                    } else if (copy_from_user(dest_sa, a4, (size_t)dlen) < 0) {
+                        return -EFAULT;
+                    }
+                    fam = *(const uint16_t *)dest_sa;
+                    port_be = (uint16_t)((dest_sa[2] << 8) | dest_sa[3]);
+                    if (fam == AF_INET) {
+                        dst_port = port_be;
+                        dst_domain = AF_INET;
+                        dst_is_v4 = true;
+                    } else if (fam == AF_INET6) {
+                        if (dlen < 28) return -EINVAL;
+                        dst_port = port_be;
+                        dst_domain = AF_INET6;
+                        uint32_t v4 = 0;
+                        dst_is_v4 = ip6_is_v4mapped(dest_sa + 8, &v4);
+                    } else {
+                        return -EAFNOSUPPORT;
+                    }
                 }
             } else {
                 if ((int32_t)a5 < 0) return -EINVAL;
@@ -2917,7 +3007,7 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
                 dst_port = s->peer_port;
                 dst_is_v4 = s->peer_is_v4;
             }
-            sock_autobind_inet(s);
+            if (__builtin_expect(!s->bound, 0)) sock_autobind_inet(s);
             ksocket_t *dst = udp_lookup_dst(s, dst_domain, dst_port, dst_is_v4);
             if (!dst) {
                 if (len > 0) {
@@ -2929,6 +3019,40 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
             if (dst->closed || !dst->rx_buf || len > dst->rx_cap ||
                 dst->dg_cnt >= DGRAM_Q_CAP || dst->rx_cnt + len > dst->rx_cap) {
                 return FAST_SYSCALL_FALLBACK;
+            }
+            if (__builtin_expect(len < 2 * PAGE_SIZE && dst->dg_q != NULL, 1)) {
+                if (dst->dg_cnt == 0) {
+                    dst->dg_head = 0;
+                    dst->dg_tail = 0;
+                    dst->rx_head = 0;
+                    dst->rx_tail = 0;
+                    dst->rx_cnt  = 0;
+                    dst->dg_zc_head = 0;
+                    dst->dg_zc_tail = 0;
+                    dst->dg_zc_cnt  = 0;
+                }
+                uint32_t off = (uint32_t)dst->rx_tail;
+                if (ring_copy_in(dst, true, a1, len) < 0) return -EFAULT;
+                kdgram_meta_t *m = &dst->dg_q[dst->dg_tail];
+                m->offset = off;
+                m->len = (uint32_t)len;
+                m->rx_bytes = (uint32_t)len;
+                m->zc_idx = 0;
+                m->head_len = 0;
+                m->zc_npages = 0;
+                m->src_domain = s->domain;
+                m->src_port = s->local_port;
+                m->src_is_v4 = (s->domain == AF_INET) || s->local_is_v4;
+                m->src_ip = s->local_ip ? s->local_ip : ip4_loopback_be();
+                if (__builtin_expect(s->domain == AF_INET6, 0)) {
+                    memcpy(m->src_ip6, s->local_ip6, 16);
+                } else if (__builtin_expect(dst->domain == AF_INET6, 0)) {
+                    memset(m->src_ip6, 0, 16);
+                }
+                dst->dg_tail = (dst->dg_tail + 1) & (DGRAM_Q_CAP - 1);
+                dst->dg_cnt++;
+                sock_wake_one(dst);
+                return (ssize_t)len;
             }
             if (!dst->dg_zc_disabled && len >= 2 * PAGE_SIZE &&
                 (!dst->dg_zc_pool || dst->dg_zc_cnt + 16 > DG_ZC_POOL_CAP)) {
@@ -2951,12 +3075,105 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
         if (len > 0 && a1 == 0) return -EFAULT;
 
         if (sock_is_dgram_mode(s)) {
-            if (s->dg_cnt == 0) return FAST_SYSCALL_FALLBACK;
+            if (__builtin_expect(s->dg_cnt == 0, 0)) {
+                bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0) || ((f->flags & O_NONBLOCK) != 0);
+                if (nb || s->rcvtimeo_ns != 0 || s->closed || s->shut_rd ||
+                    s->type == SOCK_SEQPACKET) {
+                    return FAST_SYSCALL_FALLBACK;
+                }
+                bool was_fpu_owner = (g_fpu_owner == p);
+                while (s->dg_cnt == 0) {
+                    if (s->closed || s->shut_rd) return 0;
+                    p->tf = NULL;
+                    sched_sleep_slot_fast(p, s, &s->fast_waiter);
+                    if (__builtin_expect(p->sig_pending != 0 || p->tracer_pid != 0 ||
+                                         p->has_saved_sigmask || p->syscall_restart ||
+                                         p->need_resched || g_rt_timer_earliest_ns != 0 ||
+                                         (was_fpu_owner && g_fpu_owner != p), 0)) {
+                        return FAST_SYSCALL_FALLBACK;
+                    }
+                }
+            }
             int32_t ulen = 0;
             if (a4) {
                 if (!a5) return -EFAULT;
-                if (copy_from_user(&ulen, a5, sizeof(ulen)) < 0) return -EFAULT;
+                if (__builtin_expect(a5 >= PAGE_SIZE && a5 < USER_VA_MAX && sizeof(ulen) <= USER_VA_MAX - a5 &&
+                                     arch_uaccess_copy(&ulen, (const void *)a5, sizeof(ulen)) == 0, 1)) {
+                } else if (copy_from_user(&ulen, a5, sizeof(ulen)) < 0) {
+                    return -EFAULT;
+                }
                 if (ulen < 0) return -EINVAL;
+            }
+            if (__builtin_expect(!(flags & (MSG_PEEK | MSG_TRUNC)) && s->dg_q != NULL, 1)) {
+                kdgram_meta_t *mp = &s->dg_q[s->dg_head];
+                if (__builtin_expect(mp->zc_npages == 0, 1)) {
+                    uint32_t m_off = mp->offset;
+                    uint32_t m_len = mp->len;
+                    uint32_t m_rx_bytes = mp->rx_bytes;
+                    size_t cpy = MIN(len, (size_t)m_len);
+                    if (cpy > 0 && ring_copy_out(s, m_off, true, a1, cpy) < 0) {
+                        return -EFAULT;
+                    }
+                    if (a4 && a5) {
+                        if (__builtin_expect(s->domain == AF_INET && mp->src_is_v4, 1)) {
+                            uint8_t sa16[16];
+                            memset(sa16, 0, sizeof(sa16));
+                            *(uint16_t *)sa16 = (uint16_t)AF_INET;
+                            sa16[2] = (uint8_t)(mp->src_port >> 8);
+                            sa16[3] = (uint8_t)(mp->src_port & 0xFF);
+                            uint32_t ip = mp->src_ip ? mp->src_ip : ip4_loopback_be();
+                            memcpy(sa16 + 4, &ip, 4);
+                            size_t scpy = MIN((size_t)ulen, (size_t)16);
+                            if (scpy > 0) {
+                                if (__builtin_expect(a4 >= PAGE_SIZE && a4 < USER_VA_MAX && scpy <= USER_VA_MAX - a4 &&
+                                                     arch_uaccess_copy((void *)a4, sa16, scpy) == 0, 1)) {
+                                } else if (copy_to_user(a4, sa16, scpy) < 0) {
+                                    return -EFAULT;
+                                }
+                            }
+                            uint32_t sl32 = 16;
+                            if (__builtin_expect(a5 >= PAGE_SIZE && a5 < USER_VA_MAX && sizeof(sl32) <= USER_VA_MAX - a5 &&
+                                                 arch_uaccess_copy((void *)a5, &sl32, sizeof(sl32)) == 0, 1)) {
+                            } else if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) {
+                                return -EFAULT;
+                            }
+                        } else {
+                            uint8_t sa[112];
+                            int slen = format_dgram_src(s, mp, sa);
+                            size_t scpy = MIN((size_t)ulen, (size_t)slen);
+                            if (scpy > 0) {
+                                if (__builtin_expect(a4 >= PAGE_SIZE && a4 < USER_VA_MAX && scpy <= USER_VA_MAX - a4 &&
+                                                     arch_uaccess_copy((void *)a4, sa, scpy) == 0, 1)) {
+                                } else if (copy_to_user(a4, sa, scpy) < 0) {
+                                    return -EFAULT;
+                                }
+                            }
+                            uint32_t sl32 = (uint32_t)slen;
+                            if (__builtin_expect(a5 >= PAGE_SIZE && a5 < USER_VA_MAX && sizeof(sl32) <= USER_VA_MAX - a5 &&
+                                                 arch_uaccess_copy((void *)a5, &sl32, sizeof(sl32)) == 0, 1)) {
+                            } else if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) {
+                                return -EFAULT;
+                            }
+                        }
+                    }
+                    s->dg_cnt--;
+                    if (s->dg_cnt == 0) {
+                        s->dg_head = 0;
+                        s->dg_tail = 0;
+                        s->rx_head = 0;
+                        s->rx_tail = 0;
+                        s->rx_cnt  = 0;
+                        s->dg_zc_head = 0;
+                        s->dg_zc_tail = 0;
+                        s->dg_zc_cnt  = 0;
+                    } else {
+                        s->rx_head = (m_off + m_rx_bytes) & (s->rx_cap - 1);
+                        s->rx_cnt -= m_rx_bytes;
+                        s->dg_head = (s->dg_head + 1) & (DGRAM_Q_CAP - 1);
+                    }
+                    if (s->peer) sock_wake_one(s->peer);
+                    return (ssize_t)cpy;
+                }
             }
             kdgram_meta_t meta;
             ssize_t r = dgram_dequeue(s, true, a1, len, flags, a4 ? &meta : NULL, NULL);
@@ -2965,16 +3182,60 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
                 uint8_t sa[112];
                 int slen = format_dgram_src(s, &meta, sa);
                 size_t cpy = MIN((size_t)ulen, (size_t)slen);
-                if (cpy > 0 && copy_to_user(a4, sa, cpy) < 0) return -EFAULT;
+                if (cpy > 0) {
+                    if (__builtin_expect(a4 >= PAGE_SIZE && a4 < USER_VA_MAX && cpy <= USER_VA_MAX - a4 &&
+                                         arch_uaccess_copy((void *)a4, sa, cpy) == 0, 1)) {
+                    } else if (copy_to_user(a4, sa, cpy) < 0) {
+                        return -EFAULT;
+                    }
+                }
                 uint32_t sl32 = (uint32_t)slen;
-                if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) return -EFAULT;
+                if (__builtin_expect(a5 >= PAGE_SIZE && a5 < USER_VA_MAX && sizeof(sl32) <= USER_VA_MAX - a5 &&
+                                     arch_uaccess_copy((void *)a5, &sl32, sizeof(sl32)) == 0, 1)) {
+                } else if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) {
+                    return -EFAULT;
+                }
             }
             return r;
         }
 
         if (a4) return FAST_SYSCALL_FALLBACK;
         if (len == 0) return 0;
-        if (s->zc_cnt == 0 && s->rx_cnt == 0) return FAST_SYSCALL_FALLBACK;
+        if (__builtin_expect(s->zc_cnt == 0 && s->rx_cnt == 0, 0)) {
+            bool nb = s->nonblock || ((flags & MSG_DONTWAIT) != 0) || ((f->flags & O_NONBLOCK) != 0);
+            if (nb || s->rcvtimeo_ns != 0 || s->closed || s->shut_rd ||
+                s->peer_closed || s->peer_shut_wr || !s->peer || s->peer->closed) {
+                return FAST_SYSCALL_FALLBACK;
+            }
+            bool was_fpu_owner = (g_fpu_owner == p);
+            while (s->zc_cnt == 0 && s->rx_cnt == 0) {
+                if (s->closed || s->shut_rd || s->peer_closed || s->peer_shut_wr ||
+                    (s->peer && s->peer->closed)) {
+                    return 0;
+                }
+                p->tf = NULL;
+                sched_sleep_slot_fast(p, s, &s->fast_waiter);
+                if (__builtin_expect(p->sig_pending != 0 || p->tracer_pid != 0 ||
+                                     p->has_saved_sigmask || p->syscall_restart ||
+                                     p->need_resched || g_rt_timer_earliest_ns != 0 ||
+                                     (was_fpu_owner && g_fpu_owner != p), 0)) {
+                    return FAST_SYSCALL_FALLBACK;
+                }
+            }
+        }
+        if (__builtin_expect(s->zc_cnt == 0 && s->rx_cnt > 0 && !(flags & (MSG_PEEK | MSG_WAITALL)), 1)) {
+            size_t cpy = MIN(len, s->rx_cnt);
+            if (ring_copy_out(s, s->rx_head, true, a1, cpy) < 0) return -EFAULT;
+            s->rx_cnt -= cpy;
+            if (s->rx_cnt == 0) {
+                s->rx_head = 0;
+                s->rx_tail = 0;
+            } else {
+                s->rx_head = (s->rx_head + cpy) & (s->rx_cap - 1);
+            }
+            if (s->peer) sock_wake_one(s->peer);
+            return (ssize_t)cpy;
+        }
         return stream_read_ex(s, true, a1, len, flags);
     }
 

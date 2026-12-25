@@ -31,11 +31,11 @@ extern void la_trap_vector(void);
 
 static uint64_t la_freq_hz = 100000000ULL;
 static uint64_t boot_ticks = 0;
-static paddr_t  current_pgdl = 0;
+paddr_t         current_pgdl = 0;
 
 volatile uintptr_t g_uaccess_fixup_pc = 0;
-static proc_t *g_fpu_owner = NULL;
-static bool    la_fpu_enabled = true;
+proc_t *g_fpu_owner = NULL;
+bool    la_fpu_enabled = true;
 
 /* Hardware ASID allocation table (1..la_asid_max; 0 reserved for _zero_pt_pa) */
 #define LA_ASID_HT_SIZE 2048U
@@ -45,7 +45,8 @@ static paddr_t  la_asid_pa[LA_ASID_HT_SIZE];
 static uint16_t la_asid_id[LA_ASID_HT_SIZE];
 static uint16_t la_asid_max  = LA_ASID_CAP;
 static uint16_t la_asid_next = 1;
-static uint16_t la_cur_asid  = 0;
+uint16_t        la_cur_asid  = 0;
+uint32_t        la_asid_gen  = 1;
 
 static inline uint32_t la_asid_hash(paddr_t pa) {
     uint64_t x = pa >> 12;
@@ -110,6 +111,7 @@ static uint16_t la_asid_get(paddr_t root_pa) {
         asm volatile("invtlb 0x0, $zero, $zero" ::: "memory");
         memset(la_asid_pa, 0, sizeof(la_asid_pa));
         la_asid_next = 1;
+        if (++la_asid_gen == 0) la_asid_gen = 1;
     }
     id = la_asid_next++;
     la_asid_insert(root_pa, id);
@@ -423,19 +425,26 @@ paddr_t arch_pgtbl_create(void) {
 
 static void free_pgtbl_level(paddr_t pa, int level) {
     uint64_t *pt = (uint64_t *)pa_to_va(pa);
-    for (int i = 0; i < 512; i++) {
-        uint64_t e = pt[i];
-        if (!e) continue;
-        if (level == 0) {
-            if (e & LA_PTE_P) {
-                paddr_t leaf_pa = e & 0x0000FFFFFFFFF000ULL;
-                pmm_ref_dec(leaf_pa);
-            }
-        } else {
-            free_pgtbl_level((paddr_t)e, level - 1);
-            if (level == 1) sched_cond_resched_rt();
+    for (int i = 0; i < 512; ) {
+        if ((pt[i] | pt[i + 1] | pt[i + 2] | pt[i + 3] |
+             pt[i + 4] | pt[i + 5] | pt[i + 6] | pt[i + 7]) == 0) {
+            i += 8;
+            continue;
         }
-        pt[i] = 0;
+        int end8 = i + 8;
+        for (; i < end8; i++) {
+            uint64_t e = pt[i];
+            if (!e) continue;
+            if (level == 0) {
+                if (e & LA_PTE_P) {
+                    paddr_t leaf_pa = e & 0x0000FFFFFFFFF000ULL;
+                    pmm_ref_dec_fast(leaf_pa);
+                }
+            } else {
+                free_pgtbl_level((paddr_t)e, level - 1);
+                if (level == 1) sched_cond_resched_rt();
+            }
+        }
     }
     pmm_free_page(pa);
 }
@@ -446,10 +455,9 @@ void arch_pgtbl_destroy(paddr_t root_pa) {
     if (current_pgdl == root_pa) {
         arch_pgtbl_switch(zpa);
     }
-    uint16_t old_asid = la_asid_remove(root_pa);
-    if (old_asid != 0) {
-        asm volatile("invtlb 0x4, %0, $zero" :: "r"((uint64_t)old_asid) : "memory");
-    }
+    /* ASIDs are allocated strictly monotonically and never reused until
+     * rollover executes a global invtlb 0x0; skip per-destroy flush. */
+    (void)la_asid_remove(root_pa);
     free_pgtbl_level(root_pa, 2);
 }
 
@@ -457,6 +465,29 @@ void arch_pgtbl_switch(paddr_t root_pa) {
     paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
     if (!root_pa) root_pa = zpa;
     uint16_t asid = (root_pa == zpa) ? 0 : la_asid_get(root_pa);
+    if (root_pa == current_pgdl && asid == la_cur_asid) return;
+    current_pgdl = root_pa;
+    la_cur_asid = asid;
+    CSR_WRITE(0x18, (uint64_t)asid); /* CSR_ASID */
+    CSR_WRITE(0x19, root_pa);        /* CSR_PGDL */
+}
+
+void arch_pgtbl_switch_mm(struct mm_struct *mm) {
+    paddr_t zpa = (paddr_t)(uintptr_t)_zero_pt_pa;
+    if (__builtin_expect(!mm, 0)) {
+        arch_pgtbl_switch(zpa);
+        return;
+    }
+    paddr_t root_pa = mm->pgtbl_pa;
+    if (__builtin_expect(!root_pa, 0)) root_pa = zpa;
+    uint16_t asid;
+    if (__builtin_expect(mm->asid_gen == la_asid_gen && mm->asid != 0, 1)) {
+        asid = mm->asid;
+    } else {
+        asid = (root_pa == zpa) ? 0 : la_asid_get(root_pa);
+        mm->asid = asid;
+        mm->asid_gen = la_asid_gen;
+    }
     if (root_pa == current_pgdl && asid == la_cur_asid) return;
     current_pgdl = root_pa;
     la_cur_asid = asid;
@@ -573,6 +604,37 @@ vaddr_t arch_mmu_check_user_range(paddr_t root_pa, vaddr_t start, vaddr_t end, b
     return end;
 }
 
+int arch_mmu_check_zero_range(paddr_t root_pa, vaddr_t start, vaddr_t end,
+                              paddr_t zero_pa, vaddr_t *stop_va) {
+    uint64_t pa_mask = 0x0000FFFFFFFFF000ULL;
+    uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
+    vaddr_t va = start;
+    while (va < end) {
+        uint64_t e2 = pt2[(va >> 30) & 0x1FF];
+        if (!e2) { *stop_va = va; return -1; }
+        uint64_t *pt1 = (uint64_t *)pa_to_va((paddr_t)e2);
+        uint64_t e1 = pt1[(va >> 21) & 0x1FF];
+        if (!e1) { *stop_va = va; return -1; }
+        uint64_t *pt0 = (uint64_t *)pa_to_va((paddr_t)e1);
+        uint64_t i0 = (va >> 12) & 0x1FF;
+        while (i0 < 512 && va < end) {
+            uint64_t pte = pt0[i0];
+            if ((pte & (LA_PTE_P | LA_PTE_V)) != (LA_PTE_P | LA_PTE_V) ||
+                (pte & LA_PTE_NR)) {
+                *stop_va = va;
+                return -1;
+            }
+            if ((pte & pa_mask) != zero_pa) {
+                *stop_va = va;
+                return 0;
+            }
+            i0++;
+            va += PAGE_SIZE;
+        }
+    }
+    return 1;
+}
+
 int arch_mmu_map(paddr_t root_pa, vaddr_t va, paddr_t pa, uint32_t flags) {
     pte_t *pte = arch_mmu_walk(root_pa, va, true);
     if (!pte) return -1;
@@ -621,11 +683,18 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
         uint64_t *pt0 = (uint64_t *)pa_to_va((paddr_t)e1);
         uint64_t i0 = (va >> 12) & 0x1FF;
         while (i0 < 512 && va < end) {
+            if ((i0 & 7U) == 0 && i0 + 8 <= 512 && va + 8 * PAGE_SIZE <= end &&
+                (pt0[i0] | pt0[i0 + 1] | pt0[i0 + 2] | pt0[i0 + 3] |
+                 pt0[i0 + 4] | pt0[i0 + 5] | pt0[i0 + 6] | pt0[i0 + 7]) == 0) {
+                i0 += 8;
+                va += 8 * PAGE_SIZE;
+                continue;
+            }
             uint64_t e0 = pt0[i0];
             if (e0 & LA_PTE_P) {
                 paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
                 pt0[i0] = 0;
-                pmm_ref_dec(pa);
+                pmm_ref_dec_fast(pa);
                 if (unmapped == 0) only_va = va;
                 unmapped++;
             }
@@ -681,6 +750,13 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
         uint64_t i0 = (va >> 12) & 0x1FF;
 
         while (i0 < 512 && va < end) {
+            if ((i0 & 7U) == 0 && i0 + 8 <= 512 && va + 8 * PAGE_SIZE <= end &&
+                (src_pt0[i0] | src_pt0[i0 + 1] | src_pt0[i0 + 2] | src_pt0[i0 + 3] |
+                 src_pt0[i0 + 4] | src_pt0[i0 + 5] | src_pt0[i0 + 6] | src_pt0[i0 + 7]) == 0) {
+                i0 += 8;
+                va += 8 * PAGE_SIZE;
+                continue;
+            }
             uint64_t e0 = src_pt0[i0];
             if (e0 & LA_PTE_P) {
                 if (!dst_pt0) {
@@ -707,7 +783,7 @@ int arch_mmu_clone_cow_range(paddr_t src_root, paddr_t dst_root,
                     }
                 }
                 paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
-                pmm_ref_inc(pa);
+                pmm_ref_inc_fast(pa);
                 if (!is_shared && ((e0 & LA_PTE_D) || vma_writable)) {
                     uint64_t cow_e = (e0 & ~(LA_PTE_D | LA_PTE_W)) | LA_PTE_COW;
                     if ((cow_e & (LA_PTE_NR | LA_PTE_NX)) == (LA_PTE_NR | LA_PTE_NX)) {
@@ -768,7 +844,7 @@ size_t arch_mmu_loan_pages(paddr_t root_pa, vaddr_t va, size_t npages,
                 modified = true;
             }
             paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
-            pmm_ref_inc(pa);
+            pmm_ref_inc_fast(pa);
             out_pas[done++] = pa;
             i0++;
             cur += PAGE_SIZE;
@@ -781,7 +857,7 @@ size_t arch_mmu_loan_pages(paddr_t root_pa, vaddr_t va, size_t npages,
     return done;
 fail:
     if (modified) arch_tlb_flush_mm(root_pa);
-    for (size_t i = 0; i < done; i++) pmm_ref_dec(out_pas[i]);
+    for (size_t i = 0; i < done; i++) pmm_ref_dec_fast(out_pas[i]);
     return 0;
 }
 
@@ -832,10 +908,10 @@ int arch_mmu_adopt_pages(paddr_t root_pa, vaddr_t va, size_t npages,
             uint64_t new_e = (pa & 0x0000FFFFFFFFF000ULL) | base_flags;
             uint64_t old_e = pt0[i0];
             if (old_e == new_e) {
-                pmm_ref_dec(pa);
+                pmm_ref_dec_fast(pa);
             } else {
                 if (old_e & LA_PTE_P) {
-                    pmm_ref_dec(old_e & 0x0000FFFFFFFFF000ULL);
+                    pmm_ref_dec_fast(old_e & 0x0000FFFFFFFFF000ULL);
                 }
                 pt0[i0] = new_e;
                 need_flush = true;
@@ -906,10 +982,122 @@ _Static_assert(offsetof(proc_t, has_saved_sigmask) == 24, "proc_t.has_saved_sigm
 _Static_assert(offsetof(proc_t, syscall_restart) == 25, "proc_t.syscall_restart offset");
 _Static_assert(offsetof(proc_t, need_resched) == 26, "proc_t.need_resched offset");
 _Static_assert(offsetof(proc_t, _hot_pad) == 27, "proc_t._hot_pad offset");
+_Static_assert(offsetof(proc_t, fsuid) == 28, "proc_t.fsuid offset");
+_Static_assert(offsetof(proc_t, has_threads) == 54, "proc_t.has_threads offset");
+_Static_assert(offsetof(proc_t, mm) == 56, "proc_t.mm offset");
+_Static_assert(offsetof(mm_struct_t, pgtbl_pa) == 0, "mm_struct_t.pgtbl_pa offset");
 _Static_assert(offsetof(proc_t, fdt) == 64, "proc_t.fdt offset");
+_Static_assert(offsetof(proc_t, sig_mask) == 72, "proc_t.sig_mask offset");
+_Static_assert(offsetof(proc_t, sig_actions) == 80, "proc_t.sig_actions offset");
+_Static_assert(offsetof(proc_t, umask) == 1640, "proc_t.umask offset");
+_Static_assert(offsetof(proc_t, fsgid) == 1644, "proc_t.fsgid offset");
+_Static_assert(offsetof(proc_t, uid) == 1648, "proc_t.uid offset");
+_Static_assert(offsetof(proc_t, sas_ss_flags) == 1652, "proc_t.sas_ss_flags offset");
+_Static_assert(offsetof(proc_t, sas_ss_sp) == 1656, "proc_t.sas_ss_sp offset");
+_Static_assert(offsetof(proc_t, sas_ss_size) == 1664, "proc_t.sas_ss_size offset");
+_Static_assert(offsetof(proc_t, rlimits) == 1672, "proc_t.rlimits offset");
+_Static_assert(sizeof(struct rlimit) == 16, "struct rlimit size");
+_Static_assert(sizeof(ksigaction_t) == 24, "ksigaction_t size");
 _Static_assert(sizeof(fd_entry_t) == 16, "fd_entry_t size");
 _Static_assert(offsetof(fd_entry_t, file) == 0, "fd_entry_t.file offset");
+_Static_assert(offsetof(fd_entry_t, fd_flags) == 8, "fd_entry_t.fd_flags offset");
+_Static_assert(offsetof(fd_table_t, vnode_mask) == 8192, "fd_table_t.vnode_mask offset");
+_Static_assert(offsetof(fd_table_t, max_fd) == 8260, "fd_table_t.max_fd offset");
+_Static_assert(offsetof(fd_table_t, first_free_fd) == 8264, "fd_table_t.first_free_fd offset");
 _Static_assert(offsetof(file_t, type) == 0, "file_t.type offset");
+_Static_assert(offsetof(file_t, flags) == 4, "file_t.flags offset");
+_Static_assert(offsetof(file_t, refcount) == 8, "file_t.refcount offset");
+_Static_assert(offsetof(file_t, is_memfd) == 12, "file_t.is_memfd offset");
+_Static_assert(offsetof(file_t, pm_qos_dma_zero) == 13, "file_t.pm_qos_dma_zero offset");
+_Static_assert(offsetof(file_t, offset) == 16, "file_t.offset offset");
+_Static_assert(offsetof(file_t, vn) == 24, "file_t.vn offset");
+_Static_assert(offsetof(file_t, pipe) == 32, "file_t.pipe offset");
+_Static_assert(offsetof(file_t, pipe_is_write) == 40, "file_t.pipe_is_write offset");
+_Static_assert(offsetof(file_t, mount_gen) == 172, "file_t.mount_gen offset");
+_Static_assert(offsetof(file_t, mount_flags) == 176, "file_t.mount_flags offset");
+_Static_assert(offsetof(file_t, path) == 184, "file_t.path offset");
+_Static_assert(offsetof(vnode_t, ino) == 0, "vnode_t.ino offset");
+_Static_assert(offsetof(vnode_t, mode) == 8, "vnode_t.mode offset");
+_Static_assert(offsetof(vnode_t, nlink) == 12, "vnode_t.nlink offset");
+_Static_assert(offsetof(vnode_t, uid) == 16, "vnode_t.uid offset");
+_Static_assert(offsetof(vnode_t, gid) == 20, "vnode_t.gid offset");
+_Static_assert(offsetof(vnode_t, dev) == 24, "vnode_t.dev offset");
+_Static_assert(offsetof(vnode_t, rdev) == 32, "vnode_t.rdev offset");
+_Static_assert(offsetof(vnode_t, size) == 40, "vnode_t.size offset");
+_Static_assert(offsetof(vnode_t, atime) == 48, "vnode_t.atime offset");
+_Static_assert(offsetof(vnode_t, mtime) == 56, "vnode_t.mtime offset");
+_Static_assert(offsetof(vnode_t, ctime) == 64, "vnode_t.ctime offset");
+_Static_assert(offsetof(vnode_t, refcount) == 72, "vnode_t.refcount offset");
+_Static_assert(offsetof(vnode_t, fast_dev) == 76, "vnode_t.fast_dev offset");
+_Static_assert(offsetof(vnode_t, ops) == 80, "vnode_t.ops offset");
+_Static_assert(offsetof(vnode_t, mnt) == 88, "vnode_t.mnt offset");
+_Static_assert(offsetof(vnode_t, fs_data) == 96, "vnode_t.fs_data offset");
+_Static_assert(offsetof(vnode_t, lease_file) == 104, "vnode_t.lease_file offset");
+_Static_assert(offsetof(vnode_t, ro_cached) == 121, "vnode_t.ro_cached offset");
+_Static_assert(offsetof(vnode_t, fs_flags) == 112, "vnode_t.fs_flags offset");
+_Static_assert(offsetof(vnode_t, shared_map_pages) == 116, "vnode_t.shared_map_pages offset");
+_Static_assert(offsetof(vnode_t, lease_state) == 120, "vnode_t.lease_state offset");
+_Static_assert(offsetof(vnode_t, no_link) == 124, "vnode_t.no_link offset");
+_Static_assert(sizeof(vnode_t) == 128, "vnode_t size");
+_Static_assert(offsetof(vfs_last_entry_t, gen) == 0, "vfs_last_entry_t.gen offset");
+_Static_assert(offsetof(vfs_last_entry_t, path_len) == 4, "vfs_last_entry_t.path_len offset");
+_Static_assert(offsetof(vfs_last_entry_t, is_tmpfs_rw) == 6, "vfs_last_entry_t.is_tmpfs_rw offset");
+_Static_assert(offsetof(vfs_last_entry_t, mflags) == 8, "vfs_last_entry_t.mflags offset");
+_Static_assert(offsetof(vfs_last_entry_t, vn) == 16, "vfs_last_entry_t.vn offset");
+_Static_assert(offsetof(vfs_last_entry_t, path) == 24, "vfs_last_entry_t.path offset");
+_Static_assert(offsetof(tmpfs_dirent_t, hash) == 0, "tmpfs_dirent_t.hash offset");
+_Static_assert(offsetof(tmpfs_dirent_t, name_len) == 4, "tmpfs_dirent_t.name_len offset");
+_Static_assert(offsetof(tmpfs_dirent_t, name_w0) == 8, "tmpfs_dirent_t.name_w0 offset");
+_Static_assert(offsetof(tmpfs_dirent_t, vn) == 16, "tmpfs_dirent_t.vn offset");
+_Static_assert(offsetof(tmpfs_dirent_t, next) == 24, "tmpfs_dirent_t.next offset");
+_Static_assert(offsetof(tmpfs_dirent_t, prev) == 32, "tmpfs_dirent_t.prev offset");
+_Static_assert(offsetof(tmpfs_dirent_t, hnext) == 40, "tmpfs_dirent_t.hnext offset");
+_Static_assert(offsetof(tmpfs_dirent_t, name) == 48, "tmpfs_dirent_t.name offset");
+_Static_assert(offsetof(tmpfs_node_t, l1) == 0, "tmpfs_node_t.l1 offset");
+_Static_assert(offsetof(tmpfs_node_t, alloc_pages) == 8, "tmpfs_node_t.alloc_pages offset");
+_Static_assert(offsetof(tmpfs_node_t, children) == 16, "tmpfs_node_t.children offset");
+_Static_assert(offsetof(tmpfs_node_t, dir_ht) == 24, "tmpfs_node_t.dir_ht offset");
+_Static_assert(offsetof(tmpfs_node_t, parent) == 32, "tmpfs_node_t.parent offset");
+_Static_assert(offsetof(tmpfs_node_t, dir_cnt) == 40, "tmpfs_node_t.dir_cnt offset");
+_Static_assert(offsetof(tmpfs_node_t, uses_pages) == 44, "tmpfs_node_t.uses_pages offset");
+_Static_assert(sizeof(struct kstat) == 128, "struct kstat size");
+_Static_assert(offsetof(struct kstat, st_dev) == 0, "kstat.st_dev");
+_Static_assert(offsetof(struct kstat, st_ino) == 8, "kstat.st_ino");
+_Static_assert(offsetof(struct kstat, st_mode) == 16, "kstat.st_mode");
+_Static_assert(offsetof(struct kstat, st_nlink) == 20, "kstat.st_nlink");
+_Static_assert(offsetof(struct kstat, st_uid) == 24, "kstat.st_uid");
+_Static_assert(offsetof(struct kstat, st_gid) == 28, "kstat.st_gid");
+_Static_assert(offsetof(struct kstat, st_rdev) == 32, "kstat.st_rdev");
+_Static_assert(offsetof(struct kstat, st_size) == 48, "kstat.st_size");
+_Static_assert(offsetof(struct kstat, st_blksize) == 56, "kstat.st_blksize");
+_Static_assert(offsetof(struct kstat, st_blocks) == 64, "kstat.st_blocks");
+_Static_assert(offsetof(struct kstat, st_atime_sec) == 72, "kstat.st_atime_sec");
+_Static_assert(offsetof(struct kstat, st_mtime_sec) == 88, "kstat.st_mtime_sec");
+_Static_assert(offsetof(struct kstat, st_ctime_sec) == 104, "kstat.st_ctime_sec");
+_Static_assert(sizeof(struct linux_statx) == 256, "struct linux_statx size");
+_Static_assert(offsetof(struct linux_statx, stx_mask) == 0, "statx.stx_mask");
+_Static_assert(offsetof(struct linux_statx, stx_blksize) == 4, "statx.stx_blksize");
+_Static_assert(offsetof(struct linux_statx, stx_attributes) == 8, "statx.stx_attributes");
+_Static_assert(offsetof(struct linux_statx, stx_nlink) == 16, "statx.stx_nlink");
+_Static_assert(offsetof(struct linux_statx, stx_uid) == 20, "statx.stx_uid");
+_Static_assert(offsetof(struct linux_statx, stx_gid) == 24, "statx.stx_gid");
+_Static_assert(offsetof(struct linux_statx, stx_mode) == 28, "statx.stx_mode");
+_Static_assert(offsetof(struct linux_statx, stx_ino) == 32, "statx.stx_ino");
+_Static_assert(offsetof(struct linux_statx, stx_size) == 40, "statx.stx_size");
+_Static_assert(offsetof(struct linux_statx, stx_blocks) == 48, "statx.stx_blocks");
+_Static_assert(offsetof(struct linux_statx, stx_attributes_mask) == 56, "statx.stx_attributes_mask");
+_Static_assert(offsetof(struct linux_statx, stx_atime) == 64, "statx.stx_atime");
+_Static_assert(offsetof(struct linux_statx, stx_btime) == 80, "statx.stx_btime");
+_Static_assert(offsetof(struct linux_statx, stx_ctime) == 96, "statx.stx_ctime");
+_Static_assert(offsetof(struct linux_statx, stx_mtime) == 112, "statx.stx_mtime");
+_Static_assert(offsetof(struct linux_statx, stx_rdev_major) == 128, "statx.stx_rdev_major");
+_Static_assert(offsetof(struct linux_statx, stx_rdev_minor) == 132, "statx.stx_rdev_minor");
+_Static_assert(offsetof(struct linux_statx, stx_dev_major) == 136, "statx.stx_dev_major");
+_Static_assert(offsetof(struct linux_statx, stx_dev_minor) == 140, "statx.stx_dev_minor");
+_Static_assert(offsetof(struct linux_statx, stx_mnt_id) == 144, "statx.stx_mnt_id");
+_Static_assert(offsetof(tmpfs_obj_t, vn) == 0, "tmpfs_obj_t.vn offset");
+_Static_assert(offsetof(tmpfs_obj_t, tn) == 128, "tmpfs_obj_t.tn offset");
+_Static_assert(TMPFS_DIR_HT_SIZE == 4096, "TMPFS_DIR_HT_SIZE == 4096");
 _Static_assert(FILE_TYPE_VNODE == 0, "FILE_TYPE_VNODE == 0");
 _Static_assert(FILE_TYPE_PIPE == 1, "FILE_TYPE_PIPE == 1");
 _Static_assert(MAX_FD == 512, "MAX_FD == 512");
@@ -964,6 +1152,7 @@ static inline void la_trap_handler_body(trapframe_t *tf, bool from_user) {
             arch_fpu_save(g_fpu_owner->fpu_state);
         }
         arch_fpu_restore(g_current->fpu_state);
+        g_current->fpu_used = true;
         g_fpu_owner = g_current;
         la_fpu_enabled = true;
         return;

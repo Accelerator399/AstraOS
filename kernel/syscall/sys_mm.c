@@ -271,6 +271,10 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (want_lock) mm_recount_locked(mm);
         if (want_lock || (flags & MAP_POPULATE_U)) {
             mm_populate_range(mm, start, start + alen);
+        } else if (!is_anon && is_shared && prot == VMA_PROT_READ &&
+                   vn && S_ISREG(vn->mode) && alen <= (2ULL << 20) &&
+                   (vnode_is_tmpfs(vn) || (vn->dev == 1 && vn->ro_cached))) {
+            mm_prefault_resident_ro(mm, start, start + alen, vn, off, prot, true);
         }
         return (int64_t)start;
     }
@@ -295,6 +299,11 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
         if (len == 0) return 0;
         size_t alen = PAGE_ALIGN_UP(len);
         if (alen < len || addr + alen < addr || addr + alen > USER_VA_MAX) return -ENOMEM;
+        vma_t *single = mm_find_vma(mm, addr);
+        if (__builtin_expect(single && addr + alen <= single->end, 1)) {
+            if (single->prot == prot) return 0;
+            return mm_protect_range(mm, addr, addr + alen, prot);
+        }
         for (vaddr_t cur = addr; cur < addr + alen; ) {
             vma_t *v = mm_find_vma(mm, cur);
             if (!v) return -ENOMEM;
@@ -457,6 +466,16 @@ int64_t sys_mm_dispatch(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
 
         vaddr_t cur = addr;
         vaddr_t end = addr + alen;
+        if (__builtin_expect(advice == 4 /* MADV_DONTNEED */, 1)) {
+            vma_t *single = mm_find_vma(mm, cur);
+            if (__builtin_expect(single && end <= single->end, 1)) {
+                if (single->flags & VMA_LOCKED) return -EINVAL;
+                if (!(single->flags & VMA_MAP_SHARED)) {
+                    arch_mmu_unmap_range(mm->pgtbl_pa, cur, end);
+                }
+                return 0;
+            }
+        }
         bool has_hole = false;
         while (cur < end) {
             vma_t *v = mm_find_vma(mm, cur);
@@ -628,7 +647,7 @@ int64_t fast_sys_mm_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
         if ((int)(int32_t)a2 == 3 /* MADV_WILLNEED */) {
             return FAST_SYSCALL_FALLBACK;
         }
-    } else if (nr != SYS_brk && nr != SYS_munmap && nr != SYS_mprotect) {
+    } else if (nr != SYS_brk && nr != SYS_munmap && nr != SYS_mremap && nr != SYS_mprotect) {
         return FAST_SYSCALL_FALLBACK;
     }
     bool handled = false;

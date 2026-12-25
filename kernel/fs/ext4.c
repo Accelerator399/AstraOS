@@ -193,6 +193,8 @@ typedef struct ext4_fs {
     bool                   *gd_dirty;
 } ext4_fs_t;
 
+#define EXT4_BC_CACHE_SLOTS 512U
+
 typedef struct ext4_vnode_data {
     uint32_t ino;
     struct ext4_inode raw;
@@ -201,7 +203,38 @@ typedef struct ext4_vnode_data {
     uint32_t ext_cache_len;
     uint64_t ext_cache_pblk;
     uint64_t alloc_goal_pblk;
+    uint64_t bc_gen;
+    uint32_t bc_cap;
+    bcache_buf_t **bc_ptrs;
 } ext4_vnode_data_t;
+
+static inline int64_t ext4_rt_sec_fast(void) {
+    uint64_t t = arch_time_ticks();
+    if (__builtin_expect(g_rt_sec_valid && (int64_t)(g_rt_next_sec_ticks - t) > 0, 1)) {
+        return g_rt_sec_cached;
+    }
+    return clock_realtime_sec();
+}
+
+static inline void ext4_bc_cache_invalidate(ext4_vnode_data_t *ed) {
+    if (ed) ed->bc_gen = 0;
+}
+
+static inline void ext4_bc_cache_put(ext4_vnode_data_t *ed, uint32_t lblk, bcache_buf_t *b) {
+    if (__builtin_expect(!ed || !b || lblk >= EXT4_BC_CACHE_SLOTS, 0)) return;
+    uint64_t cur_gen = g_bcache_evict_gen;
+    if (__builtin_expect(!ed->bc_ptrs, 0)) {
+        bcache_buf_t **arr = (bcache_buf_t **)kzalloc(EXT4_BC_CACHE_SLOTS * sizeof(bcache_buf_t *));
+        if (!arr) return;
+        ed->bc_ptrs = arr;
+        ed->bc_cap  = EXT4_BC_CACHE_SLOTS;
+        ed->bc_gen  = cur_gen;
+    } else if (__builtin_expect(ed->bc_gen != cur_gen, 0)) {
+        memset(ed->bc_ptrs, 0, ed->bc_cap * sizeof(bcache_buf_t *));
+        ed->bc_gen = cur_gen;
+    }
+    ed->bc_ptrs[lblk] = b;
+}
 
 #define INODE_CACHE_BUCKETS 256
 typedef struct ino_cache_node {
@@ -211,7 +244,15 @@ typedef struct ino_cache_node {
 
 static ext4_fs_t g_ext4;
 static ino_cache_node_t *ino_cache[INODE_CACHE_BUCKETS];
-static const vnode_ops_t ext4_vnode_ops;
+const vnode_ops_t g_ext4_vnode_ops;
+_Static_assert(offsetof(ext4_vnode_data_t, raw) + offsetof(struct ext4_inode, i_blocks_lo) == 32,
+               "ext4_vnode_data_t.raw.i_blocks_lo offset");
+_Static_assert(offsetof(bcache_buf_t, data) == 16, "bcache_buf_t.data offset");
+_Static_assert(offsetof(bcache_buf_t, dirty) == 24, "bcache_buf_t.dirty offset");
+_Static_assert(offsetof(ext4_vnode_data_t, dirty) == 132, "ext4_vnode_data_t.dirty offset");
+_Static_assert(offsetof(ext4_vnode_data_t, bc_gen) == 160, "ext4_vnode_data_t.bc_gen offset");
+_Static_assert(offsetof(ext4_vnode_data_t, bc_cap) == 168, "ext4_vnode_data_t.bc_cap offset");
+_Static_assert(offsetof(ext4_vnode_data_t, bc_ptrs) == 176, "ext4_vnode_data_t.bc_ptrs offset");
 
 static inline uint64_t ext4_pblock_hi_lo(uint16_t hi, uint32_t lo) {
     return ((uint64_t)hi << 32) | (uint64_t)lo;
@@ -597,6 +638,7 @@ static void ext4_free_inode_blocks(ext4_vnode_data_t *ed) {
     if (!ed) return;
     ed->ext_cache_len = 0;
     ed->alloc_goal_pblk = 0;
+    ext4_bc_cache_invalidate(ed);
     if (ed->raw.i_flags & EXT4_EXTENTS_FL) {
         ext4_free_extent_node(ed->raw.i_block, 0);
     } else {
@@ -1086,7 +1128,7 @@ static vnode_t *ext4_get_vnode(uint32_t ino) {
     vn->mtime    = raw.i_mtime;
     vn->ctime    = raw.i_ctime;
     vn->refcount = 2; /* 1 for cache + 1 for caller */
-    vn->ops      = &ext4_vnode_ops;
+    vn->ops      = &g_ext4_vnode_ops;
     vn->fs_data  = ed;
 
     cn->vn = vn;
@@ -1193,40 +1235,79 @@ finish_vn_write:
 }
 
 bool vnode_is_ext4(const vnode_t *vn) {
-    return vn && vn->ops == &ext4_vnode_ops;
+    return vn && vn->ops == &g_ext4_vnode_ops;
 }
 
 static const uint8_t g_ext4_zero_page[4096];
 
 ssize_t ext4_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
-    if (off < 0) return -EINVAL;
-    if (off >= vn->size || len == 0) return 0;
+    if (__builtin_expect(off < 0, 0)) return -EINVAL;
+    if (__builtin_expect(off >= vn->size || len == 0, 0)) return 0;
 
     ext4_vnode_data_t *ed = (ext4_vnode_data_t *)vn->fs_data;
     size_t remain = MIN(len, (size_t)(vn->size - off));
     size_t done = 0;
+    bool uok = (ubuf >= PAGE_SIZE && ubuf < USER_VA_MAX && remain <= USER_VA_MAX - ubuf);
+    uint64_t cur_gen = g_bcache_evict_gen;
+
+    /* Single-block direct bcache fast path (dominant for 1 KiB..4 KiB sequential/random reads) */
+    uint32_t lblk0 = (uint32_t)((uint64_t)off >> 12);
+    uint32_t boff0 = (uint32_t)((uint64_t)off & 4095ULL);
+    if (__builtin_expect(uok && boff0 + remain <= 4096U &&
+                         ed->bc_gen == cur_gen && lblk0 < ed->bc_cap, 1)) {
+        bcache_buf_t *b = ed->bc_ptrs[lblk0];
+        if (__builtin_expect(b != NULL, 1)) {
+            if (__builtin_expect(arch_uaccess_copy((void *)ubuf, b->data + boff0, remain) == 0, 1)) {
+                return (ssize_t)remain;
+            }
+            if (copy_to_user(ubuf, b->data + boff0, remain) < 0) return -EFAULT;
+            return (ssize_t)remain;
+        }
+    }
 
     while (done < remain) {
         uint64_t pos  = (uint64_t)(off + (off_t)done);
         uint32_t lblk = (uint32_t)(pos >> 12);
         uint32_t boff = (uint32_t)(pos & 4095ULL);
+        size_t chunk0 = MIN(remain - done, (size_t)(4096U - boff));
+        if (__builtin_expect(uok && ed->bc_gen == cur_gen && lblk < ed->bc_cap, 1)) {
+            bcache_buf_t *b = ed->bc_ptrs[lblk];
+            if (__builtin_expect(b != NULL, 1)) {
+                if (__builtin_expect(arch_uaccess_copy((void *)(ubuf + done), b->data + boff, chunk0) == 0, 1)) {
+                    done += chunk0;
+                    continue;
+                }
+                bcache_buf_t *pinned = bcache_get(g_ext4.dev, b->block_no);
+                if (!pinned) return done > 0 ? (ssize_t)done : -EIO;
+                int crc = copy_to_user(ubuf + done, pinned->data + boff, chunk0);
+                bcache_put(pinned);
+                if (crc < 0) return done > 0 ? (ssize_t)done : -EFAULT;
+                ext4_bc_cache_put(ed, lblk, pinned);
+                cur_gen = g_bcache_evict_gen;
+                done += chunk0;
+                continue;
+            }
+        }
         uint32_t run_blks = 0;
         uint64_t pblk = ext4_bmap_read_cached(ed, lblk, &run_blks);
         if (pblk == 0) {
-            size_t chunk = MIN(remain - done, (size_t)(4096U - boff));
-            if (copy_to_user(ubuf + done, g_ext4_zero_page, chunk) < 0) {
+            if (copy_to_user(ubuf + done, g_ext4_zero_page, chunk0) < 0) {
                 return done > 0 ? (ssize_t)done : -EFAULT;
             }
-            done += chunk;
+            done += chunk0;
         } else {
             if (run_blks == 0) run_blks = 1;
             for (uint32_t r = 0; r < run_blks && done < remain; r++) {
                 size_t chunk = MIN(remain - done, (size_t)(4096U - boff));
                 bcache_buf_t *b = bcache_get(g_ext4.dev, pblk + r);
                 if (!b) return done > 0 ? (ssize_t)done : -EIO;
-                int crc = copy_to_user(ubuf + done, b->data + boff, chunk);
+                int crc = (uok && arch_uaccess_copy((void *)(ubuf + done), b->data + boff, chunk) == 0)
+                          ? 0
+                          : copy_to_user(ubuf + done, b->data + boff, chunk);
                 bcache_put(b);
                 if (crc < 0) return done > 0 ? (ssize_t)done : -EFAULT;
+                ext4_bc_cache_put(ed, lblk + r, b);
+                cur_gen = g_bcache_evict_gen;
                 done += chunk;
                 boff = 0;
             }
@@ -1236,16 +1317,49 @@ ssize_t ext4_read_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
 }
 
 ssize_t ext4_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
-    if (off < 0) return -EINVAL;
-    if (len == 0) return 0;
+    if (__builtin_expect(off < 0, 0)) return -EINVAL;
+    if (__builtin_expect(len == 0, 0)) return 0;
 
     ext4_vnode_data_t *ed = (ext4_vnode_data_t *)vn->fs_data;
     size_t done = 0;
+    bool uok = (ubuf >= PAGE_SIZE && ubuf < USER_VA_MAX && len <= USER_VA_MAX - ubuf);
+    uint64_t cur_gen = g_bcache_evict_gen;
+
+    /* Single-block direct bcache fast path (dominant for 1 KiB..4 KiB sequential/random writes) */
+    uint32_t lblk0 = (uint32_t)((uint64_t)off >> 12);
+    uint32_t boff0 = (uint32_t)((uint64_t)off & 4095ULL);
+    if (__builtin_expect(uok && boff0 + len <= 4096U &&
+                         ed->bc_gen == cur_gen && lblk0 < ed->bc_cap, 1)) {
+        bcache_buf_t *b = ed->bc_ptrs[lblk0];
+        if (__builtin_expect(b != NULL, 1)) {
+            if (__builtin_expect(arch_uaccess_copy(b->data + boff0, (const void *)ubuf, len) == 0, 1)) {
+                bcache_mark_dirty_fast(b);
+                if (off + (off_t)len > vn->size) vn->size = off + (off_t)len;
+                vn->mtime = vn->ctime = ext4_rt_sec_fast();
+                ed->dirty = true;
+                if (__builtin_expect(vn->ro_cached || vn->shared_map_pages != 0, 0)) {
+                    mm_invalidate_vnode_range(vn, off, len);
+                }
+                return (ssize_t)len;
+            }
+        }
+    }
 
     while (done < len) {
         uint64_t pos  = (uint64_t)(off + (off_t)done);
         uint32_t lblk = (uint32_t)(pos >> 12);
         uint32_t boff = (uint32_t)(pos & 4095ULL);
+        size_t chunk0 = MIN(len - done, (size_t)(4096U - boff));
+        if (__builtin_expect(uok && ed->bc_gen == cur_gen && lblk < ed->bc_cap, 1)) {
+            bcache_buf_t *b = ed->bc_ptrs[lblk];
+            if (__builtin_expect(b != NULL, 1)) {
+                if (__builtin_expect(arch_uaccess_copy(b->data + boff, (const void *)(ubuf + done), chunk0) == 0, 1)) {
+                    bcache_mark_dirty_fast(b);
+                    done += chunk0;
+                    continue;
+                }
+            }
+        }
         uint32_t run_blks = 0;
         uint64_t pblk = ext4_bmap_read_cached(ed, lblk, &run_blks);
         if (pblk != 0) {
@@ -1260,7 +1374,10 @@ ssize_t ext4_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
                     if (done > 0) goto finish_user_write;
                     return -EIO;
                 }
-                if (copy_from_user(b->data + boff, ubuf + done, chunk) < 0) {
+                int crc = (uok && arch_uaccess_copy(b->data + boff, (const void *)(ubuf + done), chunk) == 0)
+                          ? 0
+                          : copy_from_user(b->data + boff, ubuf + done, chunk);
+                if (crc < 0) {
                     if (full_blk && b->access_cnt == 1) {
                         b->dirty = false;
                         bcache_put(b);
@@ -1271,14 +1388,16 @@ ssize_t ext4_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
                     if (done > 0) goto finish_user_write;
                     return -EFAULT;
                 }
-                bcache_mark_dirty(b);
+                bcache_mark_dirty_fast(b);
                 bcache_put(b);
+                ext4_bc_cache_put(ed, lblk + r, b);
+                cur_gen = g_bcache_evict_gen;
                 done += chunk;
                 boff = 0;
             }
             continue;
         }
-        size_t chunk = MIN(len - done, (size_t)(4096U - boff));
+        size_t chunk = chunk0;
         bool full_blk = (boff == 0 && chunk == 4096U);
         bcache_buf_t *b = NULL;
         pblk = ext4_bmap_alloc_ex(ed, lblk, full_blk, &b);
@@ -1290,7 +1409,10 @@ ssize_t ext4_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
             if (done > 0) goto finish_user_write;
             return -EIO;
         }
-        if (copy_from_user(b->data + boff, ubuf + done, chunk) < 0) {
+        int crc = (uok && arch_uaccess_copy(b->data + boff, (const void *)(ubuf + done), chunk) == 0)
+                  ? 0
+                  : copy_from_user(b->data + boff, ubuf + done, chunk);
+        if (crc < 0) {
             if (full_blk) {
                 memset(b->data, 0, 4096U);
                 bcache_mark_dirty(b);
@@ -1299,8 +1421,10 @@ ssize_t ext4_write_user(vnode_t *vn, vaddr_t ubuf, size_t len, off_t off) {
             if (done > 0) goto finish_user_write;
             return -EFAULT;
         }
-        bcache_mark_dirty(b);
+        bcache_mark_dirty_fast(b);
         bcache_put(b);
+        ext4_bc_cache_put(ed, lblk, b);
+        cur_gen = g_bcache_evict_gen;
         done += chunk;
     }
 
@@ -1309,11 +1433,59 @@ finish_user_write:
         if (off + (off_t)done > vn->size) {
             vn->size = off + (off_t)done;
         }
-        vn->mtime = vn->ctime = clock_realtime_sec();
+        vn->mtime = vn->ctime = ext4_rt_sec_fast();
         ed->dirty = true;
-        mm_invalidate_vnode_range(vn, off, done);
+        if (__builtin_expect(vn->ro_cached || vn->shared_map_pages != 0, 0)) {
+            mm_invalidate_vnode_range(vn, off, done);
+        }
     }
     return (ssize_t)done;
+}
+
+ssize_t ext4_readv2_user(vnode_t *vn, vaddr_t u0, size_t l0, vaddr_t u1, size_t l1, off_t off) {
+    if (__builtin_expect(off < 0 || l0 + l1 < l0, 0)) return -1;
+    size_t total = l0 + l1;
+    if (__builtin_expect(total == 0 || off >= vn->size || total > (size_t)(vn->size - off), 0)) {
+        return -1;
+    }
+    uint32_t lblk0 = (uint32_t)((uint64_t)off >> 12);
+    uint32_t boff0 = (uint32_t)((uint64_t)off & 4095ULL);
+    if (__builtin_expect(boff0 + total > 4096U, 0)) return -1;
+    if (__builtin_expect(u0 < PAGE_SIZE || u0 >= USER_VA_MAX || l0 > USER_VA_MAX - u0 ||
+                         u1 < PAGE_SIZE || u1 >= USER_VA_MAX || l1 > USER_VA_MAX - u1, 0)) {
+        return -1;
+    }
+    ext4_vnode_data_t *ed = (ext4_vnode_data_t *)vn->fs_data;
+    if (__builtin_expect(ed->bc_gen != g_bcache_evict_gen || lblk0 >= ed->bc_cap, 0)) return -1;
+    bcache_buf_t *b = ed->bc_ptrs[lblk0];
+    if (__builtin_expect(!b, 0)) return -1;
+    if (__builtin_expect(arch_uaccess_copy((void *)u0, b->data + boff0, l0) != 0, 0)) return -1;
+    if (__builtin_expect(arch_uaccess_copy((void *)u1, b->data + boff0 + l0, l1) != 0, 0)) return -1;
+    return (ssize_t)total;
+}
+
+ssize_t ext4_writev2_user(vnode_t *vn, vaddr_t u0, size_t l0, vaddr_t u1, size_t l1, off_t off) {
+    if (__builtin_expect(off < 0 || l0 + l1 < l0, 0)) return -1;
+    size_t total = l0 + l1;
+    if (__builtin_expect(total == 0 || vn->ro_cached || vn->shared_map_pages != 0, 0)) return -1;
+    uint32_t lblk0 = (uint32_t)((uint64_t)off >> 12);
+    uint32_t boff0 = (uint32_t)((uint64_t)off & 4095ULL);
+    if (__builtin_expect(boff0 + total > 4096U, 0)) return -1;
+    if (__builtin_expect(u0 < PAGE_SIZE || u0 >= USER_VA_MAX || l0 > USER_VA_MAX - u0 ||
+                         u1 < PAGE_SIZE || u1 >= USER_VA_MAX || l1 > USER_VA_MAX - u1, 0)) {
+        return -1;
+    }
+    ext4_vnode_data_t *ed = (ext4_vnode_data_t *)vn->fs_data;
+    if (__builtin_expect(ed->bc_gen != g_bcache_evict_gen || lblk0 >= ed->bc_cap, 0)) return -1;
+    bcache_buf_t *b = ed->bc_ptrs[lblk0];
+    if (__builtin_expect(!b, 0)) return -1;
+    if (__builtin_expect(arch_uaccess_copy(b->data + boff0, (const void *)u0, l0) != 0, 0)) return -1;
+    if (__builtin_expect(arch_uaccess_copy(b->data + boff0 + l0, (const void *)u1, l1) != 0, 0)) return -1;
+    bcache_mark_dirty_fast(b);
+    if (off + (off_t)total > vn->size) vn->size = off + (off_t)total;
+    vn->mtime = vn->ctime = ext4_rt_sec_fast();
+    ed->dirty = true;
+    return (ssize_t)total;
 }
 
 static uint8_t ext4_ft_to_dt(uint8_t ft) {
@@ -1726,6 +1898,7 @@ static int ext4_vn_truncate(vnode_t *vn, off_t new_size) {
     ext4_vnode_data_t *ed = (ext4_vnode_data_t *)vn->fs_data;
     if (new_size < vn->size) {
         ed->ext_cache_len = 0;
+        ext4_bc_cache_invalidate(ed);
     }
     vn->size = new_size;
     if (new_size == 0 && S_ISREG(vn->mode)) {
@@ -1768,12 +1941,17 @@ static void ext4_vn_release(vnode_t *vn) {
     if (!vn) return;
     if (vn->fs_data) {
         sync_vnode_to_disk(vn);
+        ext4_vnode_data_t *ed = (ext4_vnode_data_t *)vn->fs_data;
+        if (ed->bc_ptrs) {
+            kfree(ed->bc_ptrs);
+            ed->bc_ptrs = NULL;
+        }
         kfree(vn->fs_data);
     }
     kfree(vn);
 }
 
-static const vnode_ops_t ext4_vnode_ops = {
+const vnode_ops_t g_ext4_vnode_ops = {
     .read     = ext4_vn_read,
     .write    = ext4_vn_write,
     .lookup   = ext4_vn_lookup,

@@ -24,6 +24,11 @@ typedef struct mem_region {
 static mem_region_t regions[2];
 static int num_regions = 0;
 
+/* Fast-path Region 0 descriptors for inline pmm_ref_inc_fast / pmm_ref_dec_fast */
+paddr_t   g_pmm_r0_base   = 0;
+paddr_t   g_pmm_r0_end    = 0;
+uint16_t *g_pmm_r0_refcnt = NULL;
+
 /* O(1) LIFO hot free-frame cache for clean non-exec frames (up to 64 MiB).
  * Cached frames keep their bitmap bit set and refcnt == 0 so multi-page
  * scans never collide and double-free is safely ignored. */
@@ -83,6 +88,15 @@ void pmm_init(paddr_t start0, paddr_t end0, paddr_t start1, paddr_t end1) {
     pmm_hot_top = 0;
     if (end0 > start0) init_one_region(&regions[num_regions], start0, end0);
     if (end1 > start1) init_one_region(&regions[num_regions], start1, end1);
+    if (num_regions > 0) {
+        g_pmm_r0_base   = regions[0].base;
+        g_pmm_r0_end    = regions[0].base + ((uint64_t)regions[0].num_pages << PAGE_SHIFT);
+        g_pmm_r0_refcnt = regions[0].refcnt;
+    } else {
+        g_pmm_r0_base   = 0;
+        g_pmm_r0_end    = 0;
+        g_pmm_r0_refcnt = NULL;
+    }
     kprintf("[pmm] Initialized %d region(s): %lu MiB (%lu free pages)\n",
             num_regions,
             (pmm_total_pages() * PAGE_SIZE) / (1024ULL * 1024ULL),
@@ -362,7 +376,7 @@ paddr_t pmm_alloc_pages(size_t count) {
 }
 
 void pmm_free_page(paddr_t pa) {
-    if (!pa) return;
+    if (!pa || (g_zero_page_pa && pa == g_zero_page_pa)) return;
     size_t idx = 0;
     mem_region_t *r = find_region(pa, &idx);
     if (!r) return;
@@ -405,6 +419,7 @@ void pmm_free_pages(paddr_t pa, size_t count) {
 }
 
 void pmm_ref_inc(paddr_t pa) {
+    if (g_zero_page_pa && pa == g_zero_page_pa) return;
     size_t idx = 0;
     mem_region_t *r = find_region(pa, &idx);
     if (!r) return;
@@ -412,6 +427,7 @@ void pmm_ref_inc(paddr_t pa) {
 }
 
 uint32_t pmm_ref_dec(paddr_t pa) {
+    if (g_zero_page_pa && pa == g_zero_page_pa) return 2;
     size_t idx = 0;
     mem_region_t *r = find_region(pa, &idx);
     if (!r) return 0;

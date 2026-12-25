@@ -33,7 +33,7 @@ typedef struct vfs_mount {
 static vfs_mount_t mounts[MAX_MOUNTS];
 static int g_next_mount_id = 1;
 static int g_max_mount_idx = -1;
-static uint32_t g_mount_gen = 1;
+uint32_t g_mount_gen = 1;
 
 /* Direct-mapped weak-pointer positive dcache for canonical EXT4/tmpfs paths */
 #define VFS_DCACHE_SIZE     256
@@ -52,11 +52,34 @@ vfs_last_entry_t          g_last_dir;
 static vfs_last_entry_t   g_last_path;
 uint32_t                  g_dcache_gen = 1;
 
+_Static_assert(offsetof(vfs_last_entry_t, fast_dir_tn)     == 152, "vfs_last_entry_t.fast_dir_tn");
+_Static_assert(offsetof(vfs_last_entry_t, prefix_w0)       == 160, "vfs_last_entry_t.prefix_w0");
+_Static_assert(offsetof(vfs_last_entry_t, prefix_tail)     == 168, "vfs_last_entry_t.prefix_tail");
+_Static_assert(offsetof(vfs_last_entry_t, prefix_mask)     == 176, "vfs_last_entry_t.prefix_mask");
+_Static_assert(offsetof(vfs_last_entry_t, prefix_len)      == 184, "vfs_last_entry_t.prefix_len");
+_Static_assert(offsetof(vfs_last_entry_t, prefix_tail_off) == 186, "vfs_last_entry_t.prefix_tail_off");
+_Static_assert(offsetof(file_t, pipe)                      == 32,  "file_t.pipe");
+_Static_assert(offsetof(file_t, pipe_is_write)             == 40,  "file_t.pipe_is_write");
+_Static_assert(offsetof(pipe_buf_t, data)                  == 0,   "pipe_buf_t.data");
+_Static_assert(offsetof(pipe_buf_t, cap)                   == 8,   "pipe_buf_t.cap");
+_Static_assert(offsetof(pipe_buf_t, head)                  == 16,  "pipe_buf_t.head");
+_Static_assert(offsetof(pipe_buf_t, tail)                  == 24,  "pipe_buf_t.tail");
+_Static_assert(offsetof(pipe_buf_t, count)                 == 32,  "pipe_buf_t.count");
+_Static_assert(offsetof(pipe_buf_t, readers)               == 40,  "pipe_buf_t.readers");
+_Static_assert(offsetof(pipe_buf_t, writers)               == 44,  "pipe_buf_t.writers");
+_Static_assert(offsetof(pipe_buf_t, zc_cnt)                == 48,  "pipe_buf_t.zc_cnt");
+_Static_assert(offsetof(pipe_buf_t, fast_waiter)           == 56,  "pipe_buf_t.fast_waiter");
+
+void vfs_fast_dir_invalidate(void) {
+    g_last_dir.fast_dir_tn = NULL;
+}
+
 void vfs_dcache_invalidate(void) {
+    g_last_dir.is_tmpfs_rw = false;
+    g_last_dir.fast_dir_tn = NULL;
     if (++g_dcache_gen == 0) {
         memset(g_dcache, 0, sizeof(g_dcache));
         g_last_dir.gen = 0;
-        g_last_dir.is_tmpfs_rw = false;
         g_last_path.gen = 0;
         g_dcache_gen = 1;
     }
@@ -73,16 +96,40 @@ static inline uint32_t vfs_dcache_hash(const char *s, size_t len) {
 }
 
 static inline void vfs_last_dir_set(const char *path, size_t len, vnode_t *vn, uint64_t mflags) {
+    if (__builtin_expect(len >= VFS_DCACHE_PATH_MAX - 1, 0)) return;
+    bool is_tmp_rw = (len > 1 && S_ISDIR(vn->mode) && vnode_is_tmpfs(vn) && !(mflags & MS_RDONLY));
     g_last_dir.gen         = g_dcache_gen;
     g_last_dir.path_len    = (uint16_t)len;
-    g_last_dir.is_tmpfs_rw = (len > 1 && S_ISDIR(vn->mode) && vnode_is_tmpfs(vn) && !(mflags & MS_RDONLY));
+    g_last_dir.is_tmpfs_rw = is_tmp_rw;
     g_last_dir.mflags      = mflags;
     g_last_dir.vn          = vn;
     memcpy(g_last_dir.path, path, len);
+    g_last_dir.path[len]   = '/';
+    uint16_t plen = (uint16_t)(len + 1);
+    uint64_t pw0 = 0;
+    if (plen < 8) {
+        memcpy(&pw0, g_last_dir.path, plen);
+        g_last_dir.prefix_w0       = pw0;
+        g_last_dir.prefix_tail     = 0;
+        g_last_dir.prefix_mask     = (1ULL << (plen * 8)) - 1ULL;
+        g_last_dir.prefix_tail_off = 0;
+    } else {
+        memcpy(&pw0, g_last_dir.path, 8);
+        uint64_t ptail = 0;
+        memcpy(&ptail, g_last_dir.path + (plen - 8), 8);
+        g_last_dir.prefix_w0       = pw0;
+        g_last_dir.prefix_tail     = ptail;
+        g_last_dir.prefix_mask     = ~0ULL;
+        g_last_dir.prefix_tail_off = (uint16_t)(plen - 8);
+    }
+    g_last_dir.prefix_len = plen;
+    g_last_dir.fast_dir_tn = (is_tmp_rw && (vn->fs_flags & 0x30U) == 0 &&
+                              g_inotify_active == 0 && g_xattr_count == 0)
+                             ? vn->fs_data : NULL;
 }
 
 void vfs_dcache_put_dir(const char *path, size_t len, vnode_t *vn, uint64_t mflags) {
-    if (!path || len <= 1 || len >= VFS_DCACHE_PATH_MAX || !vn || !S_ISDIR(vn->mode)) return;
+    if (!path || len <= 1 || len >= VFS_DCACHE_PATH_MAX - 1 || !vn || !S_ISDIR(vn->mode)) return;
     uint32_t dhash = vfs_dcache_hash(path, len);
     vfs_dcache_entry_t *de = &g_dcache[dhash & (VFS_DCACHE_SIZE - 1)];
     de->gen      = g_dcache_gen;
@@ -91,6 +138,7 @@ void vfs_dcache_put_dir(const char *path, size_t len, vnode_t *vn, uint64_t mfla
     de->mflags   = mflags;
     de->vn       = vn;
     vn->in_dcache = true;
+    vn->unlink_dirty = 1;
     memcpy(de->path, path, len);
     de->path[len] = '\0';
     vfs_last_dir_set(path, len, vn, mflags);
@@ -838,6 +886,7 @@ static __attribute__((noinline)) int vfs_lookup_path_slow(const char *cwd, const
             de->mflags   = mnt->flags;
             de->vn       = cur;
             cur->in_dcache = true;
+            cur->unlink_dirty = 1;
             memcpy(de->path, norm, nlen + 1);
             g_last_path.gen      = g_dcache_gen;
             g_last_path.path_len = (uint16_t)nlen;
@@ -1086,19 +1135,15 @@ int vfs_lookup_parent_fast(proc_t *p, const char *path, size_t plen,
         size_t llen = plen - ld_len - 1;
         if (__builtin_expect(llen <= MAX_NAME &&
                              !(leaf[0] == '.' && (llen == 1 || (llen == 2 && leaf[1] == '.'))), 1)) {
-            uint32_t lh = 2166136261U;
             bool clean = true;
             for (size_t j = 0; j < llen; j++) {
-                uint8_t c = (uint8_t)leaf[j];
-                if (__builtin_expect(c == '/', 0)) { clean = false; break; }
-                lh ^= c;
-                lh *= 16777619U;
+                if (__builtin_expect(leaf[j] == '/', 0)) { clean = false; break; }
             }
             if (__builtin_expect(clean, 1)) {
                 *out_dir = g_last_dir.vn;
                 *out_leaf = leaf;
                 *out_leaf_len = llen;
-                *out_leaf_hash = lh;
+                *out_leaf_hash = tmpfs_hash_bytes(leaf, llen);
                 if (out_mflags) *out_mflags = g_last_dir.mflags;
                 return 0;
             }
@@ -1108,7 +1153,6 @@ int vfs_lookup_parent_fast(proc_t *p, const char *path, size_t plen,
     if (plen >= VFS_DCACHE_PATH_MAX) return -1;
     uint32_t h = 2166136261U;
     uint32_t dir_hash = 0;
-    uint32_t lh = 2166136261U;
     size_t last_slash = 0;
     for (size_t i = 0; i < plen; i++) {
         char c = path[i];
@@ -1123,10 +1167,6 @@ int vfs_lookup_parent_fast(proc_t *p, const char *path, size_t plen,
                 last_slash = i;
                 dir_hash = h;
             }
-            lh = 2166136261U;
-        } else {
-            lh ^= (uint8_t)c;
-            lh *= 16777619U;
         }
         h ^= (uint8_t)c;
         h *= 16777619U;
@@ -1139,11 +1179,12 @@ int vfs_lookup_parent_fast(proc_t *p, const char *path, size_t plen,
     if (__builtin_expect(de->gen == g_dcache_gen && de->hash == dir_hash &&
                          de->path_len == (uint16_t)last_slash &&
                          memcmp(de->path, path, last_slash) == 0, 1)) {
+        const char *leaf = path + last_slash + 1;
         vfs_last_dir_set(path, last_slash, de->vn, de->mflags);
         *out_dir = de->vn;
-        *out_leaf = path + last_slash + 1;
+        *out_leaf = leaf;
         *out_leaf_len = leaf_len;
-        *out_leaf_hash = lh;
+        *out_leaf_hash = tmpfs_hash_bytes(leaf, leaf_len);
         if (out_mflags) *out_mflags = de->mflags;
         return 0;
     }
@@ -1163,10 +1204,8 @@ int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, size_t plen,
     if (plen >= VFS_DCACHE_PATH_MAX) return -1;
 
     size_t last_slash = 0;
-    uint32_t lh = 2166136261U;
     for (size_t i = 0; i < plen; i++) {
-        char c = path[i];
-        if (c == '/') {
+        if (path[i] == '/') {
             char nx = path[i + 1];
             if (nx == '\0' || nx == '/') return -1;
             if (nx == '.' && (path[i + 2] == '\0' || path[i + 2] == '/' ||
@@ -1174,10 +1213,6 @@ int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, size_t plen,
                 return -1;
             }
             last_slash = i;
-            lh = 2166136261U;
-        } else {
-            lh ^= (uint8_t)c;
-            lh *= 16777619U;
         }
     }
 
@@ -1194,7 +1229,7 @@ int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, size_t plen,
         }
         *out_leaf = path;
         *out_leaf_len = plen;
-        *out_leaf_hash = lh;
+        *out_leaf_hash = tmpfs_hash_bytes(path, plen);
         return 0;
     }
 
@@ -1226,13 +1261,14 @@ int vfs_lookup_parent_fast_rel(proc_t *p, const char *path, size_t plen,
     if (__builtin_expect(de->gen == g_dcache_gen && de->hash == dir_hash &&
                          de->path_len == (uint16_t)dlen &&
                          memcmp(de->path, dir_buf, dlen) == 0, 1)) {
+        const char *leaf = path + last_slash + 1;
         if (S_ISDIR(de->vn->mode)) {
             vfs_last_dir_set(dir_buf, dlen, de->vn, de->mflags);
         }
         *out_dir = de->vn;
-        *out_leaf = path + last_slash + 1;
+        *out_leaf = leaf;
         *out_leaf_len = leaf_len;
-        *out_leaf_hash = lh;
+        *out_leaf_hash = tmpfs_hash_bytes(leaf, leaf_len);
         if (out_mflags) *out_mflags = de->mflags;
         return 0;
     }
@@ -1269,31 +1305,27 @@ int vfs_get_cwd_dir(proc_t *p, vnode_t **out_dir, uint64_t *out_mflags) {
 
 /* ==================== Pipes ==================== */
 
-#define PIPE_BUF_CAP 65536
-#define PIPE_ZC_MAX_PAGES 256U
+static inline void pipe_wake_one(pipe_buf_t *p) {
+    if (__builtin_expect(p->fast_waiter != NULL, 1)) {
+        sched_wake_pipe_fast(p);
+        if (__builtin_expect(g_sched_hot.sm_multi_wait != 0, 0)) sched_wake_one(p);
+        return;
+    }
+    if (__builtin_expect(sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0, 0)) {
+        sched_wake_one(p);
+    }
+}
 
-struct pipe_buf {
-    uint8_t *data;
-    size_t   cap;
-    size_t   head;
-    size_t   tail;
-    size_t   count;
-    uint32_t readers;
-    uint32_t writers;
-    /* CoW page-loan zero-copy queue (always ordered strictly before data[]) */
-    paddr_t *zc_pages;
-    uint32_t zc_cap;
-    uint32_t zc_head;
-    uint32_t zc_tail;
-    uint32_t zc_cnt;
-    uint32_t zc_head_off;
-    uint8_t  zc_dirty_streak;
-    bool     zc_disabled;
-};
+static inline void pipe_wake_all(pipe_buf_t *p) {
+    if (__builtin_expect(p->fast_waiter != NULL, 0)) {
+        sched_wake_pipe_fast(p);
+    }
+    sched_wake(p);
+}
 
 static inline size_t pipe_zc_bytes(const pipe_buf_t *p) {
     if (!p || p->zc_cnt == 0) return 0;
-    return ((size_t)p->zc_cnt << PAGE_SHIFT) - p->zc_head_off;
+    return (size_t)p->zc_bytes;
 }
 
 static inline size_t pipe_total_bytes(const pipe_buf_t *p) {
@@ -1303,11 +1335,11 @@ static inline size_t pipe_total_bytes(const pipe_buf_t *p) {
 static void pipe_zc_release_all(pipe_buf_t *p) {
     if (!p || !p->zc_pages) return;
     while (p->zc_cnt > 0) {
-        pmm_ref_dec(p->zc_pages[p->zc_head]);
+        pmm_ref_dec_fast(p->zc_pages[p->zc_head]);
         p->zc_head = (p->zc_head + 1) & (p->zc_cap - 1);
         p->zc_cnt--;
     }
-    p->zc_head = p->zc_tail = p->zc_head_off = 0;
+    p->zc_head = p->zc_tail = p->zc_head_off = p->zc_bytes = 0;
     kfree(p->zc_pages);
     p->zc_pages = NULL;
     p->zc_cap = 0;
@@ -1317,20 +1349,80 @@ static ssize_t pipe_zc_read_copy(pipe_buf_t *p, bool to_user, uint64_t dst_ptr, 
     if (to_user && (dst_ptr < PAGE_SIZE || dst_ptr >= USER_VA_MAX || len > USER_VA_MAX - dst_ptr)) {
         return -EFAULT;
     }
+    size_t todo = MIN(len, (size_t)p->zc_bytes);
+    if (todo == 0) return 0;
+
+    if (to_user && !peek) {
+        if (arch_uaccess_copy_pages_to_user((void *)dst_ptr, p->zc_pages,
+                                            p->zc_head, p->zc_cap - 1,
+                                            p->zc_head_off, todo) == 0) {
+            size_t total_off = (size_t)p->zc_head_off + todo;
+            uint32_t full_pg = (uint32_t)(total_off >> PAGE_SHIFT);
+            uint32_t new_off = (uint32_t)(total_off & (PAGE_SIZE - 1));
+            uint32_t idx = p->zc_head;
+            uint32_t rem_pg = p->zc_cnt;
+            uint32_t mask = p->zc_cap - 1;
+            for (uint32_t k = 0; k < full_pg && rem_pg > 0; k++) {
+                pmm_ref_dec_fast(p->zc_pages[idx]);
+                idx = (idx + 1) & mask;
+                rem_pg--;
+            }
+            p->zc_bytes -= (uint32_t)todo;
+            if (p->zc_bytes == 0) {
+                while (rem_pg > 0) {
+                    pmm_ref_dec_fast(p->zc_pages[idx]);
+                    idx = (idx + 1) & mask;
+                    rem_pg--;
+                }
+                p->zc_head = p->zc_tail = p->zc_cnt = p->zc_head_off = 0;
+            } else {
+                p->zc_head = idx;
+                p->zc_cnt = rem_pg;
+                p->zc_head_off = new_off;
+            }
+            return (ssize_t)todo;
+        }
+    }
+
     size_t done = 0;
     uint32_t idx = p->zc_head;
     uint32_t rem_pg = p->zc_cnt;
     uint32_t off = p->zc_head_off;
-    while (done < len && rem_pg > 0) {
+    uint32_t mask = p->zc_cap - 1;
+    while (done < todo && rem_pg > 0) {
         paddr_t pa = p->zc_pages[idx];
-        size_t chunk = MIN(len - done, PAGE_SIZE - off);
+        size_t chunk = MIN(todo - done, PAGE_SIZE - off);
+        if (off + chunk == PAGE_SIZE) {
+            /* Coalesce consecutive physically contiguous pages into one uaccess copy */
+            paddr_t next_pa = pa + PAGE_SIZE;
+            uint32_t run_pg = 1;
+            while (done + chunk < todo && run_pg < rem_pg) {
+                uint32_t nidx = (idx + run_pg) & mask;
+                if (p->zc_pages[nidx] != next_pa) break;
+                size_t add = MIN(todo - done - chunk, PAGE_SIZE);
+                chunk += add;
+                run_pg++;
+                next_pa += PAGE_SIZE;
+                if (add < PAGE_SIZE) break;
+            }
+        }
         const uint8_t *src = (const uint8_t *)pa_to_va(pa) + off;
         if (to_user) {
             if (arch_uaccess_copy((void *)(dst_ptr + done), src, chunk) < 0) {
                 if (!peek && done > 0) {
-                    p->zc_head = idx;
-                    p->zc_cnt = rem_pg;
-                    p->zc_head_off = off;
+                    p->zc_bytes -= (uint32_t)done;
+                    if (p->zc_bytes == 0) {
+                        while (rem_pg > 0) {
+                            pmm_ref_dec_fast(p->zc_pages[idx]);
+                            idx = (idx + 1) & mask;
+                            rem_pg--;
+                        }
+                        p->zc_head = p->zc_tail = p->zc_cnt = p->zc_head_off = 0;
+                    } else {
+                        p->zc_head = idx;
+                        p->zc_cnt = rem_pg;
+                        p->zc_head_off = off;
+                    }
                 }
                 return done > 0 ? (ssize_t)done : -EFAULT;
             }
@@ -1338,20 +1430,28 @@ static ssize_t pipe_zc_read_copy(pipe_buf_t *p, bool to_user, uint64_t dst_ptr, 
             memcpy((uint8_t *)(uintptr_t)dst_ptr + done, src, chunk);
         }
         done += chunk;
-        off += (uint32_t)chunk;
-        if (off >= PAGE_SIZE) {
-            if (!peek) pmm_ref_dec(pa);
-            idx = (idx + 1) & (p->zc_cap - 1);
+        size_t total_off = (size_t)off + chunk;
+        uint32_t full_pg = (uint32_t)(total_off >> PAGE_SHIFT);
+        off = (uint32_t)(total_off & (PAGE_SIZE - 1));
+        for (uint32_t k = 0; k < full_pg && rem_pg > 0; k++) {
+            if (!peek) pmm_ref_dec_fast(p->zc_pages[idx]);
+            idx = (idx + 1) & mask;
             rem_pg--;
-            off = 0;
         }
     }
     if (!peek) {
-        p->zc_head = idx;
-        p->zc_cnt = rem_pg;
-        p->zc_head_off = off;
-        if (p->zc_cnt == 0) {
-            p->zc_head = p->zc_tail = p->zc_head_off = 0;
+        p->zc_bytes -= (uint32_t)done;
+        if (p->zc_bytes == 0) {
+            while (rem_pg > 0) {
+                pmm_ref_dec_fast(p->zc_pages[idx]);
+                idx = (idx + 1) & mask;
+                rem_pg--;
+            }
+            p->zc_head = p->zc_tail = p->zc_cnt = p->zc_head_off = 0;
+        } else {
+            p->zc_head = idx;
+            p->zc_cnt = rem_pg;
+            p->zc_head_off = off;
         }
     }
     return (ssize_t)done;
@@ -1442,7 +1542,7 @@ int pipe_set_cap(pipe_buf_t *p, size_t req_cap) {
     p->head = 0;
     p->count = pos;
     p->tail = pos & (cap - 1);
-    sched_wake(p);
+    pipe_wake_all(p);
     return (int)cap;
 }
 
@@ -1495,7 +1595,7 @@ static ssize_t pipe_read(file_t *f, void *buf, size_t len) {
         }
         total += n;
     }
-    sched_wake(p);
+    pipe_wake_all(p);
     return (ssize_t)total;
 }
 
@@ -1514,20 +1614,34 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
     size_t total = 0;
     if (p->zc_cnt > 0) {
         proc_t *cur = proc_current();
-        if (cur && cur->mm && p->zc_head_off == 0 &&
-            (ubuf & (PAGE_SIZE - 1)) == 0 && len >= PAGE_SIZE) {
-            while (p->zc_cnt > 0 && (len - total) >= PAGE_SIZE) {
-                uint32_t want_pg = (uint32_t)((len - total) >> PAGE_SHIFT);
-                uint32_t avail_pg = MIN(want_pg, p->zc_cnt);
-                uint32_t contig = MIN(avail_pg, p->zc_cap - p->zc_head);
-                if (mm_adopt_pages(cur->mm, ubuf + total, contig, &p->zc_pages[p->zc_head]) != 0) {
-                    break;
+        if (cur && cur->mm) {
+            /* If reader & writer share the same non-zero sub-page offset (e.g. malloc +0x10),
+             * copy only the head partial page so the middle full pages can be adopted zero-copy. */
+            if (p->zc_head_off != 0 && (ubuf & (PAGE_SIZE - 1)) == p->zc_head_off) {
+                size_t head_rem = PAGE_SIZE - p->zc_head_off;
+                if (len >= head_rem + PAGE_SIZE && p->zc_bytes >= head_rem + PAGE_SIZE) {
+                    ssize_t hz = pipe_zc_read_copy(p, true, ubuf, head_rem, false);
+                    if (hz < 0) return hz;
+                    total += (size_t)hz;
                 }
-                p->zc_head = (p->zc_head + contig) & (p->zc_cap - 1);
-                p->zc_cnt -= contig;
-                total += (size_t)contig << PAGE_SHIFT;
-                if (p->zc_cnt == 0) {
-                    p->zc_head = p->zc_tail = p->zc_head_off = 0;
+            }
+            if (p->zc_cnt > 0 && p->zc_head_off == 0 && p->zc_bytes >= PAGE_SIZE &&
+                ((ubuf + total) & (PAGE_SIZE - 1)) == 0 && (len - total) >= PAGE_SIZE) {
+                while (p->zc_bytes >= PAGE_SIZE && (len - total) >= PAGE_SIZE) {
+                    uint32_t want_pg = (uint32_t)((len - total) >> PAGE_SHIFT);
+                    uint32_t full_pg = p->zc_bytes >> PAGE_SHIFT;
+                    uint32_t avail_pg = MIN(want_pg, full_pg);
+                    uint32_t contig = MIN(avail_pg, p->zc_cap - p->zc_head);
+                    if (mm_adopt_pages(cur->mm, ubuf + total, contig, &p->zc_pages[p->zc_head]) != 0) {
+                        break;
+                    }
+                    p->zc_head = (p->zc_head + contig) & (p->zc_cap - 1);
+                    p->zc_cnt -= contig;
+                    p->zc_bytes -= (contig << PAGE_SHIFT);
+                    total += (size_t)contig << PAGE_SHIFT;
+                    if (p->zc_cnt == 0) {
+                        p->zc_head = p->zc_tail = p->zc_head_off = p->zc_bytes = 0;
+                    }
                 }
             }
         }
@@ -1570,63 +1684,135 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
 ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
     pipe_buf_t *p = f->pipe;
     if (__builtin_expect(!p || f->pipe_is_write, 0)) return -EBADF;
-    if (ubuf < PAGE_SIZE || len > USER_VA_MAX - ubuf) return -EFAULT;
+    if (__builtin_expect(ubuf < PAGE_SIZE || len > USER_VA_MAX - ubuf, 0)) return -EFAULT;
 
     if (p->count == 0 && p->zc_cnt == 0) {
-        if (p->writers == 0) return 0;
-        if (f->flags & O_NONBLOCK) return -EAGAIN;
-        bool was_fpu_owner = arch_fpu_is_owner(cur);
+        if (__builtin_expect(p->writers == 0, 0)) return 0;
+        if (__builtin_expect((f->flags & O_NONBLOCK) != 0, 0)) return -EAGAIN;
+        bool was_fpu_owner = (g_fpu_owner == cur);
         while (p->count == 0 && p->zc_cnt == 0) {
             if (p->writers == 0) {
-                if (__builtin_expect(was_fpu_owner && !arch_fpu_is_owner(cur), 0)) {
+                if (__builtin_expect(was_fpu_owner && g_fpu_owner != cur, 0)) {
                     return FAST_SYSCALL_FALLBACK;
                 }
                 return 0;
             }
             cur->tf = NULL; /* fast C path has no trapframe_t on stack */
-            sched_sleep(p, 0);
+            sched_sleep_pipe_fast(cur, p);
             if (__builtin_expect(cur->sig_pending != 0 || cur->tracer_pid != 0 ||
                                  cur->has_saved_sigmask || cur->syscall_restart ||
                                  cur->need_resched || g_rt_timer_earliest_ns != 0 ||
-                                 (was_fpu_owner && !arch_fpu_is_owner(cur)), 0)) {
+                                 (was_fpu_owner && g_fpu_owner != cur), 0)) {
                 return FAST_SYSCALL_FALLBACK;
             }
         }
     }
 
     if (__builtin_expect(p->zc_cnt > 0, 0)) {
-        if (p->zc_head_off != 0 || (ubuf & (PAGE_SIZE - 1)) != 0 || len < PAGE_SIZE) {
-            ssize_t zc = pipe_zc_read_copy(p, true, ubuf, len, false);
-            if (zc < 0) return zc;
-            size_t total = (size_t)zc;
-            if (total < len && p->zc_cnt == 0 && p->count > 0) {
-                size_t n = MIN(len - total, p->count);
-                size_t first = MIN(n, p->cap - p->head);
-                if (arch_uaccess_copy((void *)(ubuf + total), p->data + p->head, first) < 0) {
-                    sched_wake_one(p);
-                    return (ssize_t)total;
+        size_t total = 0;
+        if (cur->mm) {
+            if (p->zc_head_off != 0 && (ubuf & (PAGE_SIZE - 1)) == p->zc_head_off) {
+                size_t head_rem = PAGE_SIZE - p->zc_head_off;
+                if (len >= head_rem + PAGE_SIZE && p->zc_bytes >= head_rem + PAGE_SIZE) {
+                    ssize_t hz = pipe_zc_read_copy(p, true, ubuf, head_rem, false);
+                    if (hz < 0) return hz;
+                    total += (size_t)hz;
                 }
-                if (n > first &&
-                    arch_uaccess_copy((void *)(ubuf + total + first), p->data, n - first) < 0) {
-                    sched_wake_one(p);
-                    return (ssize_t)total;
-                }
-                p->count -= n;
-                if (p->count == 0) {
-                    p->head = 0;
-                    p->tail = 0;
-                } else {
-                    p->head = (p->head + n) & (p->cap - 1);
-                }
-                total += n;
             }
-            sched_wake_one(p);
-            return (ssize_t)total;
+            if (p->zc_cnt > 0 && p->zc_head_off == 0 && p->zc_bytes >= PAGE_SIZE &&
+                ((ubuf + total) & (PAGE_SIZE - 1)) == 0 && (len - total) >= PAGE_SIZE) {
+                while (p->zc_bytes >= PAGE_SIZE && (len - total) >= PAGE_SIZE) {
+                    uint32_t want_pg = (uint32_t)((len - total) >> PAGE_SHIFT);
+                    uint32_t full_pg = p->zc_bytes >> PAGE_SHIFT;
+                    uint32_t avail_pg = MIN(want_pg, full_pg);
+                    uint32_t contig = MIN(avail_pg, p->zc_cap - p->zc_head);
+                    if (mm_adopt_pages(cur->mm, ubuf + total, contig, &p->zc_pages[p->zc_head]) != 0) {
+                        break;
+                    }
+                    p->zc_head = (p->zc_head + contig) & (p->zc_cap - 1);
+                    p->zc_cnt -= contig;
+                    p->zc_bytes -= (contig << PAGE_SHIFT);
+                    total += (size_t)contig << PAGE_SHIFT;
+                    if (p->zc_cnt == 0) {
+                        p->zc_head = p->zc_tail = p->zc_head_off = p->zc_bytes = 0;
+                    }
+                }
+            }
         }
-        return FAST_SYSCALL_FALLBACK;
+        if (total < len && p->zc_cnt > 0) {
+            ssize_t zc = pipe_zc_read_copy(p, true, ubuf + total, len - total, false);
+            if (zc < 0) {
+                if (total > 0) {
+                    if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+                    return (ssize_t)total;
+                }
+                return zc;
+            }
+            total += (size_t)zc;
+        }
+        if (total < len && p->zc_cnt == 0 && p->count > 0) {
+            size_t n = MIN(len - total, p->count);
+            size_t first = MIN(n, p->cap - p->head);
+            if (arch_uaccess_copy((void *)(ubuf + total), p->data + p->head, first) < 0) {
+                if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+                return (ssize_t)total;
+            }
+            if (n > first &&
+                arch_uaccess_copy((void *)(ubuf + total + first), p->data, n - first) < 0) {
+                if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+                return (ssize_t)total;
+            }
+            p->count -= n;
+            if (p->count == 0) {
+                p->head = 0;
+                p->tail = 0;
+            } else {
+                p->head = (p->head + n) & (p->cap - 1);
+            }
+            total += n;
+        }
+        if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+        return (ssize_t)total;
     }
 
-    size_t n = MIN(len, p->count);
+    size_t old_cnt = p->count;
+    if (len == 1) {
+        if (__builtin_expect(arch_uaccess_write_u8((void *)ubuf, p->data[p->head]) < 0, 0)) {
+            return -EFAULT;
+        }
+        if (--p->count == 0) {
+            p->head = 0;
+            p->tail = 0;
+        } else {
+            p->head = (p->head + 1) & (p->cap - 1);
+        }
+        if (__builtin_expect((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
+                             (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0), 0)) {
+            sched_wake_one(p);
+        }
+        return 1;
+    }
+    if (len == 4 && old_cnt >= 4 && (ubuf & 3ULL) == 0 && p->cap - p->head >= 4) {
+        uint32_t v;
+        memcpy(&v, p->data + p->head, 4);
+        if (__builtin_expect(arch_uaccess_write_u32((void *)ubuf, v) < 0, 0)) {
+            return -EFAULT;
+        }
+        p->count -= 4;
+        if (p->count == 0) {
+            p->head = 0;
+            p->tail = 0;
+        } else {
+            p->head = (p->head + 4) & (p->cap - 1);
+        }
+        if (__builtin_expect((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
+                             (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0), 0)) {
+            sched_wake_one(p);
+        }
+        return 4;
+    }
+
+    size_t n = MIN(len, old_cnt);
     size_t first = MIN(n, p->cap - p->head);
     if (__builtin_expect(arch_uaccess_copy((void *)ubuf, p->data + p->head, first) < 0, 0)) {
         return -EFAULT;
@@ -1643,7 +1829,10 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
     } else {
         p->head = (p->head + n) & (p->cap - 1);
     }
-    sched_wake_one(p);
+    if (__builtin_expect((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
+                         (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0), 0)) {
+        sched_wake_one(p);
+    }
     return (ssize_t)n;
 }
 
@@ -1714,7 +1903,7 @@ static ssize_t pipe_write(file_t *f, const void *buf, size_t len) {
         p->tail = (p->tail + chunk) & (p->cap - 1);
         p->count += chunk;
         written += chunk;
-        sched_wake(p);
+        pipe_wake_all(p);
     }
     return (ssize_t)written;
 }
@@ -1746,34 +1935,66 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
         }
         size_t space = p->cap - tot;
         size_t rem = len - written;
-        /* CoW page-loan zero-copy path for page-aligned bulk writes when ring tail is empty */
-        if (!p->zc_disabled && p->count == 0 &&
-            ((ubuf + written) & (PAGE_SIZE - 1)) == 0 &&
-            rem >= 2 * PAGE_SIZE && space >= 2 * PAGE_SIZE) {
+        /* CoW page-loan zero-copy path for bulk writes (aligned or unaligned when queue empty) */
+        vaddr_t ucur = ubuf + written;
+        bool can_loan = (!p->zc_disabled && p->count == 0 &&
+                         rem >= 2 * PAGE_SIZE && space >= 2 * PAGE_SIZE &&
+                         (p->zc_cnt == 0 ||
+                          (((p->zc_head_off + p->zc_bytes) & (PAGE_SIZE - 1)) == 0 &&
+                           (ucur & (PAGE_SIZE - 1)) == 0)));
+        if (can_loan) {
             if (!p->zc_pages) {
                 p->zc_pages = (paddr_t *)kmalloc(PIPE_ZC_MAX_PAGES * sizeof(paddr_t));
                 if (p->zc_pages) p->zc_cap = PIPE_ZC_MAX_PAGES;
             }
             if (p->zc_pages && p->zc_cnt < p->zc_cap) {
-                uint32_t max_pg = (uint32_t)(MIN(rem, space) >> PAGE_SHIFT);
+                size_t chunk = MIN(rem, space);
+                uint32_t head_off = (uint32_t)(ucur & (PAGE_SIZE - 1));
+                vaddr_t first_va = PAGE_ALIGN_DOWN(ucur);
+                uint32_t want_pg = (uint32_t)((head_off + chunk + PAGE_SIZE - 1) >> PAGE_SHIFT);
                 uint32_t free_pg = p->zc_cap - p->zc_cnt;
-                uint32_t want_pg = MIN(max_pg, free_pg);
-                uint32_t contig = MIN(want_pg, p->zc_cap - p->zc_tail);
-                if (contig > 0) {
+                if (want_pg > free_pg) {
+                    want_pg = free_pg;
+                    chunk = ((size_t)want_pg << PAGE_SHIFT) - head_off;
+                    if (chunk > rem) chunk = rem;
+                    if (chunk > space) chunk = space;
+                }
+                if (want_pg > 0 && chunk >= 2 * PAGE_SIZE) {
+                    uint32_t first_pg = MIN(want_pg, p->zc_cap - p->zc_tail);
                     bool src_mod = false;
-                    size_t loaned = mm_loan_pages(cur->mm, ubuf + written, contig,
+                    size_t loaned = mm_loan_pages(cur->mm, first_va, first_pg,
                                                   &p->zc_pages[p->zc_tail], &src_mod);
-                    if (loaned == contig) {
-                        if (src_mod) {
-                            if (++p->zc_dirty_streak >= 4) p->zc_disabled = true;
-                        } else {
-                            p->zc_dirty_streak = 0;
+                    if (loaned == first_pg) {
+                        uint32_t rem_pg = want_pg - first_pg;
+                        bool ok = true;
+                        if (rem_pg > 0) {
+                            bool src_mod2 = false;
+                            size_t loaned2 = mm_loan_pages(cur->mm,
+                                                           first_va + ((size_t)first_pg << PAGE_SHIFT),
+                                                           rem_pg, &p->zc_pages[0], &src_mod2);
+                            if (loaned2 == rem_pg) {
+                                src_mod = src_mod || src_mod2;
+                            } else {
+                                for (uint32_t k = 0; k < first_pg; k++) {
+                                    pmm_ref_dec_fast(p->zc_pages[p->zc_tail + k]);
+                                }
+                                ok = false;
+                            }
                         }
-                        p->zc_tail = (p->zc_tail + contig) & (p->zc_cap - 1);
-                        p->zc_cnt += contig;
-                        written += (size_t)contig << PAGE_SHIFT;
-                        sched_wake_one(p);
-                        continue;
+                        if (ok) {
+                            if (src_mod) {
+                                if (++p->zc_dirty_streak >= 4) p->zc_disabled = true;
+                            } else {
+                                p->zc_dirty_streak = 0;
+                            }
+                            if (p->zc_cnt == 0) p->zc_head_off = head_off;
+                            p->zc_tail = (p->zc_tail + want_pg) & (p->zc_cap - 1);
+                            p->zc_cnt += want_pg;
+                            p->zc_bytes += (uint32_t)chunk;
+                            written += chunk;
+                            pipe_wake_one(p);
+                            continue;
+                        }
                     }
                 }
             }
@@ -1795,7 +2016,7 @@ ssize_t pipe_write_user(file_t *f, vaddr_t ubuf, size_t len) {
         p->tail = (p->tail + chunk) & (p->cap - 1);
         p->count += chunk;
         written += chunk;
-        sched_wake_one(p);
+        pipe_wake_one(p);
     }
     return (ssize_t)written;
 }
@@ -1804,35 +2025,114 @@ ssize_t pipe_write_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
     pipe_buf_t *p = f->pipe;
     if (__builtin_expect(!p || !f->pipe_is_write, 0)) return -EBADF;
     if (__builtin_expect(p->readers == 0, 0)) return FAST_SYSCALL_FALLBACK;
-    if (ubuf < PAGE_SIZE || len > USER_VA_MAX - ubuf) return -EFAULT;
+    if (__builtin_expect(ubuf < PAGE_SIZE || len > USER_VA_MAX - ubuf, 0)) return -EFAULT;
 
-    if (__builtin_expect(p->zc_cnt == 0 && len <= p->cap - p->count, 1)) {
+    size_t tot = pipe_total_bytes(p);
+    if (__builtin_expect(tot >= p->cap, 0)) {
+        if (f->flags & O_NONBLOCK) return -EAGAIN;
+        bool was_fpu_owner = (g_fpu_owner == cur);
+        while ((tot = pipe_total_bytes(p)) >= p->cap) {
+            if (p->readers == 0) return FAST_SYSCALL_FALLBACK;
+            cur->tf = NULL; /* fast C path has no trapframe_t on stack */
+            sched_sleep(p, 0);
+            if (__builtin_expect(cur->sig_pending != 0 || cur->tracer_pid != 0 ||
+                                 cur->has_saved_sigmask || cur->syscall_restart ||
+                                 cur->need_resched || g_rt_timer_earliest_ns != 0 ||
+                                 (was_fpu_owner && g_fpu_owner != cur), 0)) {
+                return FAST_SYSCALL_FALLBACK;
+            }
+        }
+        if (__builtin_expect(p->readers == 0, 0)) return FAST_SYSCALL_FALLBACK;
+    }
+
+    size_t space = p->cap - tot;
+    if (__builtin_expect(len <= space, 1)) {
+        if (len == 1) {
+            int b = arch_uaccess_read_u8((const void *)ubuf);
+            if (__builtin_expect(b < 0, 0)) return -EFAULT;
+            if (p->count == 0) {
+                p->head = 0;
+                p->tail = 0;
+            }
+            p->data[p->tail] = (uint8_t)b;
+            p->tail = (p->tail + 1) & (p->cap - 1);
+            p->count++;
+            pipe_wake_one(p);
+            return 1;
+        }
+        if (len == 4 && (ubuf & 3ULL) == 0) {
+            uint32_t v;
+            if (__builtin_expect(arch_uaccess_read_u32((const void *)ubuf, &v) < 0, 0)) {
+                return -EFAULT;
+            }
+            if (p->count == 0) {
+                p->head = 0;
+                p->tail = 0;
+            }
+            if (__builtin_expect(p->cap - p->tail >= 4, 1)) {
+                memcpy(p->data + p->tail, &v, 4);
+            } else {
+                size_t first = p->cap - p->tail;
+                memcpy(p->data + p->tail, &v, first);
+                memcpy(p->data, (const uint8_t *)&v + first, 4 - first);
+            }
+            p->tail = (p->tail + 4) & (p->cap - 1);
+            p->count += 4;
+            pipe_wake_one(p);
+            return 4;
+        }
         if (__builtin_expect(!p->zc_disabled && p->count == 0 && len >= 2 * PAGE_SIZE &&
-                             (ubuf & (PAGE_SIZE - 1)) == 0 && (len & (PAGE_SIZE - 1)) == 0, 0)) {
+                             (p->zc_cnt == 0 ||
+                              (((p->zc_head_off + p->zc_bytes) & (PAGE_SIZE - 1)) == 0 &&
+                               (ubuf & (PAGE_SIZE - 1)) == 0)), 0)) {
             if (!p->zc_pages) {
                 p->zc_pages = (paddr_t *)kmalloc(PIPE_ZC_MAX_PAGES * sizeof(paddr_t));
                 if (p->zc_pages) p->zc_cap = PIPE_ZC_MAX_PAGES;
             }
             if (p->zc_pages) {
-                uint32_t want_pg = (uint32_t)(len >> PAGE_SHIFT);
-                if (want_pg <= p->zc_cap && p->zc_tail + want_pg <= p->zc_cap) {
+                uint32_t head_off = (uint32_t)(ubuf & (PAGE_SIZE - 1));
+                vaddr_t first_va = PAGE_ALIGN_DOWN(ubuf);
+                uint32_t want_pg = (uint32_t)((head_off + len + PAGE_SIZE - 1) >> PAGE_SHIFT);
+                if (want_pg <= p->zc_cap - p->zc_cnt) {
+                    uint32_t first_pg = MIN(want_pg, p->zc_cap - p->zc_tail);
                     bool src_mod = false;
-                    size_t loaned = mm_loan_pages(cur->mm, ubuf, want_pg,
+                    size_t loaned = mm_loan_pages(cur->mm, first_va, first_pg,
                                                   &p->zc_pages[p->zc_tail], &src_mod);
-                    if (loaned == want_pg) {
-                        if (src_mod) {
-                            if (++p->zc_dirty_streak >= 4) p->zc_disabled = true;
-                        } else {
-                            p->zc_dirty_streak = 0;
+                    if (loaned == first_pg) {
+                        uint32_t rem_pg = want_pg - first_pg;
+                        bool ok = true;
+                        if (rem_pg > 0) {
+                            bool src_mod2 = false;
+                            size_t loaned2 = mm_loan_pages(cur->mm,
+                                                           first_va + ((size_t)first_pg << PAGE_SHIFT),
+                                                           rem_pg, &p->zc_pages[0], &src_mod2);
+                            if (loaned2 == rem_pg) {
+                                src_mod = src_mod || src_mod2;
+                            } else {
+                                /* Undo first chunk if second failed */
+                                for (uint32_t k = 0; k < first_pg; k++) {
+                                    pmm_ref_dec_fast(p->zc_pages[p->zc_tail + k]);
+                                }
+                                ok = false;
+                            }
                         }
-                        p->zc_tail = (p->zc_tail + want_pg) & (p->zc_cap - 1);
-                        p->zc_cnt += want_pg;
-                        sched_wake_one(p);
-                        return (ssize_t)len;
+                        if (ok) {
+                            if (src_mod) {
+                                if (++p->zc_dirty_streak >= 4) p->zc_disabled = true;
+                            } else {
+                                p->zc_dirty_streak = 0;
+                            }
+                            if (p->zc_cnt == 0) p->zc_head_off = head_off;
+                            p->zc_tail = (p->zc_tail + want_pg) & (p->zc_cap - 1);
+                            p->zc_cnt += want_pg;
+                            p->zc_bytes += (uint32_t)len;
+                            pipe_wake_one(p);
+                            return (ssize_t)len;
+                        }
                     }
                 }
             }
-            return FAST_SYSCALL_FALLBACK;
+            /* Fall through directly to ring copy if pages are unmapped or shared */
         }
         if (p->count == 0) {
             p->head = 0;
@@ -1849,7 +2149,7 @@ ssize_t pipe_write_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
         }
         p->tail = (p->tail + len) & (p->cap - 1);
         p->count += len;
-        sched_wake_one(p);
+        pipe_wake_one(p);
         return (ssize_t)len;
     }
     return FAST_SYSCALL_FALLBACK;
@@ -1863,7 +2163,7 @@ static void pipe_close(file_t *f) {
     } else {
         if (p->readers > 0) p->readers--;
     }
-    sched_wake(p);
+    pipe_wake_all(p);
     if (p->readers == 0 && p->writers == 0) {
         pipe_zc_release_all(p);
         kfree(p->data);
@@ -1874,15 +2174,13 @@ static void pipe_close(file_t *f) {
 
 /* ==================== File & FD Table Management ==================== */
 
-#define FILE_CACHE_MAX 64
-static file_t *g_file_cache[FILE_CACHE_MAX];
-static int g_file_cache_cnt = 0;
+file_t *g_file_free = NULL;
 
 file_t *file_alloc(void) {
-    file_t *f;
-    if (__builtin_expect(g_file_cache_cnt > 0, 1)) {
-        f = g_file_cache[--g_file_cache_cnt];
-        /* Recycled cache entries keep all non-vnode fields pre-zeroed */
+    file_t *f = g_file_free;
+    if (__builtin_expect(f != NULL, 1)) {
+        g_file_free = (file_t *)f->vn;
+        /* Recycled freelist entries keep all non-vnode fields pre-zeroed */
         f->type        = FILE_TYPE_VNODE;
         f->flags       = 0;
         f->refcount    = 1;
@@ -1944,14 +2242,11 @@ void file_unref(file_t *f) {
             }
             vnode_unref(f->vn);
         }
-        if (__builtin_expect(g_file_cache_cnt < FILE_CACHE_MAX, 1)) {
-            if (__builtin_expect(need_scrub, 0)) {
-                memset(f, 0, offsetof(file_t, path));
-            }
-            g_file_cache[g_file_cache_cnt++] = f;
-        } else {
-            kfree(f);
+        if (__builtin_expect(need_scrub, 0)) {
+            memset(f, 0, offsetof(file_t, path));
         }
+        f->vn = (vnode_t *)g_file_free;
+        g_file_free = f;
     }
 }
 
@@ -2001,7 +2296,10 @@ ssize_t file_read(file_t *f, void *buf, size_t len) {
         }
         if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
             if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
-                f->vn->atime = clock_realtime_sec();
+                uint64_t ticks = arch_time_ticks();
+                f->vn->atime = __builtin_expect(g_rt_sec_valid &&
+                                                (int64_t)(g_rt_next_sec_ticks - ticks) > 0, 1)
+                               ? g_rt_sec_cached : clock_realtime_sec();
             }
         }
     }
@@ -2080,7 +2378,10 @@ ssize_t file_ext4_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         }
         if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
             if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
-                f->vn->atime = clock_realtime_sec();
+                uint64_t ticks = arch_time_ticks();
+                f->vn->atime = __builtin_expect(g_rt_sec_valid &&
+                                                (int64_t)(g_rt_next_sec_ticks - ticks) > 0, 1)
+                               ? g_rt_sec_cached : clock_realtime_sec();
             }
         }
     }
@@ -2110,6 +2411,46 @@ ssize_t file_ext4_write_user(file_t *f, vaddr_t ubuf, size_t len) {
     return n;
 }
 
+ssize_t file_ext4_readv2_user(file_t *f, vaddr_t u0, size_t l0, vaddr_t u1, size_t l1) {
+    if (__builtin_expect(!f || !f->vn || f->vn->shared_map_pages > 0, 0)) return -1;
+    if (__builtin_expect(S_ISDIR(f->vn->mode), 0)) return -1;
+    ssize_t n = ext4_readv2_user(f->vn, u0, l0, u1, l1, f->offset);
+    if (__builtin_expect(n < 0, 0)) return -1;
+    uint64_t mf = 0;
+    if (f->path[0]) {
+        if (__builtin_expect(f->mount_gen != g_mount_gen, 0)) {
+            f->mount_flags = vfs_path_mount_flags(f->path);
+            f->mount_gen = g_mount_gen;
+        }
+        mf = f->mount_flags;
+    }
+    if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
+        if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
+            uint64_t ticks = arch_time_ticks();
+            f->vn->atime = __builtin_expect(g_rt_sec_valid &&
+                                            (int64_t)(g_rt_next_sec_ticks - ticks) > 0, 1)
+                           ? g_rt_sec_cached : clock_realtime_sec();
+        }
+    }
+    f->offset += n;
+    if (__builtin_expect(g_inotify_active > 0, 0)) {
+        inotify_emit_path(f->path, f->vn, IN_ACCESS);
+    }
+    return n;
+}
+
+ssize_t file_ext4_writev2_user(file_t *f, vaddr_t u0, size_t l0, vaddr_t u1, size_t l1) {
+    if (__builtin_expect(!f || !f->vn || (f->flags & O_APPEND) != 0, 0)) return -1;
+    if (__builtin_expect(S_ISDIR(f->vn->mode), 0)) return -1;
+    ssize_t n = ext4_writev2_user(f->vn, u0, l0, u1, l1, f->offset);
+    if (__builtin_expect(n < 0, 0)) return -1;
+    f->offset += n;
+    if (__builtin_expect(g_inotify_active > 0, 0)) {
+        inotify_emit_path(f->path, f->vn, IN_MODIFY);
+    }
+    return n;
+}
+
 ssize_t file_tmpfs_read_user(file_t *f, vaddr_t ubuf, size_t len) {
     if (!f || !f->vn) return -EBADF;
     if (S_ISDIR(f->vn->mode)) return -EISDIR;
@@ -2126,7 +2467,10 @@ ssize_t file_tmpfs_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         }
         if (!(mf & (MS_RDONLY | MS_NOATIME)) && !(f->flags & O_NOATIME)) {
             if ((mf & MS_STRICTATIME) || f->vn->atime <= f->vn->mtime || f->vn->atime <= f->vn->ctime) {
-                f->vn->atime = clock_realtime_sec();
+                uint64_t ticks = arch_time_ticks();
+                f->vn->atime = __builtin_expect(g_rt_sec_valid &&
+                                                (int64_t)(g_rt_next_sec_ticks - ticks) > 0, 1)
+                               ? g_rt_sec_cached : clock_realtime_sec();
             }
         }
     }
@@ -2291,11 +2635,8 @@ int fd_close_vnode_fast(fd_table_t *t, int fd) {
                 vnode_unref(vn);
             }
         }
-        if (__builtin_expect(g_file_cache_cnt < FILE_CACHE_MAX, 1)) {
-            g_file_cache[g_file_cache_cnt++] = f;
-        } else {
-            kfree(f);
-        }
+        f->vn = (vnode_t *)g_file_free;
+        g_file_free = f;
     }
     return 0;
 }

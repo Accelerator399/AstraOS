@@ -183,17 +183,21 @@ typedef struct vnode {
     int64_t           mtime;
     int64_t           ctime;
     uint32_t          refcount;
+    uint8_t           fast_dev;    /* 0=none, 1=/dev/null, 2=/dev/zero (asm fast path) */
+    uint8_t           unlink_dirty;/* +77 (1B): Non-zero => slow unlink path required */
+    uint16_t          _vn_pad0;    /* +78 (2B): Always 0 (8B clean check at +72) */
     const vnode_ops_t *ops;
-    struct vfs_mount  *mnt;
-    void              *fs_data;
-    uint8_t            lease_state; /* 0=none(F_UNLCK), 1=F_RDLCK, 2=F_WRLCK */
-    struct file       *lease_file;
-    uint32_t           fs_flags;    /* FS_IOC_GETFLAGS / FS_IOC_SETFLAGS */
-    uint32_t           shared_map_pages; /* Active entries in VMM shared-page cache */
-    bool               ro_cached;        /* Has/had pages inserted into RO page cache */
-    bool               in_dcache;        /* Has been inserted into VFS positive dcache */
-    bool               tmpfs_shared_mapped; /* Disables RO page cache once MAP_SHARED */
-    bool               no_link;     /* O_TMPFILE | O_EXCL: cannot be linked */
+    struct vfs_mount  *mnt;             /* +88  (8B) */
+    void              *fs_data;         /* +96  (8B) */
+    struct file       *lease_file;      /* +104 (8B) */
+    uint32_t           fs_flags;        /* +112 (4B): FS_IOC_GETFLAGS / FS_IOC_SETFLAGS */
+    uint32_t           shared_map_pages;/* +116 (4B): Active entries in VMM shared-page cache */
+    uint8_t            lease_state;     /* +120 (1B): 0=none(F_UNLCK), 1=F_RDLCK, 2=F_WRLCK */
+    bool               ro_cached;       /* +121 (1B): Has/had pages inserted into RO page cache */
+    bool               in_dcache;       /* +122 (1B): Has been inserted into VFS positive dcache */
+    bool               tmpfs_shared_mapped; /* +123 (1B): Disables RO page cache once MAP_SHARED */
+    bool               no_link;         /* +124 (1B): O_TMPFILE | O_EXCL: cannot be linked */
+    uint8_t            _vn_pad[3];      /* +125 (3B): Always 0 (clean-vnode 8B test at +120) */
 } vnode_t;
 
 #define FILE_TYPE_VNODE    0
@@ -242,6 +246,32 @@ typedef struct vnode {
 #define MNT_EXPIRE      4
 #define UMOUNT_NOFOLLOW 8
 
+struct proc;
+#define PIPE_BUF_CAP 65536
+#define PIPE_ZC_MAX_PAGES 256U
+
+struct pipe_buf {
+    uint8_t     *data;            /* +0  */
+    size_t       cap;             /* +8  */
+    size_t       head;            /* +16 */
+    size_t       tail;            /* +24 */
+    size_t       count;           /* +32 */
+    uint32_t     readers;         /* +40 */
+    uint32_t     writers;         /* +44 */
+    uint32_t     zc_cnt;          /* +48 */
+    uint32_t     _pipe_pad;       /* +52 */
+    struct proc *fast_waiter;     /* +56: single fast-path sleeping reader */
+    /* CoW page-loan zero-copy queue (always ordered strictly before data[]) */
+    paddr_t     *zc_pages;
+    uint32_t     zc_cap;
+    uint32_t     zc_head;
+    uint32_t     zc_tail;
+    uint32_t     zc_head_off;
+    uint32_t     zc_bytes;
+    uint8_t      zc_dirty_streak;
+    bool         zc_disabled;
+};
+
 typedef struct pipe_buf pipe_buf_t;
 typedef struct ksocket  ksocket_t;
 typedef struct kepoll   kepoll_t;
@@ -252,11 +282,14 @@ typedef struct kfsctx   kfsctx_t;
 typedef struct kmountfd kmountfd_t;
 
 typedef struct file {
-    uint32_t    type;
-    uint32_t    flags;       /* O_* */
-    uint32_t    refcount;
-    off_t       offset;
-    vnode_t    *vn;
+    uint32_t    type;           /* +0  (4B) */
+    uint32_t    flags;          /* +4  (4B): O_* */
+    uint32_t    refcount;       /* +8  (4B) */
+    bool        is_memfd;       /* +12 (1B) */
+    bool        pm_qos_dma_zero;/* +13 (1B) */
+    uint8_t     _file_pad[2];   /* +14 (2B) */
+    off_t       offset;         /* +16 (8B) */
+    vnode_t    *vn;             /* +24 (8B) */
     pipe_buf_t *pipe;
     bool        pipe_is_write;
     ksocket_t  *sock;
@@ -275,8 +308,6 @@ typedef struct file {
     int         timerfd_clockid;
     uint64_t    signalfd_mask;
     uint32_t    memfd_seals;
-    bool        is_memfd;
-    bool        pm_qos_dma_zero;
     uint32_t    mount_gen;
     uint64_t    mount_flags;
     char        path[MAX_PATH];
@@ -323,17 +354,25 @@ void        vfs_umount_dynamic_all(void);
 size_t      vfs_dump_mounts(char *buf, size_t cap);
 uint64_t    vfs_path_mount_flags(const char *path);
 uint32_t    vfs_mount_gen(void);
+extern uint32_t g_mount_gen;
 void        vfs_dcache_invalidate(void);
+void        vfs_fast_dir_invalidate(void);
 
 #define VFS_DCACHE_PATH_MAX 128
 
 typedef struct vfs_last_entry {
-    uint32_t gen;
-    uint16_t path_len;
-    bool     is_tmpfs_rw;
-    uint64_t mflags;
-    vnode_t *vn;
-    char     path[VFS_DCACHE_PATH_MAX] __attribute__((aligned(8)));
+    uint32_t gen;                 /* +0   */
+    uint16_t path_len;            /* +4   */
+    bool     is_tmpfs_rw;         /* +6   */
+    uint64_t mflags;              /* +8   */
+    vnode_t *vn;                  /* +16  */
+    char     path[VFS_DCACHE_PATH_MAX] __attribute__((aligned(8))); /* +24..+151 */
+    void    *fast_dir_tn;         /* +152: non-NULL iff tmpfs rw, no immutable/append, no inotify/xattr */
+    uint64_t prefix_w0;           /* +160: first 8B of path + '/' (zero-padded if <8B) */
+    uint64_t prefix_tail;         /* +168: 8B at path + prefix_len - 8 (if prefix_len >= 8) */
+    uint64_t prefix_mask;         /* +176: (1ULL << (prefix_len*8)) - 1 if <8B, else ~0ULL */
+    uint16_t prefix_len;          /* +184: path_len + 1 (includes trailing '/') */
+    uint16_t prefix_tail_off;     /* +186: prefix_len >= 8 ? prefix_len - 8 : 0 */
 } vfs_last_entry_t;
 
 extern vfs_last_entry_t g_last_dir;
@@ -372,6 +411,7 @@ int         vfs_normalize_path(const char *cwd, const char *path, char *out, siz
 void        vnode_ref(vnode_t *vn);
 void        vnode_unref(vnode_t *vn);
 
+extern file_t *g_file_free;
 file_t     *file_alloc(void);
 void        file_ref(file_t *f);
 void        file_unref(file_t *f);
@@ -379,6 +419,8 @@ ssize_t     file_read(file_t *f, void *buf, size_t len);
 ssize_t     file_write(file_t *f, const void *buf, size_t len);
 ssize_t     file_ext4_read_user(file_t *f, vaddr_t ubuf, size_t len);
 ssize_t     file_ext4_write_user(file_t *f, vaddr_t ubuf, size_t len);
+ssize_t     file_ext4_readv2_user(file_t *f, vaddr_t u0, size_t l0, vaddr_t u1, size_t l1);
+ssize_t     file_ext4_writev2_user(file_t *f, vaddr_t u0, size_t l0, vaddr_t u1, size_t l1);
 ssize_t     file_tmpfs_read_user(file_t *f, vaddr_t ubuf, size_t len);
 ssize_t     file_tmpfs_write_user(file_t *f, vaddr_t ubuf, size_t len);
 
@@ -416,6 +458,7 @@ ssize_t     timerfd_read(file_t *f, void *buf, size_t len);
 ssize_t     signalfd_read(file_t *f, void *buf, size_t len);
 
 /* POSIX, OFD & BSD advisory file locks (fcntl / flock) */
+extern int  g_flock_count;
 void        flock_release_posix(pid_t tgid, dev_t dev, ino_t ino);
 void        flock_release_ofd(file_t *f);
 void        flock_release_pid(pid_t tgid);
@@ -452,6 +495,69 @@ pid_t       procfs_vnode_pid(vnode_t *vn);
 uint64_t    procfs_vnode_pid_gen(vnode_t *vn);
 bool        procfs_is_magic_ns(vnode_t *vn);
 vnode_t    *procfs_magic_fd_vnode(vnode_t *vn);
+/* Tmpfs layout & fast-path structures (shared with sys_fs.c and asm leaf unlink) */
+#define TMPFS_INLINE_MAX    128U
+#define TMPFS_DIRECT_PAGES  4U
+#define TMPFS_DIR_HT_SIZE   4096U
+#define TMPFS_DIR_HT_MASK   (TMPFS_DIR_HT_SIZE - 1U)
+#define TMPFS_DIR_HT_THRESH 16U
+#define TMPFS_L1_ENTRIES    256U
+#define TMPFS_L2_ENTRIES    256U
+#define TMPFS_L3_ENTRIES    256U
+#define TMPFS_L2_SPAN       ((uint64_t)TMPFS_L2_ENTRIES * TMPFS_L3_ENTRIES)
+#define TMPFS_MAX_PAGES     ((uint64_t)TMPFS_L1_ENTRIES * TMPFS_L2_ENTRIES * TMPFS_L3_ENTRIES)
+#define TMPFS_MAX_SIZE      ((uint64_t)TMPFS_MAX_PAGES * PAGE_SIZE)
+
+typedef struct tmpfs_dirent {
+    uint32_t             hash;      /* +0  (4B) */
+    uint16_t             name_len;  /* +4  (2B) */
+    uint64_t             name_w0;   /* +8  (8B): Zero-padded first <=8 bytes of name */
+    vnode_t             *vn;        /* +16 (8B) */
+    struct tmpfs_dirent *next;      /* +24 (8B) */
+    struct tmpfs_dirent *prev;      /* +32 (8B) */
+    struct tmpfs_dirent *hnext;     /* +40 (8B) */
+    char                 name[MAX_NAME + 1]; /* +48 (256B) */
+} tmpfs_dirent_t;
+
+typedef struct tmpfs_node {
+    paddr_t       ***l1;            /* +0  (8B): [L1][L2][L3] sparse 3-level page tree */
+    uint64_t         alloc_pages;   /* +8  (8B) */
+    tmpfs_dirent_t  *children;      /* +16 (8B): Also intrusive freelist link when on g_tmpfs_obj_free */
+    tmpfs_dirent_t **dir_ht;        /* +24 (8B): Lazily allocated O(1) dirent hash table */
+    vnode_t         *parent;        /* +32 (8B) */
+    uint32_t         dir_cnt;       /* +40 (4B) */
+    bool             uses_pages;    /* +44 (1B) */
+    paddr_t          direct_pages[TMPFS_DIRECT_PAGES]; /* +48 (32B) */
+    uint8_t          inline_buf[TMPFS_INLINE_MAX];     /* +80 (128B) */
+} tmpfs_node_t;
+
+typedef struct tmpfs_obj {
+    vnode_t      vn;                /* +0   (128B) */
+    tmpfs_node_t tn;                /* +128 (208B) */
+} tmpfs_obj_t;
+
+static inline uint32_t tmpfs_hash_w0(uint64_t w0) {
+    uint64_t x = ((w0 ^ (w0 >> 32)) * 0x27D4EB2DULL) >> 20;
+    return (uint32_t)(x ^ (x >> 8));
+}
+
+static inline uint32_t tmpfs_hash_bytes(const char *s, size_t n) {
+    if (__builtin_expect(n <= 8, 1)) {
+        uint64_t w0 = 0;
+        if (n > 0) __builtin_memcpy(&w0, s, n);
+        return tmpfs_hash_w0(w0);
+    }
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+extern tmpfs_dirent_t *g_tmpfs_de_free;
+extern tmpfs_obj_t    *g_tmpfs_obj_free;
+extern ino_t           g_tmpfs_next_ino;
 extern const vnode_ops_t g_tmpfs_ops;
 vnode_t    *tmpfs_create_root(void);
 vnode_t    *tmpfs_create_root_dev(dev_t dev);

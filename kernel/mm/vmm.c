@@ -24,6 +24,19 @@ static uint32_t prot_to_pte_flags(uint32_t prot) {
 }
 
 static paddr_t g_sigtramp_pa = 0;
+paddr_t g_zero_page_pa = 0;
+
+paddr_t mm_zero_page(void) {
+    paddr_t pa = g_zero_page_pa;
+    if (__builtin_expect(pa != 0, 1)) return pa;
+    pa = pmm_alloc_page();
+    if (!pa) return 0;
+    arch_zero_page(pa_to_va(pa));
+    /* Pin refcnt == 2 before publishing so CoW never upgrades g_zero_page_pa in-place */
+    pmm_ref_inc(pa);
+    g_zero_page_pa = pa;
+    return pa;
+}
 
 /* Shared file-backed MAP_SHARED page cache (O(1) hash table + active list) */
 #define MAX_SHARED_FILE_PAGES 4096
@@ -123,6 +136,7 @@ static void shared_file_page_add(vnode_t *vn, off_t foff, paddr_t pa, bool writa
 
     vnode_ref(vn);
     vn->shared_map_pages++;
+    vn->unlink_dirty = 1;
     g_shared_file_pages_cnt++;
 }
 
@@ -332,6 +346,7 @@ static void ro_cache_insert(vnode_t *vn, off_t foff, paddr_t pa, bool is_exec) {
     e->file_off = foff;
     e->pa       = pa;
     vn->ro_cached = true;
+    vn->unlink_dirty = 1;
 }
 
 void mm_invalidate_vnode_cache(struct vnode *vn) {
@@ -847,8 +862,8 @@ int mm_protect_range(mm_struct_t *mm, vaddr_t start, vaddr_t end, uint32_t prot)
             paddr_t pa = arch_pte_to_pa(*pte);
             uint32_t old_f = arch_pte_to_flags(*pte);
             uint32_t f = new_flags;
-            if (old_f & PTE_FLAG_COW) {
-                /* Preserve CoW if still shared */
+            if ((old_f & PTE_FLAG_COW) || (g_zero_page_pa && pa == g_zero_page_pa)) {
+                /* Preserve CoW if still shared or mapped to the shared zero page */
                 f = (f & ~PTE_FLAG_W) | PTE_FLAG_COW;
             }
             if (old_f & PTE_FLAG_SHARED) {
@@ -1064,7 +1079,11 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
 
             paddr_t new_pa = (new_flags & PTE_FLAG_X) ? pmm_alloc_exec_page() : pmm_alloc_page();
             if (!new_pa) return -ENOMEM;
-            arch_copy_page(pa_to_va(new_pa), pa_to_va(old_pa));
+            if (g_zero_page_pa && old_pa == g_zero_page_pa) {
+                arch_zero_page(pa_to_va(new_pa));
+            } else {
+                arch_copy_page(pa_to_va(new_pa), pa_to_va(old_pa));
+            }
             *pte = arch_make_pte(new_pa, new_flags);
             pmm_ref_dec(old_pa);
             arch_tlb_update_va(mm->pgtbl_pa, page_va, pair[0], pair[1]);
@@ -1079,6 +1098,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
     /* Demand paging: direct tmpfs MAP_SHARED / shared file cache / RO page cache / fresh frame */
     paddr_t pa = 0;
     bool used_ro_cache = false;
+    bool used_zero_page = false;
     bool want_exec = (vma->prot & VMA_PROT_EXEC) != 0;
     bool need_icache = want_exec;
     bool is_shared_file = ((vma->flags & VMA_MAP_SHARED) != 0 && vma->vn &&
@@ -1091,6 +1111,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
         /* Unified zero-copy tmpfs backing page */
         if (!vma->vn->tmpfs_shared_mapped) {
             vma->vn->tmpfs_shared_mapped = true;
+            vma->vn->unlink_dirty = 1;
             mm_invalidate_vnode_cache(vma->vn);
         }
         pa = tmpfs_get_backing_page(vma->vn, (uint64_t)foff >> PAGE_SHIFT, true);
@@ -1158,6 +1179,13 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                     }
                 }
             }
+            if (!pa && max_bytes == 0 && !is_write && !want_exec && !is_shared_file) {
+                pa = mm_zero_page();
+                if (pa) {
+                    used_zero_page = true;
+                    g_stats.demand_zero_faults++;
+                }
+            }
             if (!pa) {
                 pa = want_exec ? pmm_alloc_exec_page() : pmm_alloc_page();
                 if (!pa) return -ENOMEM;
@@ -1190,15 +1218,24 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                 g_stats.file_mmap_faults++;
             }
         } else {
-            pa = want_exec ? pmm_alloc_exec_page() : pmm_alloc_page();
-            if (!pa) return -ENOMEM;
-            arch_zero_page(pa_to_va(pa));
-            g_stats.demand_zero_faults++;
+            if (!is_write && !want_exec && !(vma->flags & VMA_MAP_SHARED)) {
+                pa = mm_zero_page();
+                if (pa) {
+                    used_zero_page = true;
+                    g_stats.demand_zero_faults++;
+                }
+            }
+            if (!pa) {
+                pa = want_exec ? pmm_alloc_exec_page() : pmm_alloc_page();
+                if (!pa) return -ENOMEM;
+                arch_zero_page(pa_to_va(pa));
+                g_stats.demand_zero_faults++;
+            }
         }
     }
 
     uint32_t flags = prot_to_pte_flags(vma->prot);
-    if (used_ro_cache && !is_shared_file) {
+    if ((used_ro_cache && !is_shared_file) || used_zero_page) {
         flags = (flags & ~PTE_FLAG_W) | PTE_FLAG_COW;
     }
     if (vma->flags & VMA_MAP_SHARED) flags |= PTE_FLAG_SHARED;
@@ -1212,7 +1249,7 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
     bool seq_1 = (i0 >= 1 && page_va >= vma->start + PAGE_SIZE && arch_pte_is_valid(pte[-1]));
     bool seq_2 = (seq_1 && i0 >= 2 && page_va >= vma->start + 2 * PAGE_SIZE && arch_pte_is_valid(pte[-2]));
 
-    if (seq_2 && !vma->vn && !(vma->flags & VMA_MAP_SHARED) &&
+    if (!used_zero_page && seq_2 && !vma->vn && !(vma->flags & VMA_MAP_SHARED) &&
         (vma->prot & VMA_PROT_WRITE) && !want_exec &&
         pmm_free_pages_count() > 8192) {
         size_t max_extra = 15;
@@ -1232,7 +1269,8 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             pte[k] = arch_make_pte(pa_k, flags);
             filled = k;
         }
-    } else if (seq_1 && is_shared_file && vma->vn && vnode_is_tmpfs(vma->vn)) {
+    } else if (seq_1 &&
+               is_shared_file && vma->vn && vnode_is_tmpfs(vma->vn)) {
         size_t extra = 128;
         if (extra > l0_rem) extra = l0_rem;
         if (extra > vma_rem) extra = vma_rem;
@@ -1246,20 +1284,21 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
                     vma->vn, ((uint64_t)foff >> PAGE_SHIFT) + 1ULL, run, pas);
                 if (want_exec) {
                     for (size_t k = 0; k < got; k++) {
-                        pmm_ref_inc(pas[k]);
+                        pmm_ref_inc_fast(pas[k]);
                         pmm_mark_exec(pas[k]);
                         pte[k + 1] = arch_make_pte(pas[k], flags);
                     }
                 } else {
                     for (size_t k = 0; k < got; k++) {
-                        pmm_ref_inc(pas[k]);
+                        pmm_ref_inc_fast(pas[k]);
                         pte[k + 1] = arch_make_pte(pas[k], flags);
                     }
                 }
                 filled = got;
             }
         }
-    } else if (seq_1 && used_ro_cache && vma->vn) {
+    } else if (seq_1 &&
+               used_ro_cache && vma->vn) {
         size_t extra = 128;
         if (extra > l0_rem) extra = l0_rem;
         if (extra > vma_rem) extra = vma_rem;
@@ -1280,10 +1319,10 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
             if (!pa_k) break;
             if (shared_ext4_ro) {
                 if (pmm_ref_get(pa_k) != 1) break;
-                pmm_ref_inc(pa_k);
+                pmm_ref_inc_fast(pa_k);
                 shared_file_page_add(vma->vn, foff_k, pa_k, false);
             } else {
-                pmm_ref_inc(pa_k);
+                pmm_ref_inc_fast(pa_k);
             }
             if (want_exec && !was_exec_k) need_icache = true;
             pte[k] = arch_make_pte(pa_k, flags);
@@ -1304,6 +1343,135 @@ int mm_handle_fault(mm_struct_t *mm, vaddr_t va, bool is_write, bool is_exec) {
         arch_icache_flush();
     }
     return 0;
+}
+
+void mm_prefault_resident_ro(mm_struct_t *mm, vaddr_t start, vaddr_t end,
+                             struct vnode *vn, off_t off, uint32_t prot,
+                             bool is_shared) {
+    if (!mm || !mm->pgtbl_pa || !vn || !is_shared || prot != VMA_PROT_READ ||
+        !S_ISREG(vn->mode) || vn->ino == 0 || off < 0 || end <= start) {
+        return;
+    }
+    uint32_t flags = prot_to_pte_flags(VMA_PROT_READ) | PTE_FLAG_SHARED;
+    bool need_pair_sync = arch_tlb_caches_invalid_pte();
+    vaddr_t first_mapped = 0;
+    pte_t  *first_pte    = NULL;
+    vaddr_t last_mapped  = 0;
+    pte_t  *last_pte     = NULL;
+
+    if (vnode_is_tmpfs(vn)) {
+        if (!vn->tmpfs_shared_mapped) {
+            vn->tmpfs_shared_mapped = true;
+            vn->unlink_dirty = 1;
+            mm_invalidate_vnode_cache(vn);
+        }
+        vaddr_t va = start;
+        while (va < end) {
+            vaddr_t l0_end = (va + (512ULL << PAGE_SHIFT)) & ~((512ULL << PAGE_SHIFT) - 1ULL);
+            if (l0_end > end) l0_end = end;
+            size_t total_pages = (size_t)((l0_end - va) >> PAGE_SHIFT);
+            pte_t *l0_base = NULL;
+            size_t done = 0;
+            while (done < total_pages) {
+                size_t chunk = total_pages - done;
+                if (chunk > 64) chunk = 64;
+                paddr_t pas[64];
+                uint64_t pgoff = (uint64_t)(off + (off_t)((va - start) + (done << PAGE_SHIFT))) >> PAGE_SHIFT;
+                size_t got = tmpfs_get_backing_pages_batch(vn, pgoff, chunk, pas);
+                if (got == 0) goto finish;
+                if (!l0_base) {
+                    l0_base = arch_mmu_walk(mm->pgtbl_pa, va + (done << PAGE_SHIFT), true);
+                    if (!l0_base) goto finish;
+                    l0_base -= done;
+                }
+                for (size_t k = 0; k < got; k++) {
+                    pte_t *p = &l0_base[done + k];
+                    if (!arch_pte_is_valid(*p)) {
+                        pmm_ref_inc_fast(pas[k]);
+                        *p = arch_make_pte(pas[k], flags);
+                        vaddr_t pva = va + ((done + k) << PAGE_SHIFT);
+                        if (!first_pte) {
+                            first_mapped = pva;
+                            first_pte = p;
+                        }
+                        last_mapped = pva;
+                        last_pte = p;
+                    }
+                }
+                done += got;
+                if (got < chunk) goto finish;
+            }
+            va = l0_end;
+        }
+        goto finish;
+    }
+
+    if (vn->dev == 1 && vn->ro_cached) {
+        shared_pages_ensure_init();
+        vaddr_t va = start;
+        while (va < end) {
+            vaddr_t l0_end = (va + (512ULL << PAGE_SHIFT)) & ~((512ULL << PAGE_SHIFT) - 1ULL);
+            if (l0_end > end) l0_end = end;
+            pte_t *l0_cur = NULL;
+            for (; va < l0_end; va += PAGE_SIZE) {
+                off_t foff = off + (off_t)(va - start);
+                if (foff < 0 || foff + (off_t)PAGE_SIZE > vn->size) goto finish;
+                if (l0_cur && arch_pte_is_valid(*l0_cur)) {
+                    l0_cur++;
+                    continue;
+                }
+                paddr_t pa = 0;
+                bool from_shared = false;
+                shared_file_page_t *ent = NULL;
+                if (vn->shared_map_pages > 0) {
+                    ent = shared_file_page_find(vn->dev, vn->ino, foff);
+                }
+                if (ent) {
+                    pa = ent->pa;
+                    from_shared = true;
+                } else {
+                    paddr_t cand = ro_cache_lookup(vn, foff, false, NULL);
+                    if (!cand || pmm_ref_get(cand) != 1 || g_shared_free_head < 0) goto finish;
+                    pa = cand;
+                }
+                if (!l0_cur) {
+                    l0_cur = arch_mmu_walk(mm->pgtbl_pa, va, true);
+                    if (!l0_cur) goto finish;
+                    if (arch_pte_is_valid(*l0_cur)) {
+                        l0_cur++;
+                        continue;
+                    }
+                }
+                if (from_shared) {
+                    pmm_ref_inc_fast(pa);
+                    ent->refs++;
+                } else {
+                    pmm_ref_inc_fast(pa);
+                    shared_file_page_add(vn, foff, pa, false);
+                }
+                *l0_cur = arch_make_pte(pa, flags);
+                if (!first_pte) {
+                    first_mapped = va;
+                    first_pte = l0_cur;
+                }
+                last_mapped = va;
+                last_pte = l0_cur;
+                l0_cur++;
+            }
+        }
+    }
+
+finish:
+    if (need_pair_sync && first_pte) {
+        if ((first_mapped & PAGE_SIZE) != 0) {
+            pte_t *pair = (pte_t *)((uintptr_t)first_pte & ~15ULL);
+            arch_tlb_update_va(mm->pgtbl_pa, first_mapped, pair[0], pair[1]);
+        }
+        if (last_pte && (last_mapped & PAGE_SIZE) == 0) {
+            pte_t *pair = (pte_t *)((uintptr_t)last_pte & ~15ULL);
+            arch_tlb_update_va(mm->pgtbl_pa, last_mapped, pair[0], pair[1]);
+        }
+    }
 }
 
 int mm_ensure_user_readable(mm_struct_t *mm, vaddr_t va, size_t len) {
@@ -1363,6 +1531,39 @@ int uaccess_is_zero(vaddr_t usrc, size_t len) {
     if (__builtin_expect(usrc < PAGE_SIZE || usrc >= USER_VA_MAX || len > USER_VA_MAX - usrc, 0)) return -EFAULT;
     int rc = arch_uaccess_is_zero((const void *)usrc, len);
     return (rc < 0) ? -EFAULT : rc;
+}
+
+int mm_uaccess_is_zero_fast(mm_struct_t *mm, vaddr_t ubuf, size_t len) {
+    if (len == 0) return 1;
+    if (__builtin_expect(ubuf < PAGE_SIZE || ubuf >= USER_VA_MAX || len > USER_VA_MAX - ubuf, 0)) {
+        return -EFAULT;
+    }
+    paddr_t zpa = g_zero_page_pa;
+    if (__builtin_expect(!zpa, 0)) zpa = mm_zero_page();
+    if (__builtin_expect(!zpa || !mm || !mm->pgtbl_pa, 0)) {
+        int rc = arch_uaccess_is_zero((const void *)ubuf, len);
+        return (rc < 0) ? -EFAULT : rc;
+    }
+    vaddr_t uend = ubuf + len;
+    vaddr_t pva = PAGE_ALIGN_DOWN(ubuf);
+    vaddr_t pend = PAGE_ALIGN_UP(uend);
+    while (pva < pend) {
+        vaddr_t stop_va = pva;
+        int rc = arch_mmu_check_zero_range(mm->pgtbl_pa, pva, pend, zpa, &stop_va);
+        if (__builtin_expect(rc == 1, 1)) return 1;
+        if (rc < 0) {
+            if (mm_handle_fault(mm, stop_va, false, false) < 0) return -EFAULT;
+            pva = stop_va;
+            continue;
+        }
+        vaddr_t s0 = (stop_va < ubuf) ? ubuf : stop_va;
+        vaddr_t pg_end = stop_va + PAGE_SIZE;
+        vaddr_t s1 = (pg_end < uend) ? pg_end : uend;
+        int zrc = arch_uaccess_is_zero((const void *)s0, (size_t)(s1 - s0));
+        if (zrc != 1) return (zrc < 0) ? -EFAULT : 0;
+        pva = pg_end;
+    }
+    return 1;
 }
 
 int copy_str_from_user(char *kdst, vaddr_t usrc, size_t maxlen) {

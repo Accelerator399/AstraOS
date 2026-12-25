@@ -125,6 +125,33 @@ void     arch_enable_irq(void);
 void     arch_disable_irq(void);
 bool     arch_irq_enabled(void);
 
+static inline bool arch_irq_save(void) {
+#if defined(ARCH_RISCV64)
+    uint64_t s;
+    asm volatile("csrrci %0, sstatus, 2" : "=r"(s) :: "memory");
+    return (s & 2ULL) != 0;
+#elif defined(ARCH_LOONGARCH64)
+    uint64_t crmd;
+    asm volatile("csrrd %0, 0x0" : "=r"(crmd));
+    if (__builtin_expect((crmd & (1ULL << 2)) != 0, 0)) {
+        uint64_t next = crmd & ~(1ULL << 2);
+        asm volatile("csrwr %0, 0x0" : "+r"(next) :: "memory");
+        return true;
+    }
+    return false;
+#endif
+}
+
+static inline void arch_irq_restore(bool was_irq) {
+    if (__builtin_expect(was_irq, 0)) {
+#if defined(ARCH_RISCV64)
+        asm volatile("csrsi sstatus, 2" ::: "memory");
+#else
+        arch_enable_irq();
+#endif
+    }
+}
+
 /* Console I/O */
 void     arch_putc(char c);
 int      arch_getc(void);
@@ -141,9 +168,11 @@ void     arch_shutdown(void) __attribute__((noreturn));
 
 /* MMU / Page Table HAL (3-level 4 KiB page tables on both RV64 Sv39 and LA64 PGDL) */
 typedef uint64_t pte_t;
+struct mm_struct;
 paddr_t  arch_pgtbl_create(void);
 void     arch_pgtbl_destroy(paddr_t root_pa);
 void     arch_pgtbl_switch(paddr_t root_pa);
+void     arch_pgtbl_switch_mm(struct mm_struct *mm);
 paddr_t  arch_pgtbl_current(void);
 void     arch_tlb_flush_all(void);
 void     arch_tlb_flush_va(vaddr_t va);
@@ -169,6 +198,8 @@ int      arch_mmu_adopt_pages(paddr_t root_pa, vaddr_t va, size_t npages,
 pte_t   *arch_mmu_walk(paddr_t root_pa, vaddr_t va, bool alloc);
 vaddr_t  arch_mmu_next_mapped(paddr_t root_pa, vaddr_t va, vaddr_t end);
 vaddr_t  arch_mmu_check_user_range(paddr_t root_pa, vaddr_t start, vaddr_t end, bool need_write);
+int      arch_mmu_check_zero_range(paddr_t root_pa, vaddr_t start, vaddr_t end,
+                                   paddr_t zero_pa, vaddr_t *stop_va);
 bool     arch_pte_is_valid(pte_t pte);
 paddr_t  arch_pte_to_pa(pte_t pte);
 uint32_t arch_pte_to_flags(pte_t pte);
@@ -182,6 +213,10 @@ static inline bool arch_tlb_caches_invalid_pte(void) { return false; }
 
 /* Context switch, lazy FPU management & user-mode return */
 struct proc;
+extern struct proc *g_fpu_owner;
+#if defined(ARCH_LOONGARCH64)
+extern bool la_fpu_enabled;
+#endif
 void     arch_context_switch(context_t *old_ctx, context_t *new_ctx);
 void     arch_fpu_save(uint64_t state[34]);
 void     arch_fpu_restore(const uint64_t state[34]);
@@ -198,6 +233,13 @@ extern volatile uintptr_t g_uaccess_fixup_pc;
 void     arch_user_access_begin(void);
 void     arch_user_access_end(void);
 int      arch_uaccess_copy(void *dst, const void *src, size_t len);
+int      arch_uaccess_copy_pages_to_user(void *udst, const paddr_t *ring,
+                                         uint32_t head, uint32_t mask,
+                                         uint32_t head_off, size_t len);
+int      arch_uaccess_read_u8(const void *usrc);
+int      arch_uaccess_write_u8(void *udst, uint8_t val);
+int      arch_uaccess_read_u32(const void *usrc, uint32_t *out);
+int      arch_uaccess_write_u32(void *udst, uint32_t val);
 int      arch_uaccess_is_zero(const void *src, size_t len);
 ssize_t  arch_uaccess_strncpy(char *kdst, const char *usrc, size_t limit);
 ssize_t  arch_uaccess_match_dir_leaf(const char *usrc, const char *dir_path, size_t dir_len,
@@ -208,6 +250,7 @@ void     arch_zero_page(void *kva);
 void     arch_copy_page(void *dst, const void *src);
 #if defined(ARCH_LOONGARCH64)
 void    *arch_fast_memcpy(void *dst, const void *src, size_t n);
+void    *arch_fast_memset(void *dst, int c, size_t n);
 #endif
 
 /* Block device init (VirtIO-MMIO on RV64, VirtIO-PCI on LA64) */

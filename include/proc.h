@@ -124,18 +124,45 @@ typedef struct proc {
     bool         syscall_restart;   /* +25 (1B): Pending ERESTARTSYS rewind */
     bool         need_resched;      /* +26 (1B): Pending scheduler yield */
     uint8_t      _hot_pad;          /* +27 (1B): Always 0 (4B load at +24 tests all 3 flags) */
+    uid_t        fsuid;             /* +28 (4B): Hot filesystem UID for asm/fast VFS checks */
     pid_t        pgid;              /* Process group ID */
     pid_t        sid;               /* Session ID */
     proc_state_t state;
     int          exit_code;   /* Encoded wait status: (code << 8) | sig */
     int          exit_signal; /* Signal to send parent on exit (usually SIGCHLD) */
-    int          stop_sig;
     bool         stop_reported;
     bool         cont_pending;
+    bool         has_threads;       /* +54 (1B): Shared address/sighand threads exist */
 
-    /* Memory & files */
-    mm_struct_t *mm;
-    fd_table_t  *fdt;
+    /* Memory & files & hot signal state */
+    mm_struct_t *mm;                /* +56 (8B) */
+    fd_table_t  *fdt;               /* +64 (8B) */
+    uint64_t     sig_mask;          /* +72 (8B) */
+    ksigaction_t sig_actions[NSIG + 1]; /* +80 (65 * 24B = 1560B) */
+    mode_t       umask;             /* +1640 (4B) */
+    gid_t        fsgid;             /* +1644 (4B) */
+    uid_t        uid;               /* +1648 (4B) */
+    int          sas_ss_flags;      /* +1652 (4B) */
+    vaddr_t      sas_ss_sp;         /* +1656 (8B) */
+    size_t       sas_ss_size;       /* +1664 (8B) */
+    struct rlimit rlimits[16];      /* +1672 (256B; RLIMIT_NOFILE=[7] @ +1784) */
+
+    /* Hot scheduler & direct pipe handoff fields (+1928..+2023, <=2047 imm!) */
+    struct pipe_buf *fast_pipe;     /* +1928 (8B): Active fast-path pipe wait */
+    void            *wait_chan;     /* +1936 (8B): Primary sleep channel */
+    uint64_t         vruntime;      /* +1944 (8B): Weighted virtual execution time */
+    uint64_t         vdeadline;     /* +1952 (8B): Virtual deadline */
+    uint64_t         last_run_ns;   /* +1960 (8B): Timestamp of last schedule-in */
+    uint64_t         sleep_until_ns;/* +1968 (8B): 0 = indefinite sleep */
+    uint64_t         slice_ns;      /* +1976 (8B): Requested latency slice */
+    pid_t            sched_group;   /* +1984 (4B): Workload fair-share group */
+    int              sched_priority;/* +1988 (4B): 0 for OTHER, 1..99 for FIFO/RR */
+    uint32_t         weight;        /* +1992 (4B): Scheduler weight derived from nice */
+    uint16_t         proc_idx;      /* +1996 (2B): Index in g_procs[] */
+    uint8_t          wait_chan_cnt; /* +1998 (1B): Active count in wait_chans[] */
+    bool             io_boost;      /* +1999 (1B): True when woken from short I/O/pipe wait */
+    uint64_t         itimer_expire_ns[3]; /* +2000..+2023 (24B) */
+
     char         cwd[MAX_PATH];
     int          cwd_mount_id;
     struct vnode *cwd_vn;
@@ -143,7 +170,6 @@ typedef struct proc {
     uint32_t     cwd_cache_gen;
     char         exe_path[MAX_PATH];
     char         comm[32];
-    mode_t       umask;
 
     /* Kernel stack & saved contexts */
     uint8_t     *kstack;
@@ -156,15 +182,13 @@ typedef struct proc {
     vaddr_t      set_child_tid;
     vaddr_t      robust_list_head;
     size_t       robust_list_len;
-    void        *wait_chan;       /* Primary sleep channel (futex addr, pipe, proc, etc.) */
     void        *wait_chans[MAX_WAIT_CHANS]; /* Extra sleep channels for poll/select/epoll */
-    uint8_t      wait_chan_cnt;   /* Active count in wait_chans[] */
-    uint64_t     sleep_until_ns;  /* 0 = indefinite sleep */
     uint64_t     sleep_seq;       /* Monotonic sleep sequence for FIFO futex wakeup */
 
     /* Credentials & personality */
-    uid_t        uid, euid, suid, fsuid;
-    gid_t        gid, egid, sgid, fsgid;
+    uid_t        euid, suid;
+    int          stop_sig;
+    gid_t        gid, egid, sgid;
     int          ngroups;
     gid_t        groups[32];
     uint64_t     cap_effective;
@@ -175,7 +199,6 @@ typedef struct proc {
     bool         has_ctty;
     bool         has_execed;
     bool         has_children;
-    bool         has_threads;
     bool         has_tracees;
     bool         sleep_timed_out;
     bool         futex_woken;
@@ -193,41 +216,26 @@ typedef struct proc {
     uint32_t     io_id;
 
     /* Signals */
-    uint64_t     sig_mask;
     uint64_t     sig_wait_mask;
     uint64_t     saved_sigmask;
-    vaddr_t      sas_ss_sp;
-    size_t       sas_ss_size;
-    int          sas_ss_flags;
-    ksigaction_t sig_actions[NSIG + 1];
     int32_t      sig_code[NSIG + 1];
     pid_t        sig_pid[NSIG + 1];
     uint64_t     sig_addr[NSIG + 1];
-    uint64_t     itimer_expire_ns[3];
     uint64_t     itimer_interval_ns[3];
     uint64_t     syscall_orig_a0;
 
     /* EEVDF Virtual-Deadline Scheduler Fields */
-    pid_t        sched_group;    /* Workload fair-share group (new on execve, inherited on clone) */
     int          sched_policy;   /* 0=SCHED_OTHER, 1=SCHED_FIFO, 2=SCHED_RR, 6=SCHED_DEADLINE */
-    int          sched_priority; /* 0 for OTHER, 1..99 for FIFO/RR */
     uint64_t     sched_flags;
     uint64_t     sched_runtime;
     uint64_t     sched_deadline;
     uint64_t     sched_period;
     int          nice;           /* -20 .. +19 */
-    uint32_t     weight;         /* Scheduler weight derived from nice */
-    uint64_t     slice_ns;       /* Requested latency slice (default 12ms) */
-    uint64_t     vruntime;       /* Weighted virtual execution time */
     uint64_t     vlag;           /* Virtual lag (signed via int64_t cast) */
-    uint64_t     vdeadline;      /* Virtual deadline = ve + slice * NICE0_WEIGHT / weight */
-    uint64_t     last_run_ns;
     uint64_t     utime_ns;
     uint64_t     stime_ns;
-    bool         io_boost;       /* True when woken from short I/O or pipe wait */
 
     /* Limits */
-    struct rlimit rlimits[16];
     uint64_t      rlim_cpu_next_sec;
 
     /* ptrace state */
@@ -237,6 +245,9 @@ typedef struct proc {
     bool         ptrace_syscall_stop;
     bool         ptrace_in_syscall;
     linux_siginfo_t ptrace_siginfo;
+    bool         fpu_used;       /* True once process executes an FPU instruction */
+    struct proc **fast_wait_slot;/* Active generic fast-path wait slot (socket etc.) */
+    void         *fast_wait_chan;/* Channel pointer associated with fast_wait_slot */
 } proc_t;
 
 extern proc_t *g_current;
@@ -244,6 +255,29 @@ extern proc_t  g_procs[MAX_PROCS];
 extern uint32_t g_pid_max;
 extern pid_t   g_next_pid;
 extern uint64_t g_rt_timer_earliest_ns;
+
+#define SCHED_CHAN_HASH_SIZE 512U
+extern uint16_t g_chan_waiters[SCHED_CHAN_HASH_SIZE];
+
+typedef struct sched_hot {
+    uint64_t  min_vruntime;    /* +0  */
+    uint64_t  next_timer_ns;   /* +8  */
+    proc_t   *single_runnable; /* +16 */
+    uint32_t  sm_runnable;     /* +24 */
+    uint32_t  runnable_cnt;    /* +28 */
+    uint32_t  rt_runnable_cnt; /* +32 */
+    uint32_t  sm_multi_wait;   /* +36 */
+    uint32_t  active_groups;   /* +40 */
+    uint32_t  _pad;            /* +44 */
+} sched_hot_t;
+
+extern sched_hot_t g_sched_hot;
+
+static inline bool sched_chan_has_waiters(const void *chan) {
+    uintptr_t x = (uintptr_t)chan;
+    uint32_t h = (uint32_t)(((x >> 4) ^ (x >> 13) ^ (x >> 22)) & (SCHED_CHAN_HASH_SIZE - 1U));
+    return g_chan_waiters[h] != 0;
+}
 
 /* Process management */
 void    proc_init(void);
@@ -281,6 +315,10 @@ void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
 uint32_t sched_runnable_count(void);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
+void    sched_sleep_pipe_fast(proc_t *p, struct pipe_buf *pipe);
+void    sched_wake_pipe_fast(struct pipe_buf *pipe);
+void    sched_sleep_slot_fast(proc_t *p, void *chan, proc_t **slot);
+void    sched_wake_slot_fast(proc_t **slot);
 void    sched_sleep_until(void *chan, uint64_t deadline_ns);
 void    sched_sleep_multi(void *const *chans, int nchans, uint64_t timeout_ns);
 void    sched_stop(void);
