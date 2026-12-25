@@ -235,26 +235,18 @@ _rv_leaf_lseek:
 
 _rv_leaf_ext4_or_tmpfs_write:
     ld      t1, 80(t0)              /* vn->ops */
-    la      t2, g_ext4_vnode_ops
-    beq     t1, t2, 1f
-    /* Restore t2 = fdt->entries[a0].file (reload from cur->fdt) */
-    la      t2, g_current
-    ld      t2, 0(t2)
-    ld      t2, 64(t2)
-    slli    t1, a0, 4
-    add     t2, t2, t1
-    ld      t2, 0(t2)
+    sd      t3, 24(sp)              /* borrow spare slot in 32B frame */
+    la      t3, g_ext4_vnode_ops
+    beq     t1, t3, 1f
+    ld      t3, 24(sp)
     j       _rv_leaf_tmpfs_write
 1:
-    la      t2, g_current
-    ld      t2, 0(t2)
-    ld      t2, 64(t2)
-    slli    t1, a0, 4
-    add     t2, t2, t1
-    ld      t2, 0(t2)
+    ld      t3, 24(sp)
     /* fall through to _rv_leaf_ext4_rw */
 
-/* Pure-asm leaf fast path for cached single-block Ext4 read/write/pread64/pwrite64.
+/* Pure-asm lean inline-copy leaf fast path for cached single-block Ext4 read/write/pread64/pwrite64.
+ * Covers 64B-multiple, 8B-aligned transfers (all iozone 1 KiB / 4 KiB records) with minimal 80B frame
+ * and zero arch_uaccess_copy call overhead.
  * Inputs: t2 = file_t *f, t0 = vnode_t *vn, a7 in {63, 64, 67, 68}. */
 .balign 16
 _rv_leaf_ext4_rw:
@@ -273,11 +265,16 @@ _rv_leaf_ext4_rw:
     la      t1, g_inotify_active
     lwu     t1, 0(t1)
     bnez    t1, _rv_fast_c_go
-    /* Validate len: 1 <= a2 <= 4096 */
+    /* Validate len: 64 <= a2 <= 4096 and (a2 & 63) == 0 */
     beqz    a2, _rv_fast_c_go
+    andi    t1, a2, 63
+    bnez    t1, _rv_fast_c_go
     li      t1, 4096
     bgtu    a2, t1, _rv_fast_c_go
-    /* Validate ubuf: 4096 <= a1 < 0x3FFFFFE000 */
+    /* Validate ubuf: 8B-aligned and 4096 <= a1 < 0x3FFFFFE000 */
+    andi    t1, a1, 7
+    bnez    t1, _rv_fast_c_go
+    li      t1, 4096
     bltu    a1, t1, _rv_fast_c_go
     srli    t1, a1, 13
     addi    t1, t1, 1
@@ -309,76 +306,67 @@ _rv_leaf_ext4_rw:
     lbu     t0, 0(t0)
     beqz    t0, _rv_fast_c_go
 
-    /* Allocate 144B frame (total 176B below kernel_sp; orig t0..t2 @ 144..160) */
-    addi    sp, sp, -144
-    sd      ra,   0(sp)
-    sd      a0,   8(sp)
-    sd      a1,  16(sp)
-    sd      a2,  24(sp)
-    sd      a3,  32(sp)
-    sd      a4,  40(sp)
-    sd      a5,  48(sp)
-    sd      a6,  56(sp)
-    sd      a7,  64(sp)
-    sd      t3,  72(sp)
-    sd      t4,  80(sp)
-    sd      t5,  88(sp)
-    sd      t6,  96(sp)
-    sd      s0, 104(sp)
-    sd      s1, 112(sp)
-    sd      s2, 120(sp)
-    sd      s3, 128(sp)
-    sd      s4, 136(sp)
+    /* Allocate minimal 80B frame (total 112B below kernel_sp; orig t0..t2 @ 80..96(sp)) */
+    addi    sp, sp, -80
+    sd      t3, 24(sp)
+    sd      t4, 32(sp)
+    sd      t5, 40(sp)
+    sd      t6, 48(sp)
+    sd      s0, 56(sp)
+    sd      s1, 64(sp)
+    sd      s2, 72(sp)
 
     mv      s0, t2                  /* s0 = f */
     ld      s1, 24(s0)              /* s1 = vn */
-    ld      s2, 96(s1)              /* s2 = ed = vn->fs_data */
-    beqz    s2, .Lrv_e4_bail
+    ld      t2, 96(s1)              /* t2 = ed = vn->fs_data */
+    beqz    t2, .Lrv_e4_bail
 
-    /* Compute off into s4 */
+    /* Compute off into t1 */
     addi    t0, a7, -67
     beqz    t0, .Lrv_e4_use_a3
     addi    t0, a7, -68
     beqz    t0, .Lrv_e4_use_a3
-    ld      s4, 16(s0)              /* f->offset */
+    ld      t1, 16(s0)              /* f->offset */
     j       .Lrv_e4_off_ok
 .Lrv_e4_use_a3:
-    mv      s4, a3
+    mv      t1, a3
 .Lrv_e4_off_ok:
-    bltz    s4, .Lrv_e4_bail
-    /* boff = s4 & 4095; require boff + len <= 4096 */
-    slli    t0, s4, 52
+    bltz    t1, .Lrv_e4_bail
+    /* boff = t1 & 4095; require (boff & 7) == 0 && boff + len <= 4096 */
+    slli    t0, t1, 52
     srli    t0, t0, 52              /* t0 = boff */
-    add     t1, t0, a2
-    li      t3, 4096
-    bgtu    t1, t3, .Lrv_e4_bail
+    andi    t3, t0, 7
+    bnez    t3, .Lrv_e4_bail
+    add     t3, t0, a2
+    li      t4, 4096
+    bgtu    t3, t4, .Lrv_e4_bail
 
-    /* For read/pread64: require s4 < vn->size && s4 + len <= vn->size */
-    addi    t1, a7, -63
-    beqz    t1, .Lrv_e4_chk_sz
-    addi    t1, a7, -67
-    beqz    t1, .Lrv_e4_chk_sz
+    /* For read/pread64: require off < vn->size && off + len <= vn->size */
+    addi    t3, a7, -63
+    beqz    t3, .Lrv_e4_chk_sz
+    addi    t3, a7, -67
+    beqz    t3, .Lrv_e4_chk_sz
     j       .Lrv_e4_sz_ok
 .Lrv_e4_chk_sz:
-    ld      t1, 40(s1)              /* vn->size */
-    bge     s4, t1, .Lrv_e4_bail
-    add     t3, s4, a2
-    bgt     t3, t1, .Lrv_e4_bail
+    ld      t3, 40(s1)              /* vn->size */
+    bge     t1, t3, .Lrv_e4_bail
+    add     t4, t1, a2
+    bgt     t4, t3, .Lrv_e4_bail
 .Lrv_e4_sz_ok:
     /* Check ed->bc_gen == g_bcache_evict_gen and lookup b = ed->bc_ptrs[lblk] */
-    la      t1, g_bcache_evict_gen
-    ld      t1, 0(t1)
-    ld      t3, 160(s2)             /* ed->bc_gen */
-    bne     t1, t3, .Lrv_e4_bail
-    srli    t1, s4, 12              /* lblk */
-    lwu     t3, 168(s2)             /* ed->bc_cap */
-    bgeu    t1, t3, .Lrv_e4_bail
-    ld      t3, 176(s2)             /* ed->bc_ptrs */
-    beqz    t3, .Lrv_e4_bail
-    slli    t1, t1, 3
-    add     t3, t3, t1
-    ld      s3, 0(t3)               /* s3 = b */
-    beqz    s3, .Lrv_e4_bail
+    la      t3, g_bcache_evict_gen
+    ld      t3, 0(t3)
+    ld      t4, 160(t2)             /* ed->bc_gen */
+    bne     t3, t4, .Lrv_e4_bail
+    srli    t3, t1, 12              /* lblk */
+    lwu     t4, 168(t2)             /* ed->bc_cap */
+    bgeu    t3, t4, .Lrv_e4_bail
+    ld      t4, 176(t2)             /* ed->bc_ptrs */
+    beqz    t4, .Lrv_e4_bail
+    slli    t3, t3, 3
+    add     t4, t4, t3
+    ld      s2, 0(t4)               /* s2 = b */
+    beqz    s2, .Lrv_e4_bail
 
     /* Check cached realtime second is still valid */
     rdtime  t3
@@ -388,51 +376,64 @@ _rv_leaf_ext4_rw:
     blez    t4, .Lrv_e4_bail
 
     /* Compute kernel buffer pointer kptr = b->data + boff */
-    ld      t1, 16(s3)              /* b->data */
-    add     t1, t1, t0              /* t1 = kptr */
+    ld      t4, 16(s2)              /* b->data */
+    add     t4, t4, t0              /* t4 = kptr */
 
-    /* Save sstatus/sscratch/sepc, enable SUM (bit 18), zero sscratch during copy */
-    csrr    t3, sstatus
-    csrrw   t4, sscratch, zero
-    csrr    t5, sepc
-    addi    sp, sp, -32
-    sd      t3, 0(sp)               /* saved sstatus */
-    sd      t4, 8(sp)               /* saved user_sp */
-    sd      t5, 16(sp)              /* saved sepc */
-    li      t5, 1
-    slli    t5, t5, 18              /* SSTATUS_SUM */
-    or      t5, t3, t5
-    csrw    sstatus, t5
-
-    /* Select copy direction: read => dst=ubuf(a1), src=kptr(t1); write => dst=kptr(t1), src=ubuf(a1) */
-    addi    t5, a7, -63
-    beqz    t5, .Lrv_e4_do_rd
-    addi    t5, a7, -67
-    beqz    t5, .Lrv_e4_do_rd
-    mv      a0, t1                  /* dst = kptr */
-    /* a1 already = ubuf, a2 already = len */
-    j       .Lrv_e4_copy
-.Lrv_e4_do_rd:
-    mv      a0, a1                  /* dst = ubuf */
-    mv      a1, t1                  /* src = kptr */
-.Lrv_e4_copy:
-    call    arch_uaccess_copy
-    mv      t5, a0                  /* save copy rc */
-    ld      t6, 16(sp)              /* restore sepc if nested fault overwrote it */
+    /* Save sepc/sstatus/sscratch and zero sscratch so nested page faults act as kernel traps */
     csrr    t3, sepc
-    beq     t6, t3, .Lrv_e4_sepc_ok
-    csrw    sepc, t6
-.Lrv_e4_sepc_ok:
-    ld      t3, 0(sp)               /* restore sstatus */
-    ld      t4, 8(sp)               /* restore user_sp */
-    addi    sp, sp, 32
-    csrw    sstatus, t3
-    csrw    sscratch, t4
-    bnez    t5, .Lrv_e4_bail
+    sd      t3, 0(sp)
+    csrr    t3, sstatus
+    sd      t3, 8(sp)
+    csrrw   t5, sscratch, zero
+    sd      t5, 16(sp)              /* user_sp */
 
-    /* Copy succeeded! Commit metadata using preserved s0..s4 and saved a2/a7 */
-    ld      a2, 24(sp)
-    ld      a7, 64(sp)
+    /* Ensure SSTATUS_SUM (bit 18) is set */
+    li      t5, 1
+    slli    t5, t5, 18
+    and     t6, t3, t5
+    bnez    t6, 1f
+    or      t3, t3, t5
+    csrw    sstatus, t3
+1:
+    /* Select copy direction: t3 = dst, t4 = src */
+    addi    t5, a7, -63
+    beqz    t5, .Lrv_e4_dir_rd
+    addi    t5, a7, -67
+    beqz    t5, .Lrv_e4_dir_rd
+    mv      t3, t4                  /* dst = kptr */
+    mv      t4, a1                  /* src = ubuf */
+    j       .Lrv_e4_copy
+.Lrv_e4_dir_rd:
+    mv      t3, a1                  /* dst = ubuf */
+    /* t4 already = kptr (src) */
+.Lrv_e4_copy:
+    la      t5, .Lrv_e4_fault
+    la      t0, g_uaccess_fixup_pc
+    sd      t5, 0(t0)
+    add     t5, t3, a2              /* end = dst + len (len >= 64, multiple of 64) */
+.Lrv_e4_loop64:
+    ld      t6,  0(t4)
+    sd      t6,  0(t3)
+    ld      t6,  8(t4)
+    sd      t6,  8(t3)
+    ld      t6, 16(t4)
+    sd      t6, 16(t3)
+    ld      t6, 24(t4)
+    sd      t6, 24(t3)
+    ld      t6, 32(t4)
+    sd      t6, 32(t3)
+    ld      t6, 40(t4)
+    sd      t6, 40(t3)
+    ld      t6, 48(t4)
+    sd      t6, 48(t3)
+    ld      t6, 56(t4)
+    sd      t6, 56(t3)
+    addi    t4, t4, 64
+    addi    t3, t3, 64
+    bne     t3, t5, .Lrv_e4_loop64
+    sd      zero, 0(t0)             /* disarm g_uaccess_fixup_pc */
+
+    /* Copy succeeded! Commit metadata (t1 = off, t2 = ed, s0 = f, s1 = vn, s2 = b) */
     la      t4, g_rt_sec_cached
     ld      t4, 0(t4)               /* t4 = now_sec */
 
@@ -441,82 +442,89 @@ _rv_leaf_ext4_rw:
     addi    t0, a7, -67
     beqz    t0, .Lrv_e4_commit_prd
     /* Write / pwrite64 commit */
-    lbu     t0, 24(s3)              /* b->dirty */
+    lbu     t0, 24(s2)              /* b->dirty */
     bnez    t0, 1f
     li      t0, 1
-    sb      t0, 24(s3)
+    sb      t0, 24(s2)
 1:
-    add     t1, s4, a2              /* end = off + len */
+    add     t3, t1, a2              /* end = off + len */
     ld      t0, 40(s1)              /* vn->size */
-    ble     t1, t0, 2f
-    sd      t1, 40(s1)
+    ble     t3, t0, 2f
+    sd      t3, 40(s1)
 2:
     sd      t4, 56(s1)              /* vn->mtime */
     sd      t4, 64(s1)              /* vn->ctime */
     li      t0, 1
-    sb      t0, 132(s2)             /* ed->dirty = true */
+    sb      t0, 132(t2)             /* ed->dirty = true */
     addi    t0, a7, -64             /* SYS_write updates f->offset */
     bnez    t0, .Lrv_e4_done
-    sd      t1, 16(s0)
+    sd      t3, 16(s0)
     j       .Lrv_e4_done
 
 .Lrv_e4_commit_rd:
-    add     t1, s4, a2
-    sd      t1, 16(s0)              /* f->offset += len */
+    add     t3, t1, a2
+    sd      t3, 16(s0)              /* f->offset += len */
 .Lrv_e4_commit_prd:
-    /* Update vn->atime only if needed and not MS_NOATIME/O_NOATIME/MS_RDONLY */
     lwu     t0, 4(s0)               /* f->flags */
-    li      t1, 0x40000             /* O_NOATIME (01000000) */
-    and     t0, t0, t1
+    li      t3, 0x40000             /* O_NOATIME */
+    and     t0, t0, t3
     bnez    t0, .Lrv_e4_done
     ld      t0, 48(s1)              /* vn->atime */
-    ld      t1, 56(s1)              /* vn->mtime */
-    ble     t0, t1, 1f
-    ld      t1, 64(s1)              /* vn->ctime */
-    bgt     t0, t1, .Lrv_e4_done
+    ld      t3, 56(s1)              /* vn->mtime */
+    ble     t0, t3, 1f
+    ld      t3, 64(s1)              /* vn->ctime */
+    bgt     t0, t3, .Lrv_e4_done
 1:
     sd      t4, 48(s1)
 .Lrv_e4_done:
     mv      a0, a2                  /* return len */
-    ld      ra,   0(sp)
-    ld      a1,  16(sp)
-    ld      a3,  32(sp)
-    ld      a4,  40(sp)
-    ld      a5,  48(sp)
-    ld      a6,  56(sp)
-    ld      a7,  64(sp)
-    ld      t3,  72(sp)
-    ld      t4,  80(sp)
-    ld      t5,  88(sp)
-    ld      t6,  96(sp)
-    ld      s0, 104(sp)
-    ld      s1, 112(sp)
-    ld      s2, 120(sp)
-    ld      s3, 128(sp)
-    ld      s4, 136(sp)
-    addi    sp, sp, 144
-    j       _rv_leaf_ret_fast
+    ld      t0, 0(sp)
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    ld      t0, 8(sp)
+    csrr    t1, sstatus
+    beq     t0, t1, 1f
+    csrw    sstatus, t0
+1:
+    addi    t0, sp, 112
+    csrw    sscratch, t0            /* restore sscratch = kernel_sp */
+    ld      t3, 24(sp)
+    ld      t4, 32(sp)
+    ld      t5, 40(sp)
+    ld      t6, 48(sp)
+    ld      s0, 56(sp)
+    ld      s1, 64(sp)
+    ld      s2, 72(sp)
+    ld      t0, 80(sp)
+    ld      t1, 88(sp)
+    ld      t2, 96(sp)
+    ld      sp, 16(sp)              /* sp = user_sp */
+    sret
 
+.Lrv_e4_fault:
+    la      t0, g_uaccess_fixup_pc
+    sd      zero, 0(t0)
+    ld      t0, 0(sp)
+    csrr    t1, sepc
+    beq     t0, t1, 1f
+    csrw    sepc, t0
+1:
+    ld      t0, 8(sp)
+    csrr    t1, sstatus
+    beq     t0, t1, 2f
+    csrw    sstatus, t0
+2:
+    ld      t0, 16(sp)
+    csrw    sscratch, t0
 .Lrv_e4_bail:
-    ld      ra,   0(sp)
-    ld      a0,   8(sp)
-    ld      a1,  16(sp)
-    ld      a2,  24(sp)
-    ld      a3,  32(sp)
-    ld      a4,  40(sp)
-    ld      a5,  48(sp)
-    ld      a6,  56(sp)
-    ld      a7,  64(sp)
-    ld      t3,  72(sp)
-    ld      t4,  80(sp)
-    ld      t5,  88(sp)
-    ld      t6,  96(sp)
-    ld      s0, 104(sp)
-    ld      s1, 112(sp)
-    ld      s2, 120(sp)
-    ld      s3, 128(sp)
-    ld      s4, 136(sp)
-    addi    sp, sp, 144
+    ld      t3, 24(sp)
+    ld      t4, 32(sp)
+    ld      t5, 40(sp)
+    ld      t6, 48(sp)
+    ld      s0, 56(sp)
+    ld      s1, 64(sp)
+    ld      s2, 72(sp)
+    addi    sp, sp, 80
     j       _rv_fast_c_go
 
 _rv_fast_c_go:
@@ -1181,13 +1189,15 @@ _rv_leaf_unlinkat:
     la      t1, g_last_dir
     ld      t0, 152(t1)             /* dir_tn = g_last_dir.fast_dir_tn (tmpfs_rw, !fs_flags, !inotify, !xattr) */
     beqz    t0, _rv_fast_c_go
-    lhu     t0, 184(t1)             /* prefix_len = path_len + 1 (>= 3) */
-    slli    t2, a1, 52
-    srli    t2, t2, 52
-    add     t2, t2, t0
-    li      t0, 4087                /* (a1 & 4095) + prefix_len + 8 <= 4095 (also keeps a1+7 in-page) */
-    bgtu    t2, t0, _rv_fast_c_go
-    ld      t0, 152(t1)             /* reload dir_tn */
+    lhu     t2, 184(t1)             /* prefix_len = path_len + 1 (>= 3) */
+    sd      t3, 24(sp)              /* temporarily stash t3 to check in-page without clobbering t0/t2 */
+    slli    t3, a1, 52
+    srli    t3, t3, 52
+    add     t3, t3, t2
+    addi    t3, t3, 8
+    srli    t3, t3, 12              /* (a1 & 4095) + prefix_len + 8 <= 4095 */
+    bnez    t3, .Lrv_ul_pre_bail
+    ld      t3, 24(sp)
 
     /* Allocate 64B frame (total 96B below kernel_sp; orig t0..t2 @ 64..80) */
     addi    sp, sp, -64
@@ -1207,8 +1217,7 @@ _rv_leaf_unlinkat:
     la      t5, g_uaccess_fixup_pc
     sd      t3, 0(t5)
 
-    /* Fast overlapping-8B prefix match for prefix_len <= 16 (covers /tmp/, /tmp/lmbench/, etc.) */
-    lhu     t2, 184(t1)             /* plen = g_last_dir.prefix_len (>= 3) */
+    /* Fast overlapping-8B prefix match for prefix_len <= 16 (t2 already holds plen!) */
     li      t6, 8
     bltu    t2, t6, .Lrv_ul_pfx_lt8
     li      t6, 16
@@ -1371,6 +1380,9 @@ _rv_leaf_unlinkat:
     li      a0, 0
     j       _rv_leaf_unlink_ret
 
+.Lrv_ul_pre_bail:
+    ld      t3, 24(sp)
+    j       _rv_fast_c_go
 _rv_leaf_unlink_fault:
     la      t5, g_uaccess_fixup_pc
     sd      zero, 0(t5)
@@ -1491,6 +1503,10 @@ _rv_fast_tag34:
     sd      t0, 0(t3)
     sd      t2, 8(t3)
     sd      t4, 16(t3)
+    la      t1, g_current
+    ld      t1, 0(t1)
+    li      t5, 1
+    sb      t5, 55(t1)              /* cur->sig_dirty = 1 */
 5:
     li      a0, 0
     j       _rv_leaf_sa_ret
@@ -4327,6 +4343,99 @@ arch_zero_page:
     sd      zero, 120(a0)
     addi    a0, a0, 128
     bne     a0, t1, .L_rv_zp_sd128
+    ret
+
+/* Fast arbitrary-length zeroing via Zicboz (cbo.zero 64B cache blocks).
+ * Caller guarantees g_rv_has_cboz != 0. Returns original dst in a0. */
+.balign 64
+.global arch_fast_zero
+arch_fast_zero:
+    mv      t5, a0
+    beqz    a1, .L_rv_fz_ret
+    /* Head align a0 up to 64-byte boundary */
+    andi    t0, a0, 63
+    beqz    t0, .L_rv_fz_blk256
+    li      t1, 64
+    sub     t0, t1, t0
+    bgeu    a1, t0, 1f
+    mv      t0, a1
+1:
+    sub     a1, a1, t0
+    andi    t1, a0, 7
+    beqz    t1, .L_rv_fz_head8
+    li      t1, 8
+    andi    t2, a0, 7
+    sub     t2, t1, t2
+    bgeu    t0, t2, 2f
+    mv      t2, t0
+2:
+    sub     t0, t0, t2
+.L_rv_fz_hb:
+    sb      zero, 0(a0)
+    addi    a0, a0, 1
+    addi    t2, t2, -1
+    bnez    t2, .L_rv_fz_hb
+.L_rv_fz_head8:
+    andi    t2, t0, -8
+    beqz    t2, .L_rv_fz_hb_tail
+    add     t3, a0, t2
+    andi    t0, t0, 7
+.L_rv_fz_h8_loop:
+    sd      zero, 0(a0)
+    addi    a0, a0, 8
+    bne     a0, t3, .L_rv_fz_h8_loop
+.L_rv_fz_hb_tail:
+    beqz    t0, .L_rv_fz_blk256
+.L_rv_fz_ht_loop:
+    sb      zero, 0(a0)
+    addi    a0, a0, 1
+    addi    t0, t0, -1
+    bnez    t0, .L_rv_fz_ht_loop
+
+.L_rv_fz_blk256:
+    li      t1, 256
+    bltu    a1, t1, .L_rv_fz_blk64
+.L_rv_fz_256_loop:
+    .word   0x0045200f              /* cbo.zero 0(a0) */
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    .word   0x0045200f
+    addi    a0, a0, 64
+    addi    a1, a1, -256
+    bgeu    a1, t1, .L_rv_fz_256_loop
+
+.L_rv_fz_blk64:
+    li      t1, 64
+    bltu    a1, t1, .L_rv_fz_tail8
+.L_rv_fz_64_loop:
+    .word   0x0045200f              /* cbo.zero 0(a0) */
+    addi    a0, a0, 64
+    addi    a1, a1, -64
+    bgeu    a1, t1, .L_rv_fz_64_loop
+
+.L_rv_fz_tail8:
+    andi    t2, a1, -8
+    beqz    t2, .L_rv_fz_tail1
+    add     t3, a0, t2
+    andi    a1, a1, 7
+.L_rv_fz_t8_loop:
+    sd      zero, 0(a0)
+    addi    a0, a0, 8
+    bne     a0, t3, .L_rv_fz_t8_loop
+
+.L_rv_fz_tail1:
+    beqz    a1, .L_rv_fz_ret
+.L_rv_fz_t1_loop:
+    sb      zero, 0(a0)
+    addi    a0, a0, 1
+    addi    a1, a1, -1
+    bnez    a1, .L_rv_fz_t1_loop
+
+.L_rv_fz_ret:
+    mv      a0, t5
     ret
 
 .balign 64

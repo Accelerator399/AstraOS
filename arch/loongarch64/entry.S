@@ -280,25 +280,18 @@ _la_leaf_lseek:
 
 _la_leaf_ext4_or_tmpfs_write:
     ld.d    $t1, $t0, 80            /* vn->ops */
-    la.local $t2, g_ext4_vnode_ops
-    beq     $t1, $t2, 1f
-    la.local $t2, g_current
-    ld.d    $t2, $t2, 0
-    ld.d    $t2, $t2, 64
-    slli.d  $t1, $a0, 4
-    add.d   $t2, $t2, $t1
-    ld.d    $t2, $t2, 0
+    st.d    $t3, $sp, 24            /* borrow spare slot in 32B frame */
+    la.local $t3, g_ext4_vnode_ops
+    beq     $t1, $t3, 1f
+    ld.d    $t3, $sp, 24
     b       _la_leaf_tmpfs_write
 1:
-    la.local $t2, g_current
-    ld.d    $t2, $t2, 0
-    ld.d    $t2, $t2, 64
-    slli.d  $t1, $a0, 4
-    add.d   $t2, $t2, $t1
-    ld.d    $t2, $t2, 0
+    ld.d    $t3, $sp, 24
     /* fall through to _la_leaf_ext4_rw */
 
-/* Pure-asm leaf fast path for cached single-block Ext4 read/write/pread64/pwrite64.
+/* Pure-asm lean inline-copy leaf fast path for cached single-block Ext4 read/write/pread64/pwrite64.
+ * Covers 64B-multiple, 8B-aligned transfers (all iozone 1 KiB / 4 KiB records) with LASX 256B copy,
+ * minimal 128B frame, and zero arch_uaccess_copy call overhead.
  * Inputs: $t2 = file_t *f, $t0 = vnode_t *vn, $a7 in {63, 64, 67, 68}. */
 .balign 16
 _la_leaf_ext4_rw:
@@ -317,11 +310,16 @@ _la_leaf_ext4_rw:
     la.local $t1, g_inotify_active
     ld.wu   $t1, $t1, 0
     bnez    $t1, _la_fast_c_go
-    /* Validate len: 1 <= $a2 <= 4096 */
+    /* Validate len: 64 <= $a2 <= 4096 and ($a2 & 63) == 0 */
     beqz    $a2, _la_fast_c_go
+    andi    $t1, $a2, 63
+    bnez    $t1, _la_fast_c_go
     li.w    $t1, 4096
     bltu    $t1, $a2, _la_fast_c_go
-    /* Validate ubuf: 4096 <= $a1 < 0x3FFFFFE000 */
+    /* Validate ubuf: 8B-aligned and 4096 <= $a1 < 0x3FFFFFE000 */
+    andi    $t1, $a1, 7
+    bnez    $t1, _la_fast_c_go
+    li.w    $t1, 4096
     bltu    $a1, $t1, _la_fast_c_go
     srli.d  $t1, $a1, 13
     addi.d  $t1, $t1, 1
@@ -353,77 +351,67 @@ _la_leaf_ext4_rw:
     ld.bu   $t0, $t0, 0
     beqz    $t0, _la_fast_c_go
 
-    /* Allocate 160B frame (total 192B below kernel_sp; orig $t0..$t2 @ 160..176) */
-    addi.d  $sp, $sp, -160
-    st.d    $ra, $sp,   0
-    st.d    $a0, $sp,   8
-    st.d    $a1, $sp,  16
-    st.d    $a2, $sp,  24
-    st.d    $a3, $sp,  32
-    st.d    $a4, $sp,  40
-    st.d    $a5, $sp,  48
-    st.d    $a6, $sp,  56
-    st.d    $a7, $sp,  64
-    st.d    $t3, $sp,  72
-    st.d    $t4, $sp,  80
-    st.d    $t5, $sp,  88
-    st.d    $t6, $sp,  96
-    st.d    $t7, $sp, 104
-    st.d    $t8, $sp, 112
-    st.d    $s0, $sp, 120
-    st.d    $s1, $sp, 128
-    st.d    $s2, $sp, 136
-    st.d    $s3, $sp, 144
-    st.d    $s4, $sp, 152
+    /* Allocate 128B frame (total 160B below kernel_sp; orig $t0..$t2 @ 128..144;
+     * 80 = saved CSR_EUEN, 96..127 = saved $xr0 when saved_euen & 1). */
+    addi.d  $sp, $sp, -128
+    st.d    $t3, $sp, 24
+    st.d    $t4, $sp, 32
+    st.d    $t5, $sp, 40
+    st.d    $t6, $sp, 48
+    st.d    $s0, $sp, 56
+    st.d    $s1, $sp, 64
+    st.d    $s2, $sp, 72
 
     move    $s0, $t2                /* $s0 = f */
     ld.d    $s1, $s0, 24            /* $s1 = vn */
-    ld.d    $s2, $s1, 96            /* $s2 = ed = vn->fs_data */
-    beqz    $s2, .Lla_e4_bail
+    ld.d    $t2, $s1, 96            /* $t2 = ed = vn->fs_data */
+    beqz    $t2, .Lla_e4_bail
 
-    /* Compute off into $s4 */
+    /* Compute off into $t1 */
     addi.d  $t0, $a7, -67
     beqz    $t0, .Lla_e4_use_a3
     addi.d  $t0, $a7, -68
     beqz    $t0, .Lla_e4_use_a3
-    ld.d    $s4, $s0, 16            /* f->offset */
+    ld.d    $t1, $s0, 16            /* f->offset */
     b       .Lla_e4_off_ok
 .Lla_e4_use_a3:
-    move    $s4, $a3
+    move    $t1, $a3
 .Lla_e4_off_ok:
-    blt     $s4, $zero, .Lla_e4_bail
-    /* boff = $s4 & 4095; require boff + len <= 4096 */
-    andi    $t0, $s4, 4095          /* LA64 andi is 12-bit zero-extended! */
-    add.d   $t1, $t0, $a2
-    li.w    $t3, 4096
-    bltu    $t3, $t1, .Lla_e4_bail
+    blt     $t1, $zero, .Lla_e4_bail
+    /* boff = $t1 & 4095; require (boff & 7) == 0 && boff + len <= 4096 */
+    andi    $t0, $t1, 4095
+    andi    $t3, $t0, 7
+    bnez    $t3, .Lla_e4_bail
+    add.d   $t3, $t0, $a2
+    li.w    $t4, 4096
+    bltu    $t4, $t3, .Lla_e4_bail
 
-    /* For read/pread64: require $s4 < vn->size && $s4 + len <= vn->size */
-    addi.d  $t1, $a7, -63
-    beqz    $t1, .Lla_e4_chk_sz
-    addi.d  $t1, $a7, -67
-    beqz    $t1, .Lla_e4_chk_sz
+    /* For read/pread64: require off < vn->size && off + len <= vn->size */
+    addi.d  $t3, $a7, -63
+    beqz    $t3, .Lla_e4_chk_sz
+    addi.d  $t3, $a7, -67
+    beqz    $t3, .Lla_e4_chk_sz
     b       .Lla_e4_sz_ok
 .Lla_e4_chk_sz:
-    ld.d    $t1, $s1, 40            /* vn->size */
-    bge     $s4, $t1, .Lla_e4_bail
-    add.d   $t3, $s4, $a2
-    blt     $t1, $t3, .Lla_e4_bail
+    ld.d    $t3, $s1, 40            /* vn->size */
+    bge     $t1, $t3, .Lla_e4_bail
+    add.d   $t4, $t1, $a2
+    blt     $t3, $t4, .Lla_e4_bail
 .Lla_e4_sz_ok:
     /* Check ed->bc_gen == g_bcache_evict_gen and lookup b = ed->bc_ptrs[lblk] */
-    la.local $t1, g_bcache_evict_gen
-    ld.d    $t1, $t1, 0
-    ld.d    $t3, $s2, 160           /* ed->bc_gen */
-    bne     $t1, $t3, .Lla_e4_bail
-    srli.d  $t1, $s4, 12            /* lblk */
-    ld.wu   $t3, $s2, 168           /* ed->bc_cap */
-    bgeu    $t1, $t3, .Lla_e4_bail
-    ld.d    $t3, $s2, 176           /* ed->bc_ptrs */
-    beqz    $t3, .Lla_e4_bail
-    slli.d  $t1, $t1, 3
-    add.d   $t3, $t3, $t1
-    ld.d    $s3, $t3, 0             /* $s3 = b */
-    beqz    $s3, .Lla_e4_bail
+    la.local $t3, g_bcache_evict_gen
+    ld.d    $t3, $t3, 0
+    ld.d    $t4, $t2, 160           /* ed->bc_gen */
+    bne     $t3, $t4, .Lla_e4_bail
+    srli.d  $t3, $t1, 12            /* lblk */
+    ld.wu   $t4, $t2, 168           /* ed->bc_cap */
+    bgeu    $t3, $t4, .Lla_e4_bail
+    ld.d    $t4, $t2, 176           /* ed->bc_ptrs */
+    beqz    $t4, .Lla_e4_bail
+    slli.d  $t3, $t3, 3
+    add.d   $t4, $t4, $t3
+    ld.d    $s2, $t4, 0             /* $s2 = b */
+    beqz    $s2, .Lla_e4_bail
 
     /* Check cached realtime second is still valid */
     rdtime.d $t3, $zero
@@ -433,50 +421,123 @@ _la_leaf_ext4_rw:
     bge     $zero, $t4, .Lla_e4_bail
 
     /* Compute kernel buffer pointer kptr = b->data + boff */
-    ld.d    $t1, $s3, 16            /* b->data */
-    add.d   $t1, $t1, $t0           /* $t1 = kptr */
+    ld.d    $t4, $s2, 16            /* b->data */
+    add.d   $t4, $t4, $t0           /* $t4 = kptr */
 
-    /* Zero CSR_SAVE0 across arch_uaccess_copy so nested faults act as kernel traps;
-     * also save/restore CSR_ERA and CSR_PRMD in case a demand page fault overwrites them. */
-    addi.d  $sp, $sp, -32
-    move    $t4, $zero
-    csrwr   $t4, CSR_SAVE0
-    st.d    $t4, $sp, 0             /* saved user_sp */
-    csrrd   $t4, CSR_ERA
-    st.d    $t4, $sp, 8             /* saved CSR_ERA */
-    csrrd   $t4, CSR_PRMD
-    st.d    $t4, $sp, 16            /* saved CSR_PRMD */
-
-    addi.d  $t5, $a7, -63
-    beqz    $t5, .Lla_e4_do_rd
-    addi.d  $t5, $a7, -67
-    beqz    $t5, .Lla_e4_do_rd
-    move    $a0, $t1                /* dst = kptr */
-    b       .Lla_e4_copy
-.Lla_e4_do_rd:
-    move    $a0, $a1                /* dst = ubuf */
-    move    $a1, $t1                /* src = kptr */
-.Lla_e4_copy:
-    bl      arch_uaccess_copy
-    move    $t5, $a0
-    ld.d    $t4, $sp, 8
+    /* Save CSR_ERA, CSR_PRMD, CSR_SAVE0 and zero CSR_SAVE0 so nested faults run as kernel traps */
     csrrd   $t3, CSR_ERA
-    beq     $t4, $t3, .Lla_e4_era_ok
-    csrwr   $t4, CSR_ERA
-.Lla_e4_era_ok:
-    ld.d    $t4, $sp, 16
+    st.d    $t3, $sp, 0
     csrrd   $t3, CSR_PRMD
-    beq     $t4, $t3, .Lla_e4_prmd_ok
-    csrwr   $t4, CSR_PRMD
-.Lla_e4_prmd_ok:
-    ld.d    $t4, $sp, 0
-    addi.d  $sp, $sp, 32
-    csrwr   $t4, CSR_SAVE0
-    bnez    $t5, .Lla_e4_bail
+    st.d    $t3, $sp, 8
+    move    $t3, $zero
+    csrwr   $t3, CSR_SAVE0
+    st.d    $t3, $sp, 16            /* user_sp */
 
-    /* Copy succeeded! Commit metadata */
-    ld.d    $a2, $sp, 24
-    ld.d    $a7, $sp, 64
+    /* Select copy direction: $t3 = dst, $t4 = src */
+    addi.d  $t5, $a7, -63
+    beqz    $t5, .Lla_e4_dir_rd
+    addi.d  $t5, $a7, -67
+    beqz    $t5, .Lla_e4_dir_rd
+    move    $t3, $t4                /* dst = kptr */
+    move    $t4, $a1                /* src = ubuf */
+    b       .Lla_e4_copy_sel
+.Lla_e4_dir_rd:
+    move    $t3, $a1                /* dst = ubuf */
+    /* $t4 already = kptr (src) */
+.Lla_e4_copy_sel:
+    la.local $t0, g_la_has_lasx
+    ld.wu   $t0, $t0, 0
+    beqz    $t0, .Lla_e4_sc_start
+
+    /* LASX 256-byte/64-byte inline copy */
+    csrrd   $t5, CSR_EUEN
+    st.d    $t5, $sp, 80            /* saved CSR_EUEN */
+    ori     $t6, $t5, 0x7
+    csrwr   $t6, CSR_EUEN
+    andi    $t6, $t5, 1             /* CSR_EUEN.FPE set => preserve $xr0 */
+    beqz    $t6, 1f
+    xvst    $xr0, $sp, 96
+1:
+    la.local $t5, .Lla_e4_lasx_fault
+    la.local $t0, g_uaccess_fixup_pc
+    st.d    $t5, $t0, 0
+
+    move    $t6, $a2                /* remaining bytes (multiple of 64) */
+    srli.d  $t5, $t6, 8             /* count of 256B blocks */
+    beqz    $t5, .Lla_e4_lasx_64_chk
+    slli.d  $t5, $t5, 8
+    add.d   $t5, $t3, $t5
+    andi    $t6, $t6, 255
+.Lla_e4_lasx_256:
+    xvld    $xr0, $t4,   0
+    xvst    $xr0, $t3,   0
+    xvld    $xr0, $t4,  32
+    xvst    $xr0, $t3,  32
+    xvld    $xr0, $t4,  64
+    xvst    $xr0, $t3,  64
+    xvld    $xr0, $t4,  96
+    xvst    $xr0, $t3,  96
+    xvld    $xr0, $t4, 128
+    xvst    $xr0, $t3, 128
+    xvld    $xr0, $t4, 160
+    xvst    $xr0, $t3, 160
+    xvld    $xr0, $t4, 192
+    xvst    $xr0, $t3, 192
+    xvld    $xr0, $t4, 224
+    xvst    $xr0, $t3, 224
+    addi.d  $t4, $t4, 256
+    addi.d  $t3, $t3, 256
+    bne     $t3, $t5, .Lla_e4_lasx_256
+.Lla_e4_lasx_64_chk:
+    beqz    $t6, .Lla_e4_lasx_ok
+    add.d   $t5, $t3, $t6
+.Lla_e4_lasx_64:
+    xvld    $xr0, $t4,  0
+    xvst    $xr0, $t3,  0
+    xvld    $xr0, $t4, 32
+    xvst    $xr0, $t3, 32
+    addi.d  $t4, $t4, 64
+    addi.d  $t3, $t3, 64
+    bne     $t3, $t5, .Lla_e4_lasx_64
+.Lla_e4_lasx_ok:
+    st.d    $zero, $t0, 0           /* disarm g_uaccess_fixup_pc */
+    ld.d    $t5, $sp, 80            /* restore $xr0 if saved, then CSR_EUEN */
+    andi    $t6, $t5, 1
+    beqz    $t6, 2f
+    xvld    $xr0, $sp, 96
+2:
+    csrwr   $t5, CSR_EUEN
+    b       .Lla_e4_commit
+
+.Lla_e4_sc_start:
+    la.local $t5, .Lla_e4_sc_fault
+    la.local $t0, g_uaccess_fixup_pc
+    st.d    $t5, $t0, 0
+    add.d   $t5, $t3, $a2
+.Lla_e4_sc_64:
+    ld.d    $t6, $t4,  0
+    st.d    $t6, $t3,  0
+    ld.d    $t6, $t4,  8
+    st.d    $t6, $t3,  8
+    ld.d    $t6, $t4, 16
+    st.d    $t6, $t3, 16
+    ld.d    $t6, $t4, 24
+    st.d    $t6, $t3, 24
+    ld.d    $t6, $t4, 32
+    st.d    $t6, $t3, 32
+    ld.d    $t6, $t4, 40
+    st.d    $t6, $t3, 40
+    ld.d    $t6, $t4, 48
+    st.d    $t6, $t3, 48
+    ld.d    $t6, $t4, 56
+    st.d    $t6, $t3, 56
+    addi.d  $t4, $t4, 64
+    addi.d  $t3, $t3, 64
+    bne     $t3, $t5, .Lla_e4_sc_64
+    st.d    $zero, $t0, 0           /* disarm g_uaccess_fixup_pc */
+
+.Lla_e4_commit:
+    /* Copy succeeded! Commit metadata ($t1 = off, $t2 = ed, $s0 = f, $s1 = vn, $s2 = b) */
     la.local $t4, g_rt_sec_cached
     ld.d    $t4, $t4, 0
 
@@ -485,85 +546,96 @@ _la_leaf_ext4_rw:
     addi.d  $t0, $a7, -67
     beqz    $t0, .Lla_e4_commit_prd
     /* Write / pwrite64 commit */
-    ld.bu   $t0, $s3, 24            /* b->dirty */
+    ld.bu   $t0, $s2, 24            /* b->dirty */
     bnez    $t0, 1f
     li.w    $t0, 1
-    st.b    $t0, $s3, 24
+    st.b    $t0, $s2, 24
 1:
-    add.d   $t1, $s4, $a2           /* end = off + len */
+    add.d   $t3, $t1, $a2           /* end = off + len */
     ld.d    $t0, $s1, 40            /* vn->size */
-    bge     $t0, $t1, 2f
-    st.d    $t1, $s1, 40
+    bge     $t0, $t3, 2f
+    st.d    $t3, $s1, 40
 2:
     st.d    $t4, $s1, 56            /* vn->mtime */
     st.d    $t4, $s1, 64            /* vn->ctime */
     li.w    $t0, 1
-    st.b    $t0, $s2, 132           /* ed->dirty = true */
+    st.b    $t0, $t2, 132           /* ed->dirty = true */
     addi.d  $t0, $a7, -64
     bnez    $t0, .Lla_e4_done
-    st.d    $t1, $s0, 16
+    st.d    $t3, $s0, 16
     b       .Lla_e4_done
 
 .Lla_e4_commit_rd:
-    add.d   $t1, $s4, $a2
-    st.d    $t1, $s0, 16            /* f->offset += len */
+    add.d   $t3, $t1, $a2
+    st.d    $t3, $s0, 16            /* f->offset += len */
 .Lla_e4_commit_prd:
     ld.wu   $t0, $s0, 4             /* f->flags */
-    li.w    $t1, 0x40000            /* O_NOATIME */
-    and     $t0, $t0, $t1
+    li.w    $t3, 0x40000            /* O_NOATIME */
+    and     $t0, $t0, $t3
     bnez    $t0, .Lla_e4_done
     ld.d    $t0, $s1, 48            /* vn->atime */
-    ld.d    $t1, $s1, 56            /* vn->mtime */
-    bge     $t1, $t0, 1f
-    ld.d    $t1, $s1, 64            /* vn->ctime */
-    blt     $t1, $t0, .Lla_e4_done
+    ld.d    $t3, $s1, 56            /* vn->mtime */
+    bge     $t3, $t0, 1f
+    ld.d    $t3, $s1, 64            /* vn->ctime */
+    blt     $t3, $t0, .Lla_e4_done
 1:
     st.d    $t4, $s1, 48
 .Lla_e4_done:
-    move    $a0, $a2
-    ld.d    $ra, $sp,   0
-    ld.d    $a1, $sp,  16
-    ld.d    $a3, $sp,  32
-    ld.d    $a4, $sp,  40
-    ld.d    $a5, $sp,  48
-    ld.d    $a6, $sp,  56
-    ld.d    $a7, $sp,  64
-    ld.d    $t3, $sp,  72
-    ld.d    $t4, $sp,  80
-    ld.d    $t5, $sp,  88
-    ld.d    $t6, $sp,  96
-    ld.d    $t7, $sp, 104
-    ld.d    $t8, $sp, 112
-    ld.d    $s0, $sp, 120
-    ld.d    $s1, $sp, 128
-    ld.d    $s2, $sp, 136
-    ld.d    $s3, $sp, 144
-    ld.d    $s4, $sp, 152
-    addi.d  $sp, $sp, 160
-    b       _la_leaf_ret_fast
+    move    $a0, $a2                /* return len */
+    ld.d    $t0, $sp, 0
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, CSR_ERA
+    ld.d    $t0, $sp, 8
+    csrrd   $t1, CSR_PRMD
+    beq     $t0, $t1, 1f
+    csrwr   $t0, CSR_PRMD
+1:
+    addi.d  $t0, $sp, 160
+    csrwr   $t0, CSR_SAVE0          /* restore SAVE0 = kernel_sp */
+    ld.d    $t3, $sp, 24
+    ld.d    $t4, $sp, 32
+    ld.d    $t5, $sp, 40
+    ld.d    $t6, $sp, 48
+    ld.d    $s0, $sp, 56
+    ld.d    $s1, $sp, 64
+    ld.d    $s2, $sp, 72
+    ld.d    $t0, $sp, 128
+    ld.d    $t1, $sp, 136
+    ld.d    $t2, $sp, 144
+    ld.d    $sp, $sp, 16            /* $sp = user_sp */
+    ertn
 
+.Lla_e4_lasx_fault:
+    ld.d    $t5, $sp, 80
+    andi    $t6, $t5, 1
+    beqz    $t6, 1f
+    xvld    $xr0, $sp, 96
+1:
+    csrwr   $t5, CSR_EUEN
+.Lla_e4_sc_fault:
+    la.local $t0, g_uaccess_fixup_pc
+    st.d    $zero, $t0, 0
+    ld.d    $t0, $sp, 0
+    csrrd   $t1, CSR_ERA
+    beq     $t0, $t1, 1f
+    csrwr   $t0, CSR_ERA
+1:
+    ld.d    $t0, $sp, 8
+    csrrd   $t1, CSR_PRMD
+    beq     $t0, $t1, 2f
+    csrwr   $t0, CSR_PRMD
+2:
+    ld.d    $t0, $sp, 16
+    csrwr   $t0, CSR_SAVE0
 .Lla_e4_bail:
-    ld.d    $ra, $sp,   0
-    ld.d    $a0, $sp,   8
-    ld.d    $a1, $sp,  16
-    ld.d    $a2, $sp,  24
-    ld.d    $a3, $sp,  32
-    ld.d    $a4, $sp,  40
-    ld.d    $a5, $sp,  48
-    ld.d    $a6, $sp,  56
-    ld.d    $a7, $sp,  64
-    ld.d    $t3, $sp,  72
-    ld.d    $t4, $sp,  80
-    ld.d    $t5, $sp,  88
-    ld.d    $t6, $sp,  96
-    ld.d    $t7, $sp, 104
-    ld.d    $t8, $sp, 112
-    ld.d    $s0, $sp, 120
-    ld.d    $s1, $sp, 128
-    ld.d    $s2, $sp, 136
-    ld.d    $s3, $sp, 144
-    ld.d    $s4, $sp, 152
-    addi.d  $sp, $sp, 160
+    ld.d    $t3, $sp, 24
+    ld.d    $t4, $sp, 32
+    ld.d    $t5, $sp, 40
+    ld.d    $t6, $sp, 48
+    ld.d    $s0, $sp, 56
+    ld.d    $s1, $sp, 64
+    ld.d    $s2, $sp, 72
+    addi.d  $sp, $sp, 128
     b       _la_fast_c_go
 
 _la_fast_c_go:
@@ -1307,12 +1379,14 @@ _la_leaf_unlinkat:
     la.local $t1, g_last_dir
     ld.d    $t0, $t1, 152           /* dir_tn = g_last_dir.fast_dir_tn (tmpfs_rw, !fs_flags, !inotify, !xattr) */
     beqz    $t0, _la_fast_c_go
-    ld.hu   $t0, $t1, 184           /* prefix_len = path_len + 1 (>= 3) */
-    andi    $t2, $a1, 4095
-    add.d   $t2, $t2, $t0
-    li.w    $t0, 4087               /* ($a1 & 4095) + prefix_len + 8 <= 4095 (also keeps a1+7 in-page) */
-    bltu    $t0, $t2, _la_fast_c_go
-    ld.d    $t0, $t1, 152           /* reload dir_tn */
+    ld.hu   $t2, $t1, 184           /* prefix_len = path_len + 1 (>= 3) */
+    st.d    $t3, $sp, 24            /* temporarily stash $t3 */
+    andi    $t3, $a1, 4095
+    add.d   $t3, $t3, $t2
+    addi.d  $t3, $t3, 8
+    srli.d  $t3, $t3, 12            /* ($a1 & 4095) + prefix_len + 8 <= 4095 */
+    bnez    $t3, .Lla_ul_pre_bail
+    ld.d    $t3, $sp, 24
 
     /* Allocate 64B frame (total 96B below kernel_sp; orig $t0..$t2 @ 64..80) */
     addi.d  $sp, $sp, -64
@@ -1333,8 +1407,7 @@ _la_leaf_unlinkat:
     la.local $t5, g_uaccess_fixup_pc
     st.d    $t3, $t5, 0
 
-    /* Fast overlapping-8B prefix match for prefix_len <= 16 (covers /tmp/, /tmp/lmbench/, etc.) */
-    ld.hu   $t2, $t1, 184           /* plen = g_last_dir.prefix_len (>= 3) */
+    /* Fast overlapping-8B prefix match for prefix_len <= 16 ($t2 already holds plen!) */
     li.w    $t6, 8
     bltu    $t2, $t6, .Lla_ul_pfx_lt8
     li.w    $t6, 16
@@ -1497,6 +1570,9 @@ _la_leaf_unlinkat:
     move    $a0, $zero
     b       _la_leaf_unlink_ret
 
+.Lla_ul_pre_bail:
+    ld.d    $t3, $sp, 24
+    b       _la_fast_c_go
 _la_leaf_unlink_fault:
     la.local $t5, g_uaccess_fixup_pc
     st.d    $zero, $t5, 0
@@ -1618,6 +1694,10 @@ _la_fast_tag34:
     st.d    $t0, $t3, 0
     st.d    $t2, $t3, 8
     st.d    $t4, $t3, 16
+    la.local $t1, g_current
+    ld.d    $t1, $t1, 0
+    li.w    $t5, 1
+    st.b    $t5, $t1, 55            /* cur->sig_dirty = 1 */
 5:
     move    $a0, $zero
     b       _la_leaf_sa_ret

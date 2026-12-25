@@ -58,9 +58,10 @@ static void print_telemetry(void) {
             g_stats.cow_fast_upgrades, g_stats.cow_page_copies);
     kprintf("  VMM Demand : zero_faults=%lu file_mmap_faults=%lu\n",
             g_stats.demand_zero_faults, g_stats.file_mmap_faults);
-    kprintf("  BCache     : hits=%lu misses=%lu hit_rate=%lu%% prefetch=%lu (hits=%lu) wb=%lu\n",
+    kprintf("  BCache     : hits=%lu misses=%lu hit_rate=%lu%% prefetch=%lu (hits=%lu) wb=%lu iowait=%lu ms\n",
             g_stats.bcache_hits, g_stats.bcache_misses, bc_pct,
-            g_stats.bcache_prefetch_issued, g_stats.bcache_prefetch_hits, g_stats.bcache_writebacks);
+            g_stats.bcache_prefetch_issued, g_stats.bcache_prefetch_hits, g_stats.bcache_writebacks,
+            blk_iowait_ns() / 1000000ULL);
     kprintf("  Scheduler  : switches=%lu eevdf_picks=%lu io_boosts=%lu timer_irqs=%lu\n",
             g_stats.sched_switches, g_stats.sched_eevdf_picks,
             g_stats.sched_io_boosts, g_stats.timer_irqs);

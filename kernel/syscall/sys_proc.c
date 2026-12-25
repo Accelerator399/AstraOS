@@ -1149,11 +1149,13 @@ int64_t sys_proc_dispatch(trapframe_t *tf, uint64_t nr, uint64_t a0, uint64_t a1
             ksigaction_t nact;
             if (copy_from_user(&nact, a1, sizeof(nact)) < 0) return -EFAULT;
             p->sig_actions[sig] = nact;
+            p->sig_dirty = 1;
             if (p->has_threads) {
                 /* Sync signal action across all threads in the same thread group (CLONE_SIGHAND) */
                 for (int i = 0; i < MAX_PROCS; i++) {
                     if (g_procs[i].state != PROC_UNUSED && g_procs[i].tgid == p->tgid) {
                         g_procs[i].sig_actions[sig] = nact;
+                        g_procs[i].sig_dirty = 1;
                     }
                 }
             }

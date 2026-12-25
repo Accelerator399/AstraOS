@@ -133,6 +133,7 @@ typedef struct proc {
     bool         stop_reported;
     bool         cont_pending;
     bool         has_threads;       /* +54 (1B): Shared address/sighand threads exist */
+    uint8_t      sig_dirty;         /* +55 (1B): Non-zero if any sig_actions[] entry was modified */
 
     /* Memory & files & hot signal state */
     mm_struct_t *mm;                /* +56 (8B) */

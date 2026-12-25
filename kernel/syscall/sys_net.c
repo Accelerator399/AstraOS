@@ -2964,8 +2964,22 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
                 if (dlen < 16 || dlen > 128) return FAST_SYSCALL_FALLBACK;
                 uint16_t fam;
                 uint16_t port_be;
-                if (__builtin_expect(dlen == 16 && a4 >= PAGE_SIZE && a4 < USER_VA_MAX &&
-                                     16 <= USER_VA_MAX - a4, 1)) {
+                if (__builtin_expect(dlen == 16 && (a4 & 3ULL) == 0 && a4 >= PAGE_SIZE &&
+                                     a4 <= USER_VA_MAX - 16 && (a4 & 4095ULL) <= 4080ULL, 1)) {
+                    uint32_t w0 = 0;
+                    if (__builtin_expect(arch_uaccess_read_u32((const void *)a4, &w0) != 0, 0)) {
+                        if (copy_from_user(&w0, a4, 4) < 0) return -EFAULT;
+                    }
+                    fam = (uint16_t)(w0 & 0xFFFFU);
+                    if (__builtin_expect(fam == AF_INET, 1)) {
+                        dst_port = (uint16_t)((((w0 >> 16) & 0xFFU) << 8) | ((w0 >> 24) & 0xFFU));
+                        dst_domain = AF_INET;
+                        dst_is_v4 = true;
+                    } else {
+                        return (fam == AF_INET6) ? -EINVAL : -EAFNOSUPPORT;
+                    }
+                } else if (__builtin_expect(dlen == 16 && a4 >= PAGE_SIZE && a4 < USER_VA_MAX &&
+                                            16 <= USER_VA_MAX - a4, 0)) {
                     uint8_t sa16[16];
                     if (__builtin_expect(arch_uaccess_copy(sa16, (const void *)a4, 16) != 0, 0)) {
                         if (copy_from_user(sa16, a4, 16) < 0) return -EFAULT;
@@ -3008,7 +3022,16 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
                 dst_is_v4 = s->peer_is_v4;
             }
             if (__builtin_expect(!s->bound, 0)) sock_autobind_inet(s);
-            ksocket_t *dst = udp_lookup_dst(s, dst_domain, dst_port, dst_is_v4);
+            ksocket_t *dst;
+            if (__builtin_expect(s->udp_cache_dst != NULL &&
+                                 s->udp_cache_gen == g_udp_table_gen &&
+                                 s->udp_cache_port == dst_port &&
+                                 s->udp_cache_domain == dst_domain &&
+                                 s->udp_cache_v4 == dst_is_v4, 1)) {
+                dst = s->udp_cache_dst;
+            } else {
+                dst = udp_lookup_dst(s, dst_domain, dst_port, dst_is_v4);
+            }
             if (!dst) {
                 if (len > 0) {
                     uint8_t probe;
@@ -3097,8 +3120,12 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
             int32_t ulen = 0;
             if (a4) {
                 if (!a5) return -EFAULT;
-                if (__builtin_expect(a5 >= PAGE_SIZE && a5 < USER_VA_MAX && sizeof(ulen) <= USER_VA_MAX - a5 &&
-                                     arch_uaccess_copy(&ulen, (const void *)a5, sizeof(ulen)) == 0, 1)) {
+                if (__builtin_expect((a5 & 3ULL) == 0 && a5 >= PAGE_SIZE && a5 <= USER_VA_MAX - 4, 1)) {
+                    uint32_t tmp_ulen = 0;
+                    if (__builtin_expect(arch_uaccess_read_u32((const void *)a5, &tmp_ulen) != 0, 0)) {
+                        if (copy_from_user(&tmp_ulen, a5, 4) < 0) return -EFAULT;
+                    }
+                    ulen = (int32_t)tmp_ulen;
                 } else if (copy_from_user(&ulen, a5, sizeof(ulen)) < 0) {
                     return -EFAULT;
                 }
@@ -3116,26 +3143,27 @@ int64_t fast_sys_net_handle(proc_t *p, uint64_t nr, uint64_t a0, uint64_t a1,
                     }
                     if (a4 && a5) {
                         if (__builtin_expect(s->domain == AF_INET && mp->src_is_v4, 1)) {
-                            uint8_t sa16[16];
-                            memset(sa16, 0, sizeof(sa16));
-                            *(uint16_t *)sa16 = (uint16_t)AF_INET;
-                            sa16[2] = (uint8_t)(mp->src_port >> 8);
-                            sa16[3] = (uint8_t)(mp->src_port & 0xFF);
                             uint32_t ip = mp->src_ip ? mp->src_ip : ip4_loopback_be();
-                            memcpy(sa16 + 4, &ip, 4);
+                            uint32_t port_be = (uint32_t)(((mp->src_port >> 8) & 0xFFU) | ((mp->src_port & 0xFFU) << 8));
+                            uint64_t sa64[2];
+                            sa64[0] = (uint64_t)AF_INET | ((uint64_t)port_be << 16) | ((uint64_t)ip << 32);
+                            sa64[1] = 0;
                             size_t scpy = MIN((size_t)ulen, (size_t)16);
                             if (scpy > 0) {
                                 if (__builtin_expect(a4 >= PAGE_SIZE && a4 < USER_VA_MAX && scpy <= USER_VA_MAX - a4 &&
-                                                     arch_uaccess_copy((void *)a4, sa16, scpy) == 0, 1)) {
-                                } else if (copy_to_user(a4, sa16, scpy) < 0) {
+                                                     arch_uaccess_copy((void *)a4, sa64, scpy) == 0, 1)) {
+                                } else if (copy_to_user(a4, sa64, scpy) < 0) {
                                     return -EFAULT;
                                 }
                             }
-                            uint32_t sl32 = 16;
-                            if (__builtin_expect(a5 >= PAGE_SIZE && a5 < USER_VA_MAX && sizeof(sl32) <= USER_VA_MAX - a5 &&
-                                                 arch_uaccess_copy((void *)a5, &sl32, sizeof(sl32)) == 0, 1)) {
-                            } else if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) {
-                                return -EFAULT;
+                            if (__builtin_expect((a5 & 3ULL) == 0 && a5 >= PAGE_SIZE && a5 <= USER_VA_MAX - 4, 1)) {
+                                if (__builtin_expect(arch_uaccess_write_u32((void *)a5, 16U) != 0, 0)) {
+                                    uint32_t sl32 = 16;
+                                    if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) return -EFAULT;
+                                }
+                            } else {
+                                uint32_t sl32 = 16;
+                                if (copy_to_user(a5, &sl32, sizeof(sl32)) < 0) return -EFAULT;
                             }
                         } else {
                             uint8_t sa[112];

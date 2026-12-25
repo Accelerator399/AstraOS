@@ -208,8 +208,15 @@ static int virtio_pci_rw(blk_dev_t *dev, uint64_t lba, uint32_t count, void *buf
         mb();
 
         uint16_t target = vb->last_used_idx + 1;
-        while (*(volatile uint16_t *)&vb->used->idx != target) {
-            mb();
+        if (*(volatile uint16_t *)&vb->used->idx != target) {
+            uint64_t t_io0 = arch_time_ns();
+            g_blk_iowait_start_ns = t_io0 ? t_io0 : 1ULL;
+            while (*(volatile uint16_t *)&vb->used->idx != target) {
+                mb();
+            }
+            uint64_t t_io1 = arch_time_ns();
+            g_blk_iowait_start_ns = 0;
+            if (t_io1 > t_io0) g_blk_iowait_ns += (t_io1 - t_io0);
         }
         vb->last_used_idx = target;
         if (vb->isr_cfg) (void)*vb->isr_cfg;

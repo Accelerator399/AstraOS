@@ -66,6 +66,7 @@ fast_sys_sig_handle(proc_t *cur, uint64_t nr, uint64_t a0, uint64_t a1,
         ksigaction_t nact;
         if (copy_from_user(&nact, a1, sizeof(nact)) < 0) return -EFAULT;
         cur->sig_actions[sig] = nact;
+        cur->sig_dirty = 1;
     }
     return 0;
 }
@@ -93,7 +94,7 @@ int64_t fast_syscall_dispatch(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
         return fast_sys_time_handle(nr, a0, a1);
     }
     if (nr == SYS_futex) {
-        return fast_sys_futex(cur, a0, (int)(int32_t)a1, (uint32_t)a2);
+        return fast_sys_futex(cur, a0, (int)(int32_t)a1, (uint32_t)a2, a3);
     }
     return FAST_SYSCALL_FALLBACK;
 }
@@ -207,6 +208,7 @@ void syscall_dispatch(trapframe_t *tf) {
                     ret = -EFAULT; handled = true; break;
                 }
                 cur->sig_actions[sig] = nact;
+                cur->sig_dirty = 1;
             }
             ret = 0; handled = true; break;
         }

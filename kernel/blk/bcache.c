@@ -1,3 +1,4 @@
+#include "arch.h"
 #include "bcache.h"
 #include "blk.h"
 #include "mm.h"
@@ -17,6 +18,18 @@
  */
 
 static blk_dev_t *g_primary_blk = NULL;
+uint64_t g_blk_iowait_ns = 0;
+uint64_t g_blk_iowait_start_ns = 0;
+
+uint64_t blk_iowait_ns(void) {
+    uint64_t acc = g_blk_iowait_ns;
+    uint64_t st  = g_blk_iowait_start_ns;
+    if (st) {
+        uint64_t now = arch_time_ns();
+        if (now > st) acc += (now - st);
+    }
+    return acc;
+}
 
 void blk_register(blk_dev_t *dev) {
     if (!g_primary_blk) g_primary_blk = dev;
@@ -186,6 +199,8 @@ static bcache_buf_t *evict_victim(void) {
 }
 
 void bcache_init(size_t num_buffers) {
+    g_blk_iowait_ns = 0;
+    g_blk_iowait_start_ns = 0;
     pool_size = num_buffers;
     protected_limit = (num_buffers * 3) / 4;
     last_hit_buf = NULL;
@@ -315,6 +330,64 @@ bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no) {
         last_miss_blk = block_no + ahead;
     }
     return b;
+}
+
+bcache_buf_t *bcache_get_ra(blk_dev_t *dev, uint64_t block_no, uint32_t max_blocks) {
+    bcache_buf_t *b = last_hit_buf;
+    if (!b || !b->valid || b->dev != dev || b->block_no != block_no) {
+        b = hash_lookup(dev, block_no);
+    }
+    if (b) {
+        last_hit_buf = b;
+        g_stats.bcache_hits++;
+        if (__builtin_expect(b->prefetched, 0)) {
+            b->prefetched = false;
+            g_stats.bcache_prefetch_hits++;
+        }
+        b->refcount++;
+        if (b->access_cnt < 0xFFFFFFFFU) b->access_cnt++;
+        bcache_touch_lru(b);
+        return b;
+    }
+
+    if (prefetch_enabled && g_stage_buf && max_blocks > 1) {
+        uint64_t max_blk = dev->capacity_sectors / (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE);
+        uint32_t cap = (dev == last_miss_dev && block_no == last_miss_blk + 1) ? 16U : 8U;
+        uint32_t want = (max_blocks > cap) ? cap : max_blocks;
+        uint32_t run = 1;
+        while (run < want && block_no + run < max_blk && !hash_lookup(dev, block_no + run)) {
+            run++;
+        }
+        if (run > 1) {
+            uint64_t lba = block_no * (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE);
+            if (blk_read(dev, lba, run * (BCACHE_BLOCK_SIZE / BLK_SECTOR_SIZE), g_stage_buf) == 0) {
+                g_stats.bcache_misses++;
+                bcache_buf_t *b0 = NULL;
+                for (uint32_t k = 0; k < run; k++) {
+                    bcache_buf_t *bk = evict_victim();
+                    memcpy(bk->data, g_stage_buf + (size_t)k * BCACHE_BLOCK_SIZE, BCACHE_BLOCK_SIZE);
+                    bk->dev = dev;
+                    bk->block_no = block_no + k;
+                    bk->valid = true;
+                    bk->dirty = false;
+                    bk->prefetched = (k > 0);
+                    bk->access_cnt = (k > 0) ? 0 : 1;
+                    bk->refcount = (k == 0) ? 1 : 0;
+                    hash_insert(bk);
+                    lru_push_head(bk, 0);
+                    if (k == 0) b0 = bk;
+                }
+                g_stats.bcache_prefetch_issued += (run - 1);
+                last_miss_dev = dev;
+                last_miss_blk = block_no + run - 1;
+                seq_streak = 0;
+                last_hit_buf = b0;
+                return b0;
+            }
+        }
+    }
+
+    return bcache_get(dev, block_no);
 }
 
 bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no) {

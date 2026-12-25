@@ -109,6 +109,10 @@ void *memset(void *dst, int c, size_t n) {
     if (__builtin_expect(n >= 256, 0)) {
         return arch_fast_memset(dst, c, n);
     }
+#elif defined(ARCH_RISCV64)
+    if (__builtin_expect(c == 0 && n >= 128 && g_rv_has_cboz != 0, 0)) {
+        return arch_fast_zero(dst, n);
+    }
 #endif
     uint8_t *d = (uint8_t *)dst;
     uint8_t b = (uint8_t)c;

@@ -8,12 +8,12 @@ RV_CROSS ?= riscv64-linux-gnu-
 LA_CROSS ?= loongarch64-linux-gnu-
 BUILD    ?= build
 
-COMMON_CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter \
+COMMON_CFLAGS := -std=gnu11 -O3 -fno-tree-loop-distribute-patterns -fno-tree-vectorize -g -Wall -Wextra -Wno-unused-parameter \
                  -ffreestanding -fno-common -fno-builtin -fno-stack-protector \
                  -fno-pie -fno-PIC -nostdlib -nostdinc -Iinclude
 
-RV_CFLAGS := $(COMMON_CFLAGS) -DARCH_RISCV64 -march=rv64gc -mabi=lp64d -mcmodel=medany
-LA_CFLAGS := $(COMMON_CFLAGS) -DARCH_LOONGARCH64 -mabi=lp64s -mcmodel=normal -msoft-float
+RV_CFLAGS := $(COMMON_CFLAGS) -DARCH_RISCV64 -march=rv64gc_zba_zbb_zbs -mabi=lp64d -mcmodel=medany
+LA_CFLAGS := $(COMMON_CFLAGS) -DARCH_LOONGARCH64 -march=la464 -mabi=lp64s -mcmodel=normal -msoft-float
 
 RV_ASFLAGS := $(RV_CFLAGS)
 LA_ASFLAGS := $(LA_CFLAGS)

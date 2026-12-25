@@ -29,6 +29,7 @@ extern uint64_t g_bcache_evict_gen;
 
 void          bcache_init(size_t num_buffers);
 bcache_buf_t *bcache_get(blk_dev_t *dev, uint64_t block_no);
+bcache_buf_t *bcache_get_ra(blk_dev_t *dev, uint64_t block_no, uint32_t max_blocks);
 bcache_buf_t *bcache_get_zero(blk_dev_t *dev, uint64_t block_no);
 bcache_buf_t *bcache_get_overwrite(blk_dev_t *dev, uint64_t block_no);
 void          bcache_discard(blk_dev_t *dev, uint64_t block_no);

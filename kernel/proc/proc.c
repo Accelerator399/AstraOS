@@ -2,6 +2,7 @@
 #include "elf.h"
 #include "fs.h"
 #include "mm.h"
+#include "blk.h"
 #include "arch.h"
 #include "syscall.h"
 #include "console.h"
@@ -161,6 +162,12 @@ static void init_default_rlimits(proc_t *p) {
     p->rlimits[7].rlim_max = MAX_FD;
 }
 
+_Static_assert(offsetof(proc_t, sig_dirty) == 55 &&
+               offsetof(proc_t, mm) == 56 &&
+               offsetof(proc_t, sig_actions) == 80 &&
+               offsetof(proc_t, rlimits) == 1672,
+               "proc_t asm offsets");
+
 static uint64_t g_next_proc_gen = 1;
 
 void proc_init(void) {
@@ -251,7 +258,25 @@ static proc_t *proc_alloc_raw(bool for_clone) {
         int i = (w << 6) + b;
         g_alloc_hint = (i + 1) % MAX_PROCS;
         proc_t *p = &g_procs[i];
-        memset(p, 0, sizeof(*p));
+        if (for_clone) {
+            uint8_t old_sig_dirty = p->sig_dirty;
+            memset(p, 0, offsetof(proc_t, sig_actions));
+            p->sig_dirty = old_sig_dirty;
+            memset(&p->fast_pipe, 0, offsetof(proc_t, cwd) - offsetof(proc_t, fast_pipe));
+            p->cwd_vn = NULL;
+            p->cwd_mflags = 0;
+            p->cwd_cache_gen = 0;
+            memset(&p->kstack, 0, offsetof(proc_t, fpu_state) - offsetof(proc_t, kstack));
+            memset(&p->clear_child_tid, 0, offsetof(proc_t, wait_chans) - offsetof(proc_t, clear_child_tid));
+            memset(&p->sleep_seq, 0, offsetof(proc_t, groups) - offsetof(proc_t, sleep_seq));
+            memset(&p->cap_effective, 0, offsetof(proc_t, sig_code) - offsetof(proc_t, cap_effective));
+            memset(&p->itimer_interval_ns, 0, offsetof(proc_t, ptrace_siginfo) - offsetof(proc_t, itimer_interval_ns));
+            p->fpu_used = false;
+            p->fast_wait_slot = NULL;
+            p->fast_wait_chan = NULL;
+        } else {
+            memset(p, 0, sizeof(*p));
+        }
         p->proc_idx = (uint16_t)i;
         proc_used_set(i);
         paddr_t kspa = kstack_alloc_pa();
@@ -681,7 +706,15 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
     child->cwd_mount_id = parent->cwd_mount_id;
     strcpy(child->exe_path, parent->exe_path);
     strcpy(child->comm, parent->comm);
-    memcpy(child->sig_actions, parent->sig_actions, sizeof(parent->sig_actions));
+    if (__builtin_expect(parent->sig_dirty != 0, 0)) {
+        memcpy(child->sig_actions, parent->sig_actions, sizeof(parent->sig_actions));
+        child->sig_dirty = 1;
+    } else {
+        if (__builtin_expect(child->sig_dirty != 0, 0)) {
+            memset(child->sig_actions, 0, sizeof(child->sig_actions));
+        }
+        child->sig_dirty = 0;
+    }
     child->sig_mask = parent->sig_mask;
     memcpy(child->rlimits, parent->rlimits, sizeof(parent->rlimits));
     child->fpu_used = parent->fpu_used;
@@ -731,8 +764,8 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
 
     if (flags & CLONE_PARENT_SETTID && ptid) {
         int32_t tid = child->pid;
-        if (__builtin_expect(ptid >= PAGE_SIZE && ptid < USER_VA_MAX && sizeof(tid) <= USER_VA_MAX - ptid &&
-                             arch_uaccess_copy((void *)ptid, &tid, sizeof(tid)) == 0, 1)) {
+        if (__builtin_expect((ptid & 3ULL) == 0 && ptid >= PAGE_SIZE && ptid <= USER_VA_MAX - 4 &&
+                             arch_uaccess_write_u32((void *)ptid, (uint32_t)tid) == 0, 1)) {
         } else {
             copy_to_user(ptid, &tid, sizeof(tid));
         }
@@ -741,10 +774,18 @@ int64_t proc_clone(uint64_t flags, vaddr_t child_stack, vaddr_t ptid, vaddr_t tl
         child->set_child_tid = ctid;
         int32_t tid = child->pid;
         if (child->mm == parent->mm) {
-            if (__builtin_expect(ctid >= PAGE_SIZE && ctid < USER_VA_MAX && sizeof(tid) <= USER_VA_MAX - ctid &&
-                                 arch_uaccess_copy((void *)ctid, &tid, sizeof(tid)) == 0, 1)) {
+            if (__builtin_expect((ctid & 3ULL) == 0 && ctid >= PAGE_SIZE && ctid <= USER_VA_MAX - 4 &&
+                                 arch_uaccess_write_u32((void *)ctid, (uint32_t)tid) == 0, 1)) {
             } else {
                 copy_to_user(ctid, &tid, sizeof(tid));
+            }
+        } else if ((ctid & 4095ULL) <= 4092ULL) {
+            if (mm_ensure_user_writable(child->mm, ctid, sizeof(int32_t)) == 0) {
+                pte_t *pte = arch_mmu_walk(child->mm->pgtbl_pa, ctid, false);
+                if (pte && arch_pte_is_valid(*pte)) {
+                    uint8_t *dst = (uint8_t *)pa_to_va(arch_pte_to_pa(*pte)) + (ctid & 4095ULL);
+                    memcpy(dst, &tid, sizeof(tid));
+                }
             }
         } else {
             paddr_t saved_pt = arch_pgtbl_current();
@@ -825,10 +866,16 @@ int64_t proc_execve(const char *path, char *const argv[], char *const envp[]) {
     sched_sync_proc(p);
 
     /* Reset caught signal handlers to SIG_DFL on execve */
-    for (int s = 1; s <= NSIG; s++) {
-        if (p->sig_actions[s].sa_handler != SIG_IGN) {
-            p->sig_actions[s].sa_handler = SIG_DFL;
+    if (__builtin_expect(p->sig_dirty != 0, 0)) {
+        bool any_ign = false;
+        for (int s = 1; s <= NSIG; s++) {
+            if (p->sig_actions[s].sa_handler == SIG_IGN) {
+                any_ign = true;
+            } else if (p->sig_actions[s].sa_handler != SIG_DFL) {
+                p->sig_actions[s].sa_handler = SIG_DFL;
+            }
         }
+        p->sig_dirty = any_ign ? 1 : 0;
     }
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
@@ -953,13 +1000,13 @@ void proc_exit(int exit_status, bool group_exit) {
     /* Clear child_tid and wake any futex waiter (pthread_join!) */
     if (p->clear_child_tid && p->mm) {
         vaddr_t ctid = p->clear_child_tid;
-        int32_t zero = 0;
-        if (__builtin_expect(ctid >= PAGE_SIZE && ctid < USER_VA_MAX && sizeof(zero) <= USER_VA_MAX - ctid &&
-                             arch_uaccess_copy((void *)ctid, &zero, sizeof(zero)) == 0, 1)) {
+        if (__builtin_expect((ctid & 3ULL) == 0 && ctid >= PAGE_SIZE && ctid <= USER_VA_MAX - 4 &&
+                             arch_uaccess_write_u32((void *)ctid, 0U) == 0, 1)) {
         } else {
+            int32_t zero = 0;
             copy_to_user(ctid, &zero, sizeof(zero));
         }
-        if (fast_sys_futex(p, ctid, 1 /* FUTEX_WAKE */, 1) == FAST_SYSCALL_FALLBACK) {
+        if (fast_sys_futex(p, ctid, 1 /* FUTEX_WAKE */, 1, 0) == FAST_SYSCALL_FALLBACK) {
             do_futex(ctid, 1 /* FUTEX_WAKE */, 1, 0, 0, 0);
         }
         p->clear_child_tid = 0;
@@ -1326,12 +1373,14 @@ int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64
     proc_t *cur = g_current;
     if (!cur) return -ECHILD;
     if (!max_ns || (idle_ns && max_ns < idle_ns)) max_ns = idle_ns;
-    uint64_t now = arch_time_ns();
-    uint64_t start_now = now;
-    uint64_t start_idle = sched_idle_ns();
-    uint64_t hard_deadline = max_ns ? (now + max_ns) : 0;
-    uint64_t last_activity = now;
-    uint64_t last_bytes    = console_user_bytes();
+    /* Read counters before wall clock so wall_el >= idle_el + iowait_el */
+    uint64_t start_iowait    = blk_iowait_ns();
+    uint64_t start_idle      = sched_idle_ns();
+    uint64_t start_now       = arch_time_ns();
+    uint64_t last_activity   = start_now;
+    uint64_t last_act_iowait = start_iowait;
+    uint64_t abs_wall_cap    = max_ns ? (max_ns + 60000ULL * 1000000ULL) : 0;
+    uint64_t last_bytes      = console_user_bytes();
 
     int saved_prio = cur->sched_priority;
     if (max_ns && cur->sched_priority < 100) {
@@ -1367,28 +1416,38 @@ int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64
         }
         if (!has_child) { ret = -ECHILD; goto done; }
 
-        now = arch_time_ns();
-        uint64_t cur_bytes = console_user_bytes();
+        uint64_t cur_iowait = blk_iowait_ns();
+        uint64_t cur_idle   = sched_idle_ns();
+        uint64_t now        = arch_time_ns();
+        uint64_t cur_bytes  = console_user_bytes();
         if (cur_bytes != last_bytes) {
-            last_bytes = cur_bytes;
-            last_activity = now;
+            last_bytes      = cur_bytes;
+            last_activity   = now;
+            last_act_iowait = cur_iowait;
         }
 
+        uint64_t wall_el   = (now > start_now) ? (now - start_now) : 0;
+        uint64_t iowait_el = (cur_iowait >= start_iowait) ? (cur_iowait - start_iowait) : 0;
+
         uint64_t rem = 0;
-        if (hard_deadline) {
-            if (now >= hard_deadline) { ret = -ETIMEDOUT; goto done; }
-            rem = hard_deadline - now;
+        if (max_ns) {
+            if (abs_wall_cap && wall_el >= abs_wall_cap) { ret = -ETIMEDOUT; goto done; }
+            uint64_t eff_wall = (wall_el > iowait_el) ? (wall_el - iowait_el) : 0;
+            if (eff_wall >= max_ns) { ret = -ETIMEDOUT; goto done; }
+            rem = max_ns - eff_wall;
         }
         if (idle_ns) {
-            uint64_t idle_deadline = last_activity + idle_ns;
-            if (now >= idle_deadline) { ret = -ETIMEDOUT; goto done; }
-            uint64_t idle_rem = idle_deadline - now;
+            uint64_t sil_wall = (now > last_activity) ? (now - last_activity) : 0;
+            uint64_t sil_io   = (cur_iowait >= last_act_iowait) ? (cur_iowait - last_act_iowait) : 0;
+            uint64_t sil_eff  = (sil_wall > sil_io) ? (sil_wall - sil_io) : 0;
+            if (sil_eff >= idle_ns) { ret = -ETIMEDOUT; goto done; }
+            uint64_t idle_rem = idle_ns - sil_eff;
             if (rem == 0 || idle_rem < rem) rem = idle_rem;
         }
         if (cpu_ns) {
-            uint64_t wall_el = (now > start_now) ? (now - start_now) : 0;
-            uint64_t idle_el = sched_idle_ns() - start_idle;
-            uint64_t cpu_el  = (wall_el > idle_el) ? (wall_el - idle_el) : 0;
+            uint64_t idle_el = (cur_idle >= start_idle) ? (cur_idle - start_idle) : 0;
+            uint64_t non_cpu = idle_el + iowait_el;
+            uint64_t cpu_el  = (wall_el > non_cpu) ? (wall_el - non_cpu) : 0;
             if (cpu_el >= cpu_ns) { ret = -ETIMEDOUT; goto done; }
             uint64_t cpu_rem = cpu_ns - cpu_el;
             if (rem == 0 || cpu_rem < rem) rem = cpu_rem;
@@ -2059,9 +2118,13 @@ int64_t proc_sigreturn(trapframe_t *tf) {
 #define FUTEX_CMD_MASK        (~(128 | 256))
 
 static void *futex_chan(mm_struct_t *mm, vaddr_t uaddr) {
-    mm_ensure_user_readable(mm, uaddr, 4);
-    pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, PAGE_ALIGN_DOWN(uaddr), false);
-    if (pte && arch_pte_is_valid(*pte)) {
+    vaddr_t page_va = PAGE_ALIGN_DOWN(uaddr);
+    pte_t *pte = arch_mmu_walk(mm->pgtbl_pa, page_va, false);
+    if (__builtin_expect(!pte || !arch_pte_is_valid(*pte), 0)) {
+        mm_ensure_user_readable(mm, uaddr, 4);
+        pte = arch_mmu_walk(mm->pgtbl_pa, page_va, false);
+    }
+    if (__builtin_expect(pte && arch_pte_is_valid(*pte), 1)) {
         paddr_t pa = arch_pte_to_pa(*pte) | (uaddr & (PAGE_SIZE - 1));
         return (void *)(uintptr_t)(pa | 1ULL);
     }
@@ -2145,7 +2208,7 @@ int64_t do_futex(vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_or_val2,
 }
 
 __attribute__((noinline))
-int64_t fast_sys_futex(proc_t *p, vaddr_t uaddr, int op, uint32_t val) {
+int64_t fast_sys_futex(proc_t *p, vaddr_t uaddr, int op, uint32_t val, vaddr_t timeout_ptr) {
     if (!p || !p->mm) return FAST_SYSCALL_FALLBACK;
     if ((uaddr & 3ULL) != 0) return -EINVAL;
     int cmd = op & FUTEX_CMD_MASK;
@@ -2157,8 +2220,38 @@ int64_t fast_sys_futex(proc_t *p, vaddr_t uaddr, int op, uint32_t val) {
     }
     if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET) {
         uint32_t cur = 0;
-        if (copy_from_user(&cur, uaddr, sizeof(cur)) < 0) return -EFAULT;
+        if (__builtin_expect(uaddr >= PAGE_SIZE && uaddr <= USER_VA_MAX - 4 &&
+                             arch_uaccess_read_u32((const void *)uaddr, &cur) == 0, 1)) {
+        } else if (copy_from_user(&cur, uaddr, sizeof(cur)) < 0) {
+            return -EFAULT;
+        }
         if (cur != val) return -EAGAIN;
+        if (cmd == FUTEX_WAIT && timeout_ptr == 0 &&
+            p->sig_pending == 0 && p->tracer_pid == 0 &&
+            !p->has_saved_sigmask && !p->syscall_restart &&
+            g_rt_timer_earliest_ns == 0) {
+            void *ch = futex_chan(p->mm, uaddr);
+            bool was_fpu_owner = (g_fpu_owner == p);
+            for (;;) {
+                p->futex_woken = false;
+                p->tf = NULL;
+                sched_sleep(ch, 0);
+                if (__builtin_expect(p->sig_pending & (1ULL << (SIGKILL - 1)), 0)) {
+                    proc_exit(SIGKILL, true);
+                    return -EINTR;
+                }
+                if (p->futex_woken) {
+                    p->futex_woken = false;
+                    return 0;
+                }
+                if (__builtin_expect(p->sig_pending != 0 || p->tracer_pid != 0 ||
+                                     p->has_saved_sigmask || p->syscall_restart ||
+                                     g_rt_timer_earliest_ns != 0 ||
+                                     (was_fpu_owner && g_fpu_owner != p), 0)) {
+                    return FAST_SYSCALL_FALLBACK;
+                }
+            }
+        }
         return FAST_SYSCALL_FALLBACK;
     }
     return FAST_SYSCALL_FALLBACK;

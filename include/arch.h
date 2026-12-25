@@ -248,7 +248,10 @@ int      arch_sigframe_write(void *usp, const trapframe_t *tf, const uint64_t me
 int      arch_sigframe_read(const void *usp, trapframe_t *tf, uint64_t out_hdr[5]);
 void     arch_zero_page(void *kva);
 void     arch_copy_page(void *dst, const void *src);
-#if defined(ARCH_LOONGARCH64)
+#if defined(ARCH_RISCV64)
+extern uint32_t g_rv_has_cboz;
+void    *arch_fast_zero(void *dst, size_t n);
+#elif defined(ARCH_LOONGARCH64)
 void    *arch_fast_memcpy(void *dst, const void *src, size_t n);
 void    *arch_fast_memset(void *dst, int c, size_t n);
 #endif

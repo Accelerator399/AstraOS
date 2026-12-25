@@ -1316,9 +1316,23 @@ static inline void pipe_wake_one(pipe_buf_t *p) {
     }
 }
 
+static inline void pipe_wake_writer_one(pipe_buf_t *p) {
+    if (__builtin_expect(p->fast_writer != NULL, 0)) {
+        sched_wake_slot_fast(&p->fast_writer);
+        if (__builtin_expect(g_sched_hot.sm_multi_wait != 0, 0)) sched_wake_one(p);
+        return;
+    }
+    if (__builtin_expect(sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0, 0)) {
+        sched_wake_one(p);
+    }
+}
+
 static inline void pipe_wake_all(pipe_buf_t *p) {
     if (__builtin_expect(p->fast_waiter != NULL, 0)) {
         sched_wake_pipe_fast(p);
+    }
+    if (__builtin_expect(p->fast_writer != NULL, 0)) {
+        sched_wake_slot_fast(&p->fast_writer);
     }
     sched_wake(p);
 }
@@ -1648,7 +1662,7 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         if (total < len && p->zc_cnt > 0) {
             ssize_t zc = pipe_zc_read_copy(p, true, ubuf + total, len - total, false);
             if (zc < 0) {
-                if (total > 0) { sched_wake_one(p); return (ssize_t)total; }
+                if (total > 0) { pipe_wake_writer_one(p); return (ssize_t)total; }
                 return zc;
             }
             total += (size_t)zc;
@@ -1659,12 +1673,12 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         size_t n = MIN(len - total, p->count);
         size_t first = MIN(n, p->cap - p->head);
         if (copy_to_user(ubuf + total, p->data + p->head, first) < 0) {
-            if (total > 0) { sched_wake_one(p); return (ssize_t)total; }
+            if (total > 0) { pipe_wake_writer_one(p); return (ssize_t)total; }
             return -EFAULT;
         }
         if (n > first) {
             if (copy_to_user(ubuf + total + first, p->data, n - first) < 0) {
-                if (total > 0) { sched_wake_one(p); return (ssize_t)total; }
+                if (total > 0) { pipe_wake_writer_one(p); return (ssize_t)total; }
                 return -EFAULT;
             }
         }
@@ -1677,7 +1691,7 @@ ssize_t pipe_read_user(file_t *f, vaddr_t ubuf, size_t len) {
         }
         total += n;
     }
-    sched_wake_one(p);
+    pipe_wake_writer_one(p);
     return (ssize_t)total;
 }
 
@@ -1743,7 +1757,7 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
             ssize_t zc = pipe_zc_read_copy(p, true, ubuf + total, len - total, false);
             if (zc < 0) {
                 if (total > 0) {
-                    if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+                    pipe_wake_writer_one(p);
                     return (ssize_t)total;
                 }
                 return zc;
@@ -1754,12 +1768,12 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
             size_t n = MIN(len - total, p->count);
             size_t first = MIN(n, p->cap - p->head);
             if (arch_uaccess_copy((void *)(ubuf + total), p->data + p->head, first) < 0) {
-                if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+                pipe_wake_writer_one(p);
                 return (ssize_t)total;
             }
             if (n > first &&
                 arch_uaccess_copy((void *)(ubuf + total + first), p->data, n - first) < 0) {
-                if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+                pipe_wake_writer_one(p);
                 return (ssize_t)total;
             }
             p->count -= n;
@@ -1771,7 +1785,7 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
             }
             total += n;
         }
-        if (__builtin_expect(sched_chan_has_waiters(p), 0)) sched_wake_one(p);
+        pipe_wake_writer_one(p);
         return (ssize_t)total;
     }
 
@@ -1786,9 +1800,10 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
         } else {
             p->head = (p->head + 1) & (p->cap - 1);
         }
-        if (__builtin_expect((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
-                             (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0), 0)) {
-            sched_wake_one(p);
+        if (__builtin_expect(p->fast_writer != NULL ||
+                             ((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
+                              (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0)), 0)) {
+            pipe_wake_writer_one(p);
         }
         return 1;
     }
@@ -1805,9 +1820,10 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
         } else {
             p->head = (p->head + 4) & (p->cap - 1);
         }
-        if (__builtin_expect((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
-                             (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0), 0)) {
-            sched_wake_one(p);
+        if (__builtin_expect(p->fast_writer != NULL ||
+                             ((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
+                              (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0)), 0)) {
+            pipe_wake_writer_one(p);
         }
         return 4;
     }
@@ -1829,9 +1845,10 @@ ssize_t pipe_read_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
     } else {
         p->head = (p->head + n) & (p->cap - 1);
     }
-    if (__builtin_expect((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
-                         (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0), 0)) {
-        sched_wake_one(p);
+    if (__builtin_expect(p->fast_writer != NULL ||
+                         ((old_cnt >= p->cap - PAGE_SIZE || g_sched_hot.sm_multi_wait != 0) &&
+                          (sched_chan_has_waiters(p) || g_sched_hot.sm_multi_wait != 0)), 0)) {
+        pipe_wake_writer_one(p);
     }
     return (ssize_t)n;
 }
@@ -2034,7 +2051,7 @@ ssize_t pipe_write_fast(proc_t *cur, file_t *f, vaddr_t ubuf, size_t len) {
         while ((tot = pipe_total_bytes(p)) >= p->cap) {
             if (p->readers == 0) return FAST_SYSCALL_FALLBACK;
             cur->tf = NULL; /* fast C path has no trapframe_t on stack */
-            sched_sleep(p, 0);
+            sched_sleep_slot_fast(cur, p, &p->fast_writer);
             if (__builtin_expect(cur->sig_pending != 0 || cur->tracer_pid != 0 ||
                                  cur->has_saved_sigmask || cur->syscall_restart ||
                                  cur->need_resched || g_rt_timer_earliest_ns != 0 ||

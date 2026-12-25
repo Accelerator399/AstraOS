@@ -53,6 +53,10 @@ typedef _Bool bool;
 static inline int astra_ctz64(uint64_t x) {
 #if defined(ARCH_LOONGARCH64)
     return __builtin_ctzll(x);
+#elif defined(__riscv_zbb)
+    uint64_t r;
+    asm("ctz %0, %1" : "=r"(r) : "r"(x));
+    return (int)r;
 #else
     static const uint8_t debruijn64[64] = {
          0,  1, 48,  2, 57, 49, 28,  3, 61, 58, 50, 42, 38, 29, 17,  4,

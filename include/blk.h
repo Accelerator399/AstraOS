@@ -18,4 +18,8 @@ blk_dev_t *blk_get_primary(void);
 int        blk_read(blk_dev_t *dev, uint64_t lba, uint32_t count, void *buf);
 int        blk_write(blk_dev_t *dev, uint64_t lba, uint32_t count, const void *buf);
 
+extern uint64_t g_blk_iowait_ns;
+extern uint64_t g_blk_iowait_start_ns;
+uint64_t        blk_iowait_ns(void);
+
 #endif /* ASTRA_BLK_H */

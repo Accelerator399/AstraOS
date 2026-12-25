@@ -270,6 +270,7 @@ struct pipe_buf {
     uint32_t     zc_bytes;
     uint8_t      zc_dirty_streak;
     bool         zc_disabled;
+    struct proc *fast_writer;     /* single fast-path sleeping writer */
 };
 
 typedef struct pipe_buf pipe_buf_t;

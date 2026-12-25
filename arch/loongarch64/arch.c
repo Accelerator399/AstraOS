@@ -659,7 +659,7 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
     if (end <= va) return;
 
     uint64_t *pt2 = (uint64_t *)pa_to_va(root_pa);
-    vaddr_t only_va = 0;
+    vaddr_t flush_vas[16];
     size_t unmapped = 0;
 
     while (va < end) {
@@ -695,7 +695,7 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
                 paddr_t pa = e0 & 0x0000FFFFFFFFF000ULL;
                 pt0[i0] = 0;
                 pmm_ref_dec_fast(pa);
-                if (unmapped == 0) only_va = va;
+                if (unmapped < 16) flush_vas[unmapped] = va;
                 unmapped++;
             }
             i0++;
@@ -704,10 +704,12 @@ void arch_mmu_unmap_range(paddr_t root_pa, vaddr_t start, vaddr_t end) {
     }
 
     if (unmapped == 0) return;
-    if (unmapped == 1) {
-        arch_tlb_flush_mm_va(root_pa, only_va);
+    if (unmapped <= 16) {
+        for (size_t k = 0; k < unmapped; k++) {
+            arch_tlb_flush_mm_va(root_pa, flush_vas[k]);
+        }
     } else {
-        /* Single ASID flush avoids repeated QEMU SoftMMU flushes on multi-page unmap */
+        /* Single ASID flush avoids repeated QEMU SoftMMU flushes on large unmaps */
         arch_tlb_flush_mm(root_pa);
     }
 }

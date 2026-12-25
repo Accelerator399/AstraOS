@@ -1159,7 +1159,7 @@ static ssize_t ext4_vn_read(vnode_t *vn, void *buf, size_t len, off_t off) {
             if (run_blks == 0) run_blks = 1;
             for (uint32_t r = 0; r < run_blks && done < remain; r++) {
                 size_t chunk = MIN(remain - done, (size_t)(4096U - boff));
-                bcache_buf_t *b = bcache_get(g_ext4.dev, pblk + r);
+                bcache_buf_t *b = bcache_get_ra(g_ext4.dev, pblk + r, run_blks - r);
                 if (!b) return done > 0 ? (ssize_t)done : -EIO;
                 memcpy(dst + done, b->data + boff, chunk);
                 bcache_put(b);
