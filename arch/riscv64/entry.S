@@ -391,12 +391,14 @@ _rv_leaf_ext4_rw:
     ld      t1, 16(s3)              /* b->data */
     add     t1, t1, t0              /* t1 = kptr */
 
-    /* Save sstatus/sscratch, enable SUM (bit 18), zero sscratch during copy */
+    /* Save sstatus/sscratch/sepc, enable SUM (bit 18), zero sscratch during copy */
     csrr    t3, sstatus
     csrrw   t4, sscratch, zero
+    csrr    t5, sepc
     addi    sp, sp, -32
     sd      t3, 0(sp)               /* saved sstatus */
     sd      t4, 8(sp)               /* saved user_sp */
+    sd      t5, 16(sp)              /* saved sepc */
     li      t5, 1
     slli    t5, t5, 18              /* SSTATUS_SUM */
     or      t5, t3, t5
@@ -416,6 +418,11 @@ _rv_leaf_ext4_rw:
 .Lrv_e4_copy:
     call    arch_uaccess_copy
     mv      t5, a0                  /* save copy rc */
+    ld      t6, 16(sp)              /* restore sepc if nested fault overwrote it */
+    csrr    t3, sepc
+    beq     t6, t3, .Lrv_e4_sepc_ok
+    csrw    sepc, t6
+.Lrv_e4_sepc_ok:
     ld      t3, 0(sp)               /* restore sstatus */
     ld      t4, 8(sp)               /* restore user_sp */
     addi    sp, sp, 32

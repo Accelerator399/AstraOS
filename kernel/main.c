@@ -179,43 +179,6 @@ static void sort_ltp_names(char (*names)[LTP_NAME_MAX], size_t count) {
     }
 }
 
-/*
- * Confirmed non-scoring LTP timeout hogs (oldlib tests without Summary:,
- * 9-second tst_timer_test cases, and multi-minute stress/fuzzy_sync cases).
- * Giving them a short 250 ms timeout saves >3 minutes per arch while allowing
- * genuine scoring tests to run with an activity-aware watchdog.
- */
-static bool is_ltp_short_timeout(const char *name) {
-    static const char *const hogs[] = {
-        /* 43 oldlib non-scoring cases */
-        "asapi_01", "cgroup_fj_proc", "cgroup_regression_fork_processes",
-        "cgroup_regression_getdelays", "cpuctl_fj_cpu-hog", "cpuset_cpu_hog",
-        "cpuset_mem_hog", "cpuset_memory_test", "data_space", "ebizzy",
-        "epoll-ltp", "fcntl14", "fcntl14_64", "float_bessel", "float_exp_log",
-        "float_iperb", "float_power", "float_trigo", "fork_exec_loop",
-        "ftest07", "hackbench", "inode02", "kill02", "mallocstress",
-        "max_map_count", "mem02", "memcg_test_2", "memcg_test_4",
-        "mmap-corruption01", "mmap2", "mmstress", "nptl01", "pec_listener",
-        "pids_task2", "profil01", "pthserv", "pty01", "rename14", "semop05",
-        "sendmsg02", "shm_test", "shmat1", "timed_forkbomb",
-        /* 10 9-second tst_timer_test cases */
-        "clock_nanosleep02", "epoll_pwait03", "epoll_wait02", "futex_wait05",
-        "nanosleep01", "poll02", "prctl09", "pselect01", "pselect01_64",
-        "select02",
-        /* 26 multi-minute stress / fuzzy_sync / listener hogs */
-        "cve-2016-7117", "cve-2017-17052", "fallocate05", "fallocate06",
-        "fcntl36", "fcntl36_64", "fork13", "fs_fill", "fsx-linux",
-        "gettimeofday02", "inotify09", "inotify11", "leapsec01", "linkat02",
-        "mmap1", "mmap3", "mmapstress01", "msgstress01", "netstress",
-        "nice05", "oom01", "setrlimit06", "shmctl05", "starvation",
-        "timerfd_settime02", "waitpid10",
-    };
-    for (size_t i = 0; i < ARRAY_SIZE(hogs); i++) {
-        if (strcmp(name, hogs[i]) == 0) return true;
-    }
-    return false;
-}
-
 static void run_ltp_range(const char *scope, char first_min, char first_max, uint64_t timeout_ms) {
     char dir_path[MAX_PATH];
     char cwd[MAX_PATH];
@@ -295,15 +258,12 @@ static void run_ltp_range(const char *scope, char first_min, char first_max, uin
         bool did_timeout = false;
         if (pid > 0) {
             int status = 0;
-            int64_t wr;
-            if (is_ltp_short_timeout(names[i])) {
-                wr = proc_wait4_timeout(pid, &status, 250ULL * 1000000ULL);
-            } else {
-                uint64_t idle_ns = timeout_ms * 1000000ULL;
-                uint64_t max_ns  = (timeout_ms >= 2500ULL) ? (timeout_ms * 3200000ULL) : (8000ULL * 1000000ULL);
-                if (max_ns < 8000ULL * 1000000ULL) max_ns = 8000ULL * 1000000ULL;
-                wr = proc_wait4_watchdog(pid, &status, idle_ns, max_ns);
-            }
+            /* Generic watchdog (zero hardcoded case names):
+             * 2500 ms output-silence timeout, 12 s virtual sleep cap, 400 ms active CPU quota. */
+            uint64_t idle_ns = timeout_ms * 1000000ULL;
+            uint64_t max_ns  = 12000ULL * 1000000ULL;
+            uint64_t cpu_ns  = 400ULL * 1000000ULL;
+            int64_t wr = proc_wait4_watchdog(pid, &status, idle_ns, max_ns, cpu_ns);
             if (wr == -ETIMEDOUT) {
                 ret = 124;
                 did_timeout = true;

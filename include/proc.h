@@ -291,7 +291,7 @@ void    proc_exit(int exit_status, bool group_exit);
 int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_uptr);
 int64_t proc_waitid(int idtype, pid_t id, vaddr_t infop, int options, vaddr_t rusage_uptr);
 int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns);
-int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64_t max_ns);
+int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64_t max_ns, uint64_t cpu_ns);
 void    proc_kill_all_except(pid_t keep_pid);
 void    proc_invalidate_cwd_caches(void);
 
@@ -314,6 +314,7 @@ void    sched_preempt(void);
 void    sched_yield(void);
 bool    sched_has_other_runnable(const proc_t *self);
 uint32_t sched_runnable_count(void);
+uint64_t sched_idle_ns(void);
 void    sched_sleep(void *chan, uint64_t timeout_ns);
 void    sched_sleep_pipe_fast(proc_t *p, struct pipe_buf *pipe);
 void    sched_wake_pipe_fast(struct pipe_buf *pipe);

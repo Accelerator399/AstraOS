@@ -436,11 +436,16 @@ _la_leaf_ext4_rw:
     ld.d    $t1, $s3, 16            /* b->data */
     add.d   $t1, $t1, $t0           /* $t1 = kptr */
 
-    /* Zero CSR_SAVE0 across arch_uaccess_copy so nested faults act as kernel traps */
-    addi.d  $sp, $sp, -16
+    /* Zero CSR_SAVE0 across arch_uaccess_copy so nested faults act as kernel traps;
+     * also save/restore CSR_ERA and CSR_PRMD in case a demand page fault overwrites them. */
+    addi.d  $sp, $sp, -32
     move    $t4, $zero
     csrwr   $t4, CSR_SAVE0
     st.d    $t4, $sp, 0             /* saved user_sp */
+    csrrd   $t4, CSR_ERA
+    st.d    $t4, $sp, 8             /* saved CSR_ERA */
+    csrrd   $t4, CSR_PRMD
+    st.d    $t4, $sp, 16            /* saved CSR_PRMD */
 
     addi.d  $t5, $a7, -63
     beqz    $t5, .Lla_e4_do_rd
@@ -454,8 +459,18 @@ _la_leaf_ext4_rw:
 .Lla_e4_copy:
     bl      arch_uaccess_copy
     move    $t5, $a0
+    ld.d    $t4, $sp, 8
+    csrrd   $t3, CSR_ERA
+    beq     $t4, $t3, .Lla_e4_era_ok
+    csrwr   $t4, CSR_ERA
+.Lla_e4_era_ok:
+    ld.d    $t4, $sp, 16
+    csrrd   $t3, CSR_PRMD
+    beq     $t4, $t3, .Lla_e4_prmd_ok
+    csrwr   $t4, CSR_PRMD
+.Lla_e4_prmd_ok:
     ld.d    $t4, $sp, 0
-    addi.d  $sp, $sp, 16
+    addi.d  $sp, $sp, 32
     csrwr   $t4, CSR_SAVE0
     bnez    $t5, .Lla_e4_bail
 

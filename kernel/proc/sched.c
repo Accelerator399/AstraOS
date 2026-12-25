@@ -72,6 +72,11 @@ static int       g_rt_cursor = 0;
 uint64_t         g_rt_timer_earliest_ns = 0;
 static int32_t   g_pm_qos_zero_refs = 0;
 static uint64_t  g_sleep_seq = 0;
+static uint64_t  g_sched_idle_ns = 0;
+
+uint64_t sched_idle_ns(void) {
+    return g_sched_idle_ns;
+}
 
 uint64_t         g_bm_runnable[BM_WORDS];
 static uint64_t  g_bm_rt_runnable[BM_WORDS];
@@ -165,7 +170,9 @@ void sched_sync_proc(proc_t *p) {
     bool has_sleep_to   = (is_sleeping && p->sleep_until_ns != 0);
     bool has_itimer     = (p->itimer_expire_ns[0] != 0 || p->itimer_expire_ns[1] != 0 || p->itimer_expire_ns[2] != 0);
     bool has_timer      = has_sleep_to || (is_alive && has_itimer);
-    bool has_rt_timer   = (has_sleep_to && p->sched_priority > 0);
+    /* Only user-space RT threads request low-latency C0 halt-poll timers;
+     * kernel watchdog tasks (mm == NULL, prio 100) still preempt via is_rt_runnable. */
+    bool has_rt_timer   = (has_sleep_to && p->sched_priority > 0 && p->mm != NULL);
 
     bool was_runnable    = (g_bm_runnable[w] & bit) != 0;
     bool was_rt_runnable = (g_bm_rt_runnable[w] & bit) != 0;
@@ -358,6 +365,7 @@ void sched_init(void) {
     g_rt_timer_earliest_ns = 0;
     g_pm_qos_zero_refs = 0;
     g_sleep_seq = 0;
+    g_sched_idle_ns = 0;
     g_rr_mode = false;
     memset(g_bm_runnable, 0, sizeof(g_bm_runnable));
     memset(g_bm_rt_runnable, 0, sizeof(g_bm_rt_runnable));
@@ -1917,9 +1925,14 @@ int sched_futex_requeue(void *ch1, void *ch2, int max_wake, int max_req) {
 }
 
 void sched_run(void) {
+    uint64_t idle_start = 0;
     for (;;) {
         arch_disable_irq();
         uint64_t now = arch_time_ns();
+        if (idle_start) {
+            if (now > idle_start) g_sched_idle_ns += (now - idle_start);
+            idle_start = 0;
+        }
         wakeup_timers(now);
         proc_t *next = pick_next_eevdf(NULL);
         if (!next) {
@@ -1927,6 +1940,7 @@ void sched_run(void) {
             if (target != 0 && target <= now) {
                 continue;
             }
+            idle_start = now;
             /* Hybrid halt-poll idle:
              * - For RT/low-latency timers (cyclictest intervals 1.0..4.5 ms): C0-poll up to
              *   5 ms to eliminate QEMU ppoll() wakeup overshoot; for longer sleeps, yield via

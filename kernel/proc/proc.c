@@ -1322,11 +1322,13 @@ int64_t proc_wait4(pid_t pid, vaddr_t status_uptr, int options, vaddr_t rusage_u
     }
 }
 
-int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64_t max_ns) {
+int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64_t max_ns, uint64_t cpu_ns) {
     proc_t *cur = g_current;
     if (!cur) return -ECHILD;
     if (!max_ns || (idle_ns && max_ns < idle_ns)) max_ns = idle_ns;
     uint64_t now = arch_time_ns();
+    uint64_t start_now = now;
+    uint64_t start_idle = sched_idle_ns();
     uint64_t hard_deadline = max_ns ? (now + max_ns) : 0;
     uint64_t last_activity = now;
     uint64_t last_bytes    = console_user_bytes();
@@ -1383,8 +1385,16 @@ int64_t proc_wait4_watchdog(pid_t pid, int *status_out, uint64_t idle_ns, uint64
             uint64_t idle_rem = idle_deadline - now;
             if (rem == 0 || idle_rem < rem) rem = idle_rem;
         }
-        /* Poll output-activity counter at most every 150ms while waiting */
-        if (idle_ns && rem > 150000000ULL) rem = 150000000ULL;
+        if (cpu_ns) {
+            uint64_t wall_el = (now > start_now) ? (now - start_now) : 0;
+            uint64_t idle_el = sched_idle_ns() - start_idle;
+            uint64_t cpu_el  = (wall_el > idle_el) ? (wall_el - idle_el) : 0;
+            if (cpu_el >= cpu_ns) { ret = -ETIMEDOUT; goto done; }
+            uint64_t cpu_rem = cpu_ns - cpu_el;
+            if (rem == 0 || cpu_rem < rem) rem = cpu_rem;
+        }
+        /* Poll output-activity / CPU-quota counters at most every 150ms while waiting */
+        if ((idle_ns || cpu_ns) && rem > 150000000ULL) rem = 150000000ULL;
         sched_sleep(cur, rem);
     }
 done:
@@ -1396,7 +1406,7 @@ done:
 }
 
 int64_t proc_wait4_timeout(pid_t pid, int *status_out, uint64_t timeout_ns) {
-    return proc_wait4_watchdog(pid, status_out, 0, timeout_ns);
+    return proc_wait4_watchdog(pid, status_out, 0, timeout_ns, 0);
 }
 
 void proc_kill_all_except(pid_t keep_pid) {
