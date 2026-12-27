@@ -1,56 +1,21 @@
 {
+  "arch": "loongarch64",
+  "commit": "cc7b2f3",
+  "contest_commit": "e99ec0b",
+  "qemu_clock": "-icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm",
+  "official_cloud_total": 2791.6056,
+  "official_cloud_runtime": "33m 45s",
+  "official_cloud_timestamp": "2026-12-26 05:17:19 - 05:51:04",
   "scores": {
     "basic-musl": {
-      "passed": 60,
+      "passed": 102,
       "total": 102,
-      "missed": [
-        "test_dup2",
-        "test_execve",
-        "test_exit",
-        "test_getdents",
-        "test_getpid",
-        "test_gettimeofday",
-        "test_mmap",
-        "test_mount",
-        "test_munmap",
-        "test_open",
-        "test_openat",
-        "test_pipe",
-        "test_read",
-        "test_sleep",
-        "test_times",
-        "test_umount",
-        "test_unlink",
-        "test_wait",
-        "test_waitpid",
-        "test_write"
-      ]
+      "missed": []
     },
     "basic-glibc": {
-      "passed": 60,
+      "passed": 102,
       "total": 102,
-      "missed": [
-        "test_dup2",
-        "test_execve",
-        "test_exit",
-        "test_getdents",
-        "test_getpid",
-        "test_gettimeofday",
-        "test_mmap",
-        "test_mount",
-        "test_munmap",
-        "test_open",
-        "test_openat",
-        "test_pipe",
-        "test_read",
-        "test_sleep",
-        "test_times",
-        "test_umount",
-        "test_unlink",
-        "test_wait",
-        "test_waitpid",
-        "test_write"
-      ]
+      "missed": []
     },
     "busybox-musl": {
       "passed": 54,
@@ -77,282 +42,1305 @@
       "missed": []
     },
     "libctest-musl": {
-      "passed": 215,
-      "total": 220,
-      "missed": [
-        "libctest static clocale_mbfuncs",
-        "libctest static crypt",
-        "libctest static pleval",
-        "libctest dynamic clocale_mbfuncs",
-        "libctest dynamic crypt"
-      ]
+      "passed": 217,
+      "total": 217,
+      "missed": []
     },
     "cyclictest-musl": {
       "passed": 4,
-      "total": 4
+      "total": 4,
+      "score": 7.9927
     },
     "cyclictest-glibc": {
       "passed": 4,
-      "total": 4
+      "total": 4,
+      "score": 7.9928
+    },
+    "ltp-musl": {
+      "passed": 5267,
+      "cap_target_pair": 10000
+    },
+    "ltp-glibc": {
+      "passed": 5337,
+      "cap_target_pair": 10000
+    }
+  },
+  "perf_scores": {
+    "lmbench": {
+      "musl": 68.5719,
+      "glibc": 68.1422,
+      "subtotal": 136.7141
+    },
+    "iozone": {
+      "musl": 39.76,
+      "glibc": 39.7973,
+      "subtotal": 79.5573
+    },
+    "libcbench": {
+      "musl": 36.1798,
+      "glibc": 37.5053,
+      "subtotal": 73.685
+    },
+    "iperf": {
+      "musl": 11.8762,
+      "glibc": 11.8796,
+      "subtotal": 23.7557
+    },
+    "netperf": {
+      "musl": 9.9212,
+      "glibc": 9.9251,
+      "subtotal": 19.8463
+    },
+    "cyclictest": {
+      "musl": 7.9927,
+      "glibc": 7.9928,
+      "subtotal": 15.9854
     }
   },
   "iozone": {
     "musl": [
       {
-        "name": "iozone write/read 4 initial writers (kb/sec)",
-        "result": 139948.58,
-        "baseline": 3524.04,
-        "score": 1.974819037106343
-      },
-      {
-        "name": "iozone write/read 4 rewriters (kb/sec)",
-        "result": 182209.33,
-        "baseline": 7471.07,
-        "score": 1.9589973246704766
-      },
-      {
-        "name": "iozone write/read 4 readers (kb/sec)",
-        "result": 188478.17,
-        "baseline": 13135.64,
-        "score": 1.9303068360648876
-      },
-      {
-        "name": "iozone write/read 4 re-readers (kb/sec)",
-        "result": 191871.42,
-        "baseline": 13064.75,
-        "score": 1.9319088272760998
-      },
-      {
-        "name": "iozone random-read 4 initial writers (kb/sec)",
-        "result": 139852.88,
-        "baseline": 3401.72,
-        "score": 1.975676439412617
-      },
-      {
-        "name": "iozone random-read 4 rewriters (kb/sec)",
-        "result": 182201.59,
-        "baseline": 7196.32,
-        "score": 1.9605035279878733
-      },
-      {
-        "name": "iozone random-read 4 random readers (kb/sec)",
-        "result": 161570.56,
-        "baseline": 11082.03,
-        "score": 1.9314105861859983
-      },
-      {
-        "name": "iozone random-read 4 random writers (kb/sec)",
-        "result": 157998.41,
-        "baseline": 7140.81,
-        "score": 1.95480454518498
-      },
-      {
-        "name": "iozone read-backwards 4 initial writers (kb/sec)",
-        "result": 139889.31,
-        "baseline": 3331.39,
-        "score": 1.9761855284009908
-      },
-      {
-        "name": "iozone read-backwards 4 rewriters (kb/sec)",
-        "result": 182209.33,
-        "baseline": 4906.05,
-        "score": 1.97307464990953
-      },
-      {
-        "name": "iozone read-backwards 4 reverse readers (kb/sec)",
-        "result": 161820.14,
-        "baseline": 10743.42,
-        "score": 1.9336088820588093
-      },
-      {
-        "name": "iozone stride-read 4 initial writers (kb/sec)",
-        "result": 139875.66,
-        "baseline": 3468.09,
-        "score": 1.975205907875609
-      },
-      {
-        "name": "iozone stride-read 4 rewriters (kb/sec)",
-        "result": 182209.33,
-        "baseline": 7004.64,
-        "score": 1.961557182609694
-      },
-      {
-        "name": "iozone stride-read 4 stride readers (kb/sec)",
-        "result": 190509.7,
-        "baseline": 11848.11,
-        "score": 1.93780836356364
+        "name": "iozone fwrite/fread 4 freaders (kb/sec)",
+        "result": 222171.03,
+        "baseline": 7123.18,
+        "score": 1.9679383041074257
       },
       {
         "name": "iozone fwrite/fread 4 fwriters (kb/sec)",
-        "result": 118695.95,
+        "result": 473650.12,
         "baseline": 3204.25,
-        "score": 1.973004554915311
-      },
-      {
-        "name": "iozone fwrite/fread 4 freaders (kb/sec)",
-        "result": 55267.32,
-        "baseline": 7123.18,
-        "score": 1.8711140688566046
-      },
-      {
-        "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
-        "result": 145865.98,
-        "baseline": 3724.0,
-        "score": 1.9744697152824806
+        "score": 1.9932349853516347
       },
       {
         "name": "iozone pwrite/pread 4 pread readers (kb/sec)",
-        "result": 152311.31,
+        "result": 629778.56,
         "baseline": 14183.61,
-        "score": 1.906877499773326
+        "score": 1.9774784171757134
+      },
+      {
+        "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
+        "result": 593981.88,
+        "baseline": 3724.0,
+        "score": 1.993730448477654
       },
       {
         "name": "iozone pwritev/preadv 4 initial writers (kb/sec)",
-        "result": 139966.81,
+        "result": 571458.0,
         "baseline": 3609.25,
-        "score": 1.9742135296217724
+        "score": 1.993684137766905
       },
       {
         "name": "iozone pwritev/preadv 4 rewriters (kb/sec)",
-        "result": 182209.33,
+        "result": 757916.81,
         "baseline": 8305.9,
-        "score": 1.9544156163682727
+        "score": 1.9890411455579142
+      },
+      {
+        "name": "iozone random-read 4 initial writers (kb/sec)",
+        "result": 570774.5,
+        "baseline": 3401.72,
+        "score": 1.9940401682275575
+      },
+      {
+        "name": "iozone random-read 4 random readers (kb/sec)",
+        "result": 668393.56,
+        "baseline": 11082.03,
+        "score": 1.9834199030882345
+      },
+      {
+        "name": "iozone random-read 4 random writers (kb/sec)",
+        "result": 646072.94,
+        "baseline": 7140.81,
+        "score": 1.9889473625067782
+      },
+      {
+        "name": "iozone random-read 4 rewriters (kb/sec)",
+        "result": 758586.12,
+        "baseline": 7196.32,
+        "score": 1.990513509527435
+      },
+      {
+        "name": "iozone read-backwards 4 initial writers (kb/sec)",
+        "result": 570471.25,
+        "baseline": 3331.39,
+        "score": 1.9941602841510417
+      },
+      {
+        "name": "iozone read-backwards 4 reverse readers (kb/sec)",
+        "result": 669226.75,
+        "baseline": 10743.42,
+        "score": 1.9839465173799464
+      },
+      {
+        "name": "iozone read-backwards 4 rewriters (kb/sec)",
+        "result": 757916.81,
+        "baseline": 4906.05,
+        "score": 1.9935269281070571
+      },
+      {
+        "name": "iozone stride-read 4 initial writers (kb/sec)",
+        "result": 570774.5,
+        "baseline": 3468.09,
+        "score": 1.9939238876298784
+      },
+      {
+        "name": "iozone stride-read 4 rewriters (kb/sec)",
+        "result": 757382.19,
+        "baseline": 7004.64,
+        "score": 1.9907515121262622
+      },
+      {
+        "name": "iozone stride-read 4 stride readers (kb/sec)",
+        "result": 662823.5,
+        "baseline": 11848.11,
+        "score": 1.9821247888766769
+      },
+      {
+        "name": "iozone write/read 4 initial writers (kb/sec)",
+        "result": 570774.5,
+        "baseline": 3524.04,
+        "score": 1.9938258629283543
+      },
+      {
+        "name": "iozone write/read 4 re-readers (kb/sec)",
+        "result": 627753.5,
+        "baseline": 13064.75,
+        "score": 1.9791880889552986
+      },
+      {
+        "name": "iozone write/read 4 readers (kb/sec)",
+        "result": 961529.94,
+        "baseline": 13135.64,
+        "score": 1.9863388133290993
+      },
+      {
+        "name": "iozone write/read 4 rewriters (kb/sec)",
+        "result": 757382.19,
+        "baseline": 7471.07,
+        "score": 1.9901356671722106
       }
     ],
     "glibc": [
       {
-        "name": "iozone write/read 4 initial writers (kb/sec)",
-        "result": 146723.06,
-        "baseline": 3524.04,
-        "score": 1.9759816895858089
-      },
-      {
-        "name": "iozone write/read 4 rewriters (kb/sec)",
-        "result": 193278.84,
-        "baseline": 7471.07,
-        "score": 1.9613456392846729
-      },
-      {
-        "name": "iozone write/read 4 readers (kb/sec)",
-        "result": 202291.16,
-        "baseline": 13135.64,
-        "score": 1.9350656746444086
-      },
-      {
-        "name": "iozone write/read 4 re-readers (kb/sec)",
-        "result": 202969.91,
-        "baseline": 13064.75,
-        "score": 1.935632084578448
-      },
-      {
-        "name": "iozone random-read 4 initial writers (kb/sec)",
-        "result": 146368.05,
-        "baseline": 3401.72,
-        "score": 1.9767591356173702
-      },
-      {
-        "name": "iozone random-read 4 rewriters (kb/sec)",
-        "result": 193278.84,
-        "baseline": 7196.32,
-        "score": 1.9627671606472803
-      },
-      {
-        "name": "iozone random-read 4 random readers (kb/sec)",
-        "result": 173410.64,
-        "baseline": 11082.03,
-        "score": 1.9360937137421326
-      },
-      {
-        "name": "iozone random-read 4 random writers (kb/sec)",
-        "result": 166152.11,
-        "baseline": 7140.81,
-        "score": 1.957022453702213
-      },
-      {
-        "name": "iozone read-backwards 4 initial writers (kb/sec)",
-        "result": 146687.98,
-        "baseline": 3331.39,
-        "score": 1.977289277553621
-      },
-      {
-        "name": "iozone read-backwards 4 rewriters (kb/sec)",
-        "result": 193278.84,
-        "baseline": 4906.05,
-        "score": 1.9746167247278594
-      },
-      {
-        "name": "iozone read-backwards 4 reverse readers (kb/sec)",
-        "result": 172970.66,
-        "baseline": 10743.42,
-        "score": 1.9378887725814309
-      },
-      {
-        "name": "iozone stride-read 4 initial writers (kb/sec)",
-        "result": 146537.84,
-        "baseline": 3468.09,
-        "score": 1.9763331437122316
-      },
-      {
-        "name": "iozone stride-read 4 rewriters (kb/sec)",
-        "result": 193278.84,
-        "baseline": 7004.64,
-        "score": 1.9637588884535937
-      },
-      {
-        "name": "iozone stride-read 4 stride readers (kb/sec)",
-        "result": 171897.62,
-        "baseline": 11848.11,
-        "score": 1.9310746129003997
+        "name": "iozone fwrite/fread 4 freaders (kb/sec)",
+        "result": 706199.38,
+        "baseline": 7123.18,
+        "score": 1.9899133584625917
       },
       {
         "name": "iozone fwrite/fread 4 fwriters (kb/sec)",
-        "result": 100519.71,
+        "result": 408158.0,
         "baseline": 3204.25,
-        "score": 1.9681231670883252
-      },
-      {
-        "name": "iozone fwrite/fread 4 freaders (kb/sec)",
-        "result": 170552.89,
-        "baseline": 7123.18,
-        "score": 1.9582347739753927
-      },
-      {
-        "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
-        "result": 148575.66,
-        "baseline": 3724.0,
-        "score": 1.974935329245719
+        "score": 1.9921494862283724
       },
       {
         "name": "iozone pwrite/pread 4 pread readers (kb/sec)",
-        "result": 160730.09,
+        "result": 665390.62,
         "baseline": 14183.61,
-        "score": 1.911755104473593
+        "score": 1.9786837842709595
+      },
+      {
+        "name": "iozone pwrite/pread 4 pwrite writers (kb/sec)",
+        "result": 625923.75,
+        "baseline": 3724.0,
+        "score": 1.9940503935183798
       },
       {
         "name": "iozone pwritev/preadv 4 initial writers (kb/sec)",
-        "result": 146748.12,
+        "result": 599202.5,
         "baseline": 3609.25,
-        "score": 1.975405136365631
+        "score": 1.9939765772005291
       },
       {
         "name": "iozone pwritev/preadv 4 rewriters (kb/sec)",
-        "result": 193278.84,
+        "result": 805537.12,
         "baseline": 8305.9,
-        "score": 1.9570263356299118
+        "score": 1.9896889916134466
+      },
+      {
+        "name": "iozone random-read 4 initial writers (kb/sec)",
+        "result": 597784.75,
+        "baseline": 3401.72,
+        "score": 1.9943094567066155
+      },
+      {
+        "name": "iozone random-read 4 random readers (kb/sec)",
+        "result": 719087.06,
+        "baseline": 11082.03,
+        "score": 1.9845887506305564
+      },
+      {
+        "name": "iozone random-read 4 random writers (kb/sec)",
+        "result": 695675.81,
+        "baseline": 7140.81,
+        "score": 1.9897354343828628
+      },
+      {
+        "name": "iozone random-read 4 rewriters (kb/sec)",
+        "result": 805688.19,
+        "baseline": 7196.32,
+        "score": 1.9910681078743377
+      },
+      {
+        "name": "iozone read-backwards 4 initial writers (kb/sec)",
+        "result": 598534.5,
+        "baseline": 3331.39,
+        "score": 1.994434088594726
+      },
+      {
+        "name": "iozone read-backwards 4 reverse readers (kb/sec)",
+        "result": 716567.69,
+        "baseline": 10743.42,
+        "score": 1.985007110772745
+      },
+      {
+        "name": "iozone read-backwards 4 rewriters (kb/sec)",
+        "result": 806293.25,
+        "baseline": 4906.05,
+        "score": 1.9939153031480792
+      },
+      {
+        "name": "iozone stride-read 4 initial writers (kb/sec)",
+        "result": 598534.5,
+        "baseline": 3468.09,
+        "score": 1.9942056974159383
+      },
+      {
+        "name": "iozone stride-read 4 rewriters (kb/sec)",
+        "result": 806899.12,
+        "baseline": 7004.64,
+        "score": 1.9913190635280404
+      },
+      {
+        "name": "iozone stride-read 4 stride readers (kb/sec)",
+        "result": 711581.44,
+        "baseline": 11848.11,
+        "score": 1.9833496078818469
+      },
+      {
+        "name": "iozone write/read 4 initial writers (kb/sec)",
+        "result": 598534.5,
+        "baseline": 3524.04,
+        "score": 1.99411221909514
+      },
+      {
+        "name": "iozone write/read 4 re-readers (kb/sec)",
+        "result": 1058967.75,
+        "baseline": 13064.75,
+        "score": 1.9876627498807211
+      },
+      {
+        "name": "iozone write/read 4 readers (kb/sec)",
+        "result": 843505.75,
+        "baseline": 13135.64,
+        "score": 1.9844273260733551
+      },
+      {
+        "name": "iozone write/read 4 rewriters (kb/sec)",
+        "result": 805688.19,
+        "baseline": 7471.07,
+        "score": 1.9907270950564635
       }
     ]
   },
+  "perf_details": {
+    "lmbench": {
+      "musl": [
+        {
+          "name": "lmbench Pagefaults on /var/tmp/XXX:(microseconds)",
+          "result": null,
+          "baseline": 978.2374643,
+          "score": 1.9997584431095479
+        },
+        {
+          "name": "lmbench Pipe bandwidth:(MB/sec)",
+          "result": null,
+          "baseline": 127.244,
+          "score": 1.9711433444002975
+        },
+        {
+          "name": "lmbench Pipe latency:(microseconds)",
+          "result": null,
+          "baseline": 141.9106,
+          "score": 1.9765225430658457
+        },
+        {
+          "name": "lmbench Process fork+/bin/sh -c:(microseconds)",
+          "result": null,
+          "baseline": 920010.2,
+          "score": 1.9994969259036477
+        },
+        {
+          "name": "lmbench Process fork+execve:(microseconds)",
+          "result": null,
+          "baseline": 2004.3333,
+          "score": 1.9510168293866095
+        },
+        {
+          "name": "lmbench Process fork+exit:(microseconds)",
+          "result": null,
+          "baseline": 4409.188,
+          "score": 1.97944678249147
+        },
+        {
+          "name": "lmbench Select on 100 fd's:(microseconds)",
+          "result": null,
+          "baseline": 56.05561,
+          "score": 1.9886880189155018
+        },
+        {
+          "name": "lmbench Signal handler installation:(microseconds)",
+          "result": null,
+          "baseline": 18.84948,
+          "score": 1.9684871943417006
+        },
+        {
+          "name": "lmbench Signal handler overhead:(microseconds)",
+          "result": null,
+          "baseline": 25.89064,
+          "score": 1.9757441299249459
+        },
+        {
+          "name": "lmbench Simple fstat:(microseconds)",
+          "result": null,
+          "baseline": 29.54674,
+          "score": 1.9721796719367348
+        },
+        {
+          "name": "lmbench Simple open/close:(microseconds)",
+          "result": null,
+          "baseline": 501.2352,
+          "score": 1.9967839449424143
+        },
+        {
+          "name": "lmbench Simple read:(microseconds)",
+          "result": null,
+          "baseline": 16.8192,
+          "score": 1.9825199771689497
+        },
+        {
+          "name": "lmbench Simple stat:(microseconds)",
+          "result": null,
+          "baseline": 425.2565,
+          "score": 1.996016051488925
+        },
+        {
+          "name": "lmbench Simple syscall:(microseconds)",
+          "result": null,
+          "baseline": 9.25013,
+          "score": 1.9907028333655852
+        },
+        {
+          "name": "lmbench Simple write:(microseconds)",
+          "result": null,
+          "baseline": 16.87553,
+          "score": 1.9849486208729445
+        },
+        {
+          "name": "lmbench bw_file_rd io_only",
+          "result": null,
+          "baseline": 71703.7,
+          "score": 1.0
+        },
+        {
+          "name": "lmbench bw_file_rd open2close",
+          "result": null,
+          "baseline": 2637.494,
+          "score": 1.0
+        },
+        {
+          "name": "lmbench bw_mmap_rd mmap_only",
+          "result": null,
+          "baseline": 1037.403,
+          "score": 1.4771549530025452
+        },
+        {
+          "name": "lmbench bw_mmap_rd open2close",
+          "result": null,
+          "baseline": 187.0208,
+          "score": 1.8935112882562277
+        },
+        {
+          "name": "lmbench context switch 16:(microseconds)",
+          "result": null,
+          "baseline": 40.77077,
+          "score": 1.9713029702406897
+        },
+        {
+          "name": "lmbench context switch 24:(microseconds)",
+          "result": null,
+          "baseline": 43.86385,
+          "score": 1.97287059845408
+        },
+        {
+          "name": "lmbench context switch 2:(microseconds)",
+          "result": null,
+          "baseline": 41.24,
+          "score": 1.9757516973811833
+        },
+        {
+          "name": "lmbench context switch 32:(microseconds)",
+          "result": null,
+          "baseline": 47.74923,
+          "score": 1.9750781321499844
+        },
+        {
+          "name": "lmbench context switch 4:(microseconds)",
+          "result": null,
+          "baseline": 41.58071,
+          "score": 1.9764313788773689
+        },
+        {
+          "name": "lmbench context switch 64:(microseconds)",
+          "result": null,
+          "baseline": 8703.026,
+          "score": 1.99986211692347
+        },
+        {
+          "name": "lmbench context switch 8:(microseconds)",
+          "result": null,
+          "baseline": 41.04231,
+          "score": 1.9753912486894623
+        },
+        {
+          "name": "lmbench context switch 96:(microseconds)",
+          "result": null,
+          "baseline": 2952.14,
+          "score": 1.9995935152126931
+        },
+        {
+          "name": "lmbench fs latency 0k create",
+          "result": null,
+          "baseline": 24573.0,
+          "score": 1.9662645540998596
+        },
+        {
+          "name": "lmbench fs latency 0k remove",
+          "result": null,
+          "baseline": 30703.0,
+          "score": 1.9818738805115435
+        },
+        {
+          "name": "lmbench fs latency 10k create",
+          "result": null,
+          "baseline": 11723.0,
+          "score": 1.9728571428571429
+        },
+        {
+          "name": "lmbench fs latency 10k remove",
+          "result": null,
+          "baseline": 23688.0,
+          "score": 1.986146671703957
+        },
+        {
+          "name": "lmbench fs latency 1k create",
+          "result": null,
+          "baseline": 15130.0,
+          "score": 1.9668133343276903
+        },
+        {
+          "name": "lmbench fs latency 1k remove",
+          "result": null,
+          "baseline": 255558.0,
+          "score": 1.8538563725605128
+        },
+        {
+          "name": "lmbench fs latency 4k create",
+          "result": null,
+          "baseline": 13265.0,
+          "score": 1.9702302805063883
+        },
+        {
+          "name": "lmbench fs latency 4k remove",
+          "result": null,
+          "baseline": 126595.0,
+          "score": 1.9253565456522304
+        },
+        {
+          "name": "lmbench lat_mmap:(microseconds)",
+          "result": null,
+          "baseline": 4109.0,
+          "score": 1.9980498904843027
+        }
+      ],
+      "glibc": [
+        {
+          "name": "lmbench Pagefaults on /var/tmp/XXX:(microseconds)",
+          "result": null,
+          "baseline": 978.2374643,
+          "score": 1.999750878484117
+        },
+        {
+          "name": "lmbench Pipe bandwidth:(MB/sec)",
+          "result": null,
+          "baseline": 127.244,
+          "score": 1.9712520898287471
+        },
+        {
+          "name": "lmbench Pipe latency:(microseconds)",
+          "result": null,
+          "baseline": 141.9106,
+          "score": 1.9773174096931447
+        },
+        {
+          "name": "lmbench Process fork+/bin/sh -c:(microseconds)",
+          "result": null,
+          "baseline": 920010.2,
+          "score": 1.9994840636549465
+        },
+        {
+          "name": "lmbench Process fork+execve:(microseconds)",
+          "result": null,
+          "baseline": 2004.3333,
+          "score": 1.6723210655632972
+        },
+        {
+          "name": "lmbench Process fork+exit:(microseconds)",
+          "result": null,
+          "baseline": 4409.188,
+          "score": 1.852731772834363
+        },
+        {
+          "name": "lmbench Select on 100 fd's:(microseconds)",
+          "result": null,
+          "baseline": 56.05561,
+          "score": 1.9891536279776458
+        },
+        {
+          "name": "lmbench Signal handler installation:(microseconds)",
+          "result": null,
+          "baseline": 18.84948,
+          "score": 1.905461583025102
+        },
+        {
+          "name": "lmbench Signal handler overhead:(microseconds)",
+          "result": null,
+          "baseline": 25.89064,
+          "score": 1.9757364051255588
+        },
+        {
+          "name": "lmbench Simple fstat:(microseconds)",
+          "result": null,
+          "baseline": 29.54674,
+          "score": 1.9742103528172652
+        },
+        {
+          "name": "lmbench Simple open/close:(microseconds)",
+          "result": null,
+          "baseline": 501.2352,
+          "score": 1.9969517304451083
+        },
+        {
+          "name": "lmbench Simple read:(microseconds)",
+          "result": null,
+          "baseline": 16.8192,
+          "score": 1.9841847412480975
+        },
+        {
+          "name": "lmbench Simple stat:(microseconds)",
+          "result": null,
+          "baseline": 425.2565,
+          "score": 1.9961578482633422
+        },
+        {
+          "name": "lmbench Simple syscall:(microseconds)",
+          "result": null,
+          "baseline": 9.25013,
+          "score": 1.9909190465431297
+        },
+        {
+          "name": "lmbench Simple write:(microseconds)",
+          "result": null,
+          "baseline": 16.87553,
+          "score": 1.9866078280208088
+        },
+        {
+          "name": "lmbench bw_file_rd io_only",
+          "result": null,
+          "baseline": 71703.7,
+          "score": 1.0
+        },
+        {
+          "name": "lmbench bw_file_rd open2close",
+          "result": null,
+          "baseline": 2637.494,
+          "score": 1.0
+        },
+        {
+          "name": "lmbench bw_mmap_rd mmap_only",
+          "result": null,
+          "baseline": 1037.403,
+          "score": 1.4771549530025452
+        },
+        {
+          "name": "lmbench bw_mmap_rd open2close",
+          "result": null,
+          "baseline": 187.0208,
+          "score": 1.8936239484446364
+        },
+        {
+          "name": "lmbench context switch 16:(microseconds)",
+          "result": null,
+          "baseline": 40.77077,
+          "score": 1.9717935177579429
+        },
+        {
+          "name": "lmbench context switch 24:(microseconds)",
+          "result": null,
+          "baseline": 43.86385,
+          "score": 1.9730985766183315
+        },
+        {
+          "name": "lmbench context switch 2:(microseconds)",
+          "result": null,
+          "baseline": 41.24,
+          "score": 1.975266731328807
+        },
+        {
+          "name": "lmbench context switch 32:(microseconds)",
+          "result": null,
+          "baseline": 47.74923,
+          "score": 1.9750781321499844
+        },
+        {
+          "name": "lmbench context switch 4:(microseconds)",
+          "result": null,
+          "baseline": 41.58071,
+          "score": 1.9761908827434644
+        },
+        {
+          "name": "lmbench context switch 64:(microseconds)",
+          "result": null,
+          "baseline": 8703.026,
+          "score": 1.99986211692347
+        },
+        {
+          "name": "lmbench context switch 8:(microseconds)",
+          "result": null,
+          "baseline": 41.04231,
+          "score": 1.9758785506956114
+        },
+        {
+          "name": "lmbench context switch 96:(microseconds)",
+          "result": null,
+          "baseline": 2952.14,
+          "score": 1.9995935152126931
+        },
+        {
+          "name": "lmbench fs latency 0k create",
+          "result": null,
+          "baseline": 24573.0,
+          "score": 1.9700976544674638
+        },
+        {
+          "name": "lmbench fs latency 0k remove",
+          "result": null,
+          "baseline": 30703.0,
+          "score": 1.9840083794154306
+        },
+        {
+          "name": "lmbench fs latency 10k create",
+          "result": null,
+          "baseline": 11723.0,
+          "score": 1.973424284260185
+        },
+        {
+          "name": "lmbench fs latency 10k remove",
+          "result": null,
+          "baseline": 23688.0,
+          "score": 1.9875216572048364
+        },
+        {
+          "name": "lmbench fs latency 1k create",
+          "result": null,
+          "baseline": 15130.0,
+          "score": 1.9693114030550671
+        },
+        {
+          "name": "lmbench fs latency 1k remove",
+          "result": null,
+          "baseline": 255558.0,
+          "score": 1.866869278110775
+        },
+        {
+          "name": "lmbench fs latency 4k create",
+          "result": null,
+          "baseline": 13265.0,
+          "score": 1.97090689768615
+        },
+        {
+          "name": "lmbench fs latency 4k remove",
+          "result": null,
+          "baseline": 126595.0,
+          "score": 1.9322092257998529
+        },
+        {
+          "name": "lmbench lat_mmap:(microseconds)",
+          "result": null,
+          "baseline": 4109.0,
+          "score": 1.9980764176198589
+        }
+      ]
+    },
+    "libcbench": {
+      "musl": [
+        {
+          "name": "libc-bench b_malloc_big1 (0) (seconds)",
+          "result": null,
+          "baseline": 0.118578071,
+          "score": 1.8973574127378072
+        },
+        {
+          "name": "libc-bench b_malloc_big2 (0) (seconds)",
+          "result": null,
+          "baseline": 0.107088632,
+          "score": 1.9105320534863122
+        },
+        {
+          "name": "libc-bench b_malloc_bubble (0) (seconds)",
+          "result": null,
+          "baseline": 0.36015349,
+          "score": 1.905716726499027
+        },
+        {
+          "name": "libc-bench b_malloc_sparse (0) (seconds)",
+          "result": null,
+          "baseline": 0.384919462,
+          "score": 1.9121918392372688
+        },
+        {
+          "name": "libc-bench b_malloc_thread_local (0) (seconds)",
+          "result": null,
+          "baseline": 0.096989785,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_malloc_thread_stress (0) (seconds)",
+          "result": null,
+          "baseline": 0.09632549,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_malloc_tiny1 (0) (seconds)",
+          "result": null,
+          "baseline": 0.014186324,
+          "score": 1.5999795295807426
+        },
+        {
+          "name": "libc-bench b_malloc_tiny2 (0) (seconds)",
+          "result": null,
+          "baseline": 0.010810043,
+          "score": 1.6325611285727541
+        },
+        {
+          "name": "libc-bench b_pthread_create_serial1 (0) (seconds)",
+          "result": null,
+          "baseline": 0.892420718,
+          "score": 1.999822886227525
+        },
+        {
+          "name": "libc-bench b_pthread_createjoin_serial1 (0) (seconds)",
+          "result": null,
+          "baseline": 1.284791557,
+          "score": 1.999817775888451
+        },
+        {
+          "name": "libc-bench b_pthread_createjoin_serial2 (0) (seconds)",
+          "result": null,
+          "baseline": 1.006433722,
+          "score": 1.9458490223363163
+        },
+        {
+          "name": "libc-bench b_pthread_uselesslock (0) (seconds)",
+          "result": null,
+          "baseline": 0.080551368,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_regex_compile (\"(a|b|c)*d*b\") (seconds)",
+          "result": null,
+          "baseline": 0.088259223,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_regex_search (\"(a|b|c)*d*b\") (seconds)",
+          "result": null,
+          "baseline": 0.083251251,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_regex_search (\"a{25}b\") (seconds)",
+          "result": null,
+          "baseline": 0.286712251,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_stdio_putcgetc (0) (seconds)",
+          "result": null,
+          "baseline": 0.767822967,
+          "score": 1.5225052573870195
+        },
+        {
+          "name": "libc-bench b_stdio_putcgetc_unlocked (0) (seconds)",
+          "result": null,
+          "baseline": 0.765147171,
+          "score": 1.5992366153569688
+        },
+        {
+          "name": "libc-bench b_string_memset (0) (seconds)",
+          "result": null,
+          "baseline": 0.025313365,
+          "score": 1.254184103930868
+        },
+        {
+          "name": "libc-bench b_string_strchr (0) (seconds)",
+          "result": null,
+          "baseline": 0.012811332,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strlen (0) (seconds)",
+          "result": null,
+          "baseline": 0.013459429,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac\") (seconds)",
+          "result": null,
+          "baseline": 0.013963025,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"aaaaaaaaaaaaaaaaaaaaaaaaac\") (seconds)",
+          "result": null,
+          "baseline": 0.011749838,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"aaaaaaaaaaaaaacccccccccccc\") (seconds)",
+          "result": null,
+          "baseline": 0.011944437,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"abcdefghijklmnopqrstuvwxyz\") (seconds)",
+          "result": null,
+          "baseline": 0.011402239,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"azbycxdwevfugthsirjqkplomn\") (seconds)",
+          "result": null,
+          "baseline": 0.020868089,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_utf8_bigbuf (0) (seconds)",
+          "result": null,
+          "baseline": 0.036977802,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_utf8_onebyone (0) (seconds)",
+          "result": null,
+          "baseline": 0.109599811,
+          "score": 1.0
+        }
+      ],
+      "glibc": [
+        {
+          "name": "libc-bench b_malloc_big1 (0) (seconds)",
+          "result": null,
+          "baseline": 0.118578071,
+          "score": 1.9531132531241802
+        },
+        {
+          "name": "libc-bench b_malloc_big2 (0) (seconds)",
+          "result": null,
+          "baseline": 0.107088632,
+          "score": 1.9616242179655448
+        },
+        {
+          "name": "libc-bench b_malloc_bubble (0) (seconds)",
+          "result": null,
+          "baseline": 0.36015349,
+          "score": 1.926097731275629
+        },
+        {
+          "name": "libc-bench b_malloc_sparse (0) (seconds)",
+          "result": null,
+          "baseline": 0.384919462,
+          "score": 1.9308510672292272
+        },
+        {
+          "name": "libc-bench b_malloc_thread_local (0) (seconds)",
+          "result": null,
+          "baseline": 0.096989785,
+          "score": 1.1248313417748064
+        },
+        {
+          "name": "libc-bench b_malloc_thread_stress (0) (seconds)",
+          "result": null,
+          "baseline": 0.09632549,
+          "score": 1.1169908401192665
+        },
+        {
+          "name": "libc-bench b_malloc_tiny1 (0) (seconds)",
+          "result": null,
+          "baseline": 0.014186324,
+          "score": 1.5170052509726974
+        },
+        {
+          "name": "libc-bench b_malloc_tiny2 (0) (seconds)",
+          "result": null,
+          "baseline": 0.010810043,
+          "score": 1.5441276228040905
+        },
+        {
+          "name": "libc-bench b_pthread_create_serial1 (0) (seconds)",
+          "result": null,
+          "baseline": 0.892420718,
+          "score": 1.9996357771693956
+        },
+        {
+          "name": "libc-bench b_pthread_createjoin_serial1 (0) (seconds)",
+          "result": null,
+          "baseline": 1.284791557,
+          "score": 1.999831256674424
+        },
+        {
+          "name": "libc-bench b_pthread_createjoin_serial2 (0) (seconds)",
+          "result": null,
+          "baseline": 1.006433722,
+          "score": 1.908827816482882
+        },
+        {
+          "name": "libc-bench b_pthread_uselesslock (0) (seconds)",
+          "result": null,
+          "baseline": 0.080551368,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_regex_compile (\"(a|b|c)*d*b\") (seconds)",
+          "result": null,
+          "baseline": 0.088259223,
+          "score": 1.4163791811310191
+        },
+        {
+          "name": "libc-bench b_regex_search (\"(a|b|c)*d*b\") (seconds)",
+          "result": null,
+          "baseline": 0.083251251,
+          "score": 1.7971823870850903
+        },
+        {
+          "name": "libc-bench b_regex_search (\"a{25}b\") (seconds)",
+          "result": null,
+          "baseline": 0.286712251,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_stdio_putcgetc (0) (seconds)",
+          "result": null,
+          "baseline": 0.767822967,
+          "score": 1.2901621422845508
+        },
+        {
+          "name": "libc-bench b_stdio_putcgetc_unlocked (0) (seconds)",
+          "result": null,
+          "baseline": 0.765147171,
+          "score": 1.6405519481427973
+        },
+        {
+          "name": "libc-bench b_string_memset (0) (seconds)",
+          "result": null,
+          "baseline": 0.025313365,
+          "score": 1.3780641175126263
+        },
+        {
+          "name": "libc-bench b_string_strchr (0) (seconds)",
+          "result": null,
+          "baseline": 0.012811332,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strlen (0) (seconds)",
+          "result": null,
+          "baseline": 0.013459429,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac\") (seconds)",
+          "result": null,
+          "baseline": 0.013963025,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"aaaaaaaaaaaaaaaaaaaaaaaaac\") (seconds)",
+          "result": null,
+          "baseline": 0.011749838,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"aaaaaaaaaaaaaacccccccccccc\") (seconds)",
+          "result": null,
+          "baseline": 0.011944437,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"abcdefghijklmnopqrstuvwxyz\") (seconds)",
+          "result": null,
+          "baseline": 0.011402239,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_string_strstr (\"azbycxdwevfugthsirjqkplomn\") (seconds)",
+          "result": null,
+          "baseline": 0.020868089,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_utf8_bigbuf (0) (seconds)",
+          "result": null,
+          "baseline": 0.036977802,
+          "score": 1.0
+        },
+        {
+          "name": "libc-bench b_utf8_onebyone (0) (seconds)",
+          "result": null,
+          "baseline": 0.109599811,
+          "score": 1.0
+        }
+      ]
+    },
+    "iperf": {
+      "musl": [
+        {
+          "name": "iperf BASIC_TCP (Mbits/sec)",
+          "result": null,
+          "baseline": 796.0,
+          "score": 1.9869353991596639
+        },
+        {
+          "name": "iperf BASIC_UDP (Mbits/sec)",
+          "result": null,
+          "baseline": 393.0,
+          "score": 1.967475503177966
+        },
+        {
+          "name": "iperf PARALLEL_TCP (Mbits/sec)",
+          "result": null,
+          "baseline": 1310.72,
+          "score": 1.9860869565217392
+        },
+        {
+          "name": "iperf PARALLEL_UDP (Mbits/sec)",
+          "result": null,
+          "baseline": 442.0,
+          "score": 1.9810683936403508
+        },
+        {
+          "name": "iperf REVERSE_TCP (Mbits/sec)",
+          "result": null,
+          "baseline": 792.0,
+          "score": 1.9869791666666667
+        },
+        {
+          "name": "iperf REVERSE_UDP (Mbits/sec)",
+          "result": null,
+          "baseline": 381.0,
+          "score": 1.9676460597826086
+        }
+      ],
+      "glibc": [
+        {
+          "name": "iperf BASIC_TCP (Mbits/sec)",
+          "result": null,
+          "baseline": 796.0,
+          "score": 1.9874012358184765
+        },
+        {
+          "name": "iperf BASIC_UDP (Mbits/sec)",
+          "result": null,
+          "baseline": 393.0,
+          "score": 1.9685418801229508
+        },
+        {
+          "name": "iperf PARALLEL_TCP (Mbits/sec)",
+          "result": null,
+          "baseline": 1310.72,
+          "score": 1.986206896551724
+        },
+        {
+          "name": "iperf PARALLEL_UDP (Mbits/sec)",
+          "result": null,
+          "baseline": 442.0,
+          "score": 1.9814746512875536
+        },
+        {
+          "name": "iperf REVERSE_TCP (Mbits/sec)",
+          "result": null,
+          "baseline": 792.0,
+          "score": 1.9871947433774835
+        },
+        {
+          "name": "iperf REVERSE_UDP (Mbits/sec)",
+          "result": null,
+          "baseline": 381.0,
+          "score": 1.968733587184874
+        }
+      ]
+    },
+    "netperf": {
+      "musl": [
+        {
+          "name": "netperf TCP_CRR (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 390.53,
+          "score": 1.9877299900307936
+        },
+        {
+          "name": "netperf TCP_RR (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 2017.98,
+          "score": 1.9872953799298254
+        },
+        {
+          "name": "netperf TCP_STREAM (Throughput 10^6bits/sec)",
+          "result": null,
+          "baseline": 79.75,
+          "score": 1.97236324571587
+        },
+        {
+          "name": "netperf UDP_RR (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 2070.62,
+          "score": 1.984996057390939
+        },
+        {
+          "name": "netperf UDP_STREAM (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 27.5,
+          "score": 1.9888035242434237
+        }
+      ],
+      "glibc": [
+        {
+          "name": "netperf TCP_CRR (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 390.53,
+          "score": 1.9881787144211935
+        },
+        {
+          "name": "netperf TCP_RR (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 2017.98,
+          "score": 1.9879968444116876
+        },
+        {
+          "name": "netperf TCP_STREAM (Throughput 10^6bits/sec)",
+          "result": null,
+          "baseline": 79.75,
+          "score": 1.9740397980475324
+        },
+        {
+          "name": "netperf UDP_RR (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 2070.62,
+          "score": 1.9856107688727231
+        },
+        {
+          "name": "netperf UDP_STREAM (Trans. Rate/sec)",
+          "result": null,
+          "baseline": 27.5,
+          "score": 1.989284517491564
+        }
+      ]
+    },
+    "cyclictest": {
+      "musl": [
+        {
+          "name": "cyclictest NO_STRESS_P1 (microseconds)",
+          "result": null,
+          "baseline": 1862.0,
+          "score": 1.9989258861439312
+        },
+        {
+          "name": "cyclictest NO_STRESS_P8 (microseconds)",
+          "result": null,
+          "baseline": 1558.125,
+          "score": 1.9980746089049337
+        },
+        {
+          "name": "cyclictest STRESS_P1 (microseconds)",
+          "result": null,
+          "baseline": 1310.0,
+          "score": 1.9961832061068703
+        },
+        {
+          "name": "cyclictest STRESS_P8 (microseconds)",
+          "result": null,
+          "baseline": 13842.75,
+          "score": 1.9995123801267811
+        }
+      ],
+      "glibc": [
+        {
+          "name": "cyclictest NO_STRESS_P1 (microseconds)",
+          "result": null,
+          "baseline": 1862.0,
+          "score": 1.9989258861439312
+        },
+        {
+          "name": "cyclictest NO_STRESS_P8 (microseconds)",
+          "result": null,
+          "baseline": 1558.125,
+          "score": 1.9980746089049337
+        },
+        {
+          "name": "cyclictest STRESS_P1 (microseconds)",
+          "result": null,
+          "baseline": 1310.0,
+          "score": 1.9961832061068703
+        },
+        {
+          "name": "cyclictest STRESS_P8 (microseconds)",
+          "result": null,
+          "baseline": 13842.75,
+          "score": 1.9995665601126944
+        }
+      ]
+    }
+  },
   "telemetry": [
-    "Features: Unified HAL | CoW + Demand Paging | LRU-2 BCache",
-    "Features: Unified HAL | CoW + Demand Paging | LRU-2 BCache",
-    "Features: Unified HAL | CoW + Demand Paging | LRU-2 BCache",
-    "Scheduler Testsuite Program",
-    "Scheduler Testsuite Program",
-    "VMM CoW    : shared=1252495 faults=286569 fast_promote=89264 copies=197305",
-    "VMM Demand : zero_faults=332726 file_mmap_faults=652989",
-    "BCache     : hits=919252 misses=116521 hit_rate=88% prefetch=5576 (hits=4298) wb=41871",
-    "Scheduler  : switches=6195245 eevdf_picks=6130989 io_boosts=1981872 timer_irqs=249728",
-    "Tasks      : created=33084 execs=7331 syscalls=20367189 free_pages=100104"
+    "[AstraOS Telemetry (loongarch64)]",
+    "VMM CoW    : shared=1559578 faults=467045 fast_promote=145865 copies=321180",
+    "VMM Demand : zero_faults=1411531 file_mmap_faults=942499",
+    "BCache     : hits=1175690 misses=38423 hit_rate=96% prefetch=156887 (hits=84526) wb=98398 iowait=8397 ms",
+    "Scheduler  : switches=24302218 eevdf_picks=24238772 io_boosts=8027414 timer_irqs=234531",
+    "Tasks      : created=53641 execs=10603 syscalls=51671250 free_pages=86407"
   ],
+  "telemetry_metrics": {
+    "cow_shared": 1559578,
+    "cow_faults": 467045,
+    "cow_fast_promote": 145865,
+    "cow_copies": 321180,
+    "zero_faults": 1411531,
+    "file_mmap_faults": 942499,
+    "bcache_hits": 1175690,
+    "bcache_misses": 38423,
+    "bcache_hit_rate": 96,
+    "bcache_prefetch": 156887,
+    "bcache_prefetch_hits": 84526,
+    "bcache_wb": 98398,
+    "bcache_iowait_ms": 8397,
+    "sched_switches": 24302218,
+    "sched_eevdf_picks": 24238772,
+    "sched_io_boosts": 8027414,
+    "sched_timer_irqs": 234531,
+    "tasks_created": 53641,
+    "tasks_execs": 10603,
+    "tasks_syscalls": 51671250,
+    "free_pages": 86407
+  },
   "clean_shutdown": true
 }

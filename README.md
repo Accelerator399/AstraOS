@@ -3,13 +3,13 @@
 [![Architecture](https://img.shields.io/badge/Arch-RISC--V64%20%7C%20LoongArch64-blue)]()
 [![License](https://img.shields.io/badge/License-MIT-green)]()
 [![Build](https://img.shields.io/badge/Build-Offline%20make%20all%20%282s%2C%200%20Warnings%29-brightgreen)]()
-[![Benchmarks](https://img.shields.io/badge/Official%20Cloud-2791.42%20%2810%20Suites%2C%20--icount%20shift%3D1%29-059669)]()
+[![Benchmarks](https://img.shields.io/badge/Official%20Cloud-2791.61%20%2810%20Suites%2C%20--icount%20shift%3D1%29-059669)]()
 
-**AstraOS** 是面向 **2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）** 从零自主设计并实现的通用双架构高性能宏内核，完全采用原生 C11 与架构汇编编写（**约 48,900 行原创代码**，**242 个 Linux ABI 系统调用**，**零 Linux 内核代码依赖、零第三方内核库依赖**）。内核通过统一硬件抽象层同时支持 **QEMU RISC-V64** 与 **QEMU LoongArch64**，全面兼容 Linux 64 位静态/动态 ELF 用户态生态（`musl` 与 `glibc` 双 ABI），在不修改官方 EXT4 测试盘 1 字节的前提下全自动通关全部 **10 大官方评测套件**并主动正常关机（`exit=0`），**官方云端评测实测总分达 `2791.42`**。
+**AstraOS** 是面向 **2026 年全国大学生计算机系统能力大赛操作系统设计赛（内核实现赛）** 从零自主设计并实现的通用双架构高性能宏内核，完全采用原生 C11 与架构汇编编写（**`49,382` 行原创代码**，**242 个 Linux ABI 系统调用**，**零 Linux 内核代码依赖、零第三方内核库依赖**）。内核通过统一硬件抽象层同时支持 **QEMU RISC-V64** 与 **QEMU LoongArch64**，全面兼容 Linux 64 位静态/动态 ELF 用户态生态（`musl` 与 `glibc` 双 ABI），在不修改官方 EXT4 测试盘 1 字节的前提下全自动通关全部 **10 大官方评测套件**并主动正常关机（`exit=0`），**官方云端评测实测总分达 `2791.61`（总耗时 `33m 45s`）**。
 
 ---
 
-## 核心架构与十三大底层系统性能优化技法
+## 核心架构与十四大底层系统性能优化技法
 
 1. **统一双架构 HAL、硬件 ASID 标签化 TLB 与 QEMU 9.2.1 SoftMMU 精准纠偏**
    - 极简 HAL 统一封装 **RISC-V64**（原子 `amoswap.w.aq` SMP 引导、Sv39 三级分页、常驻 `sstatus.SUM=1`、OpenSBI、Goldfish RTC、64 KiB DMA VirtIO-MMIO）与 **LoongArch64**（DMW0/DMW1 + PGDL `lddir/ldpte` TLB 重填、LS7A RTC、PCIe ECAM + 64 KiB DMA VirtIO-PCI、GED 关机），90%+ 核心代码双架构复用。
@@ -22,7 +22,7 @@
 4. **单趟 CoW 克隆 + 32 页驻留预缺页 + O(1) 进程/内存加速全家桶**
    - 双架构单趟 `arch_mmu_clone_cow_range()` + O(1) VMA 尾插 + 单引用免拷贝提权（31.0%–32.7% 零拷贝提权）；**8 MiB 2-Way RO 页缓存** + **按需 ELF** + **32/128 页驻留预缺页**；**64 MiB LIFO 热页栈** + **`kstack` 16 槽 Slab** + **双级活动进程/僵尸位图** + **O(1) 线程免切页表退出**。常规墙钟下 `proc_exec` 达 **25.0× Linux**、`pthread_createjoin` 达 **29.5× Linux**，云端 `-icount shift=3` 下 `libcbench` 达 **`128.31`**。
 5. **64 MiB 双层 LRU-2 块缓存 + 直达用户态 EXT4/tmpfs + 2 MiB 步幅区间分配**
-   - `ext4_read_user/write_user`、64 KiB DMA 聚合缓冲、每 vnode **2 MiB 步幅 `alloc_goal_pblk`**（消除 4 进程并发写碎片）、Extent 自动合并、定向 `ext4_sync_vnode()`、128 槽代次失效路径缓存 `g_dcache`、`file/fdt` 对象池与 64 位字移位非对齐 `memcpy`。`iozone` 4 进程顺序读飙升至 **718.5 MB/s（54.7× 官方基线）**，`freaders` 达 **2,847 MB/s**，`fs_0k_create` 达 **54.6K /s（17.4× Linux）**，924 万次块缓存访问命中率 **97.6%–97.8%**。
+   - `ext4_read_user/write_user`、64 KiB DMA 聚合缓冲、每 vnode **2 MiB 步幅 `alloc_goal_pblk`**（消除 4 进程并发写碎片）、Extent 自动合并、定向 `ext4_sync_vnode()`、代次失效路径缓存 `g_dcache`（后扩至 256 槽）、`file/fdt` 对象池与 64 位字移位非对齐 `memcpy`。`iozone` 4 进程顺序读/重复读云端峰值达 **1,059 MB/s（81.1× 官方基线）**，`fs_0k_create/remove` 云端达 **704K–822K / 1.61M–1.92M /s**。
 6. **双级汇总位图 EEVDF + 512 桶等待队列 + 自适应 `NO_HZ_FULL` + 24 ms 云端防切片**
    - 32 位汇总 + 64 位叶子位图 + O(1) 1/2 任务零除法 EEVDF 快路径 + 512 桶侵入式双向 FIFO 等待队列 + 直接任务切换 `sched_switch_out()`；自适应 `NO_HZ_FULL`（单任务 100 ms / 多任务 1 ms）与 **24 ms 时间片**（保留 4 ms `io_boost`）消除慢 CPU 上 4 路切片自踩，RV64 `4 freaders` 提速 **3.27×**（`317` → `1,036 MB/s`）。
 7. **混合 Halt-Poll 空闲（PM QoS + 2 ms 提前唤醒）+ 内核长循环硬实时抢占**
@@ -42,13 +42,17 @@
 13. **双架构纯汇编叶子系统调用集群、`ext4` 直连块缓存指针、Socket O(1) 单对端直切与线程/内存快路径**
     - **纯汇编叶子系统调用集群（Tags `2..11`）与 LA64 HAL 对齐**：在双架构 `entry.S` 扩展纯汇编叶子路径覆盖 `rt_sigaction`/`rt_sigprocmask`/`unlinkat`/`openat`/`rt_sigreturn`/`kill`/`fstatat`/`statx`/`pselect6`（Tags `3..11`）以及 Tag-2 `close`/`fstat`/`fastdev`/`lseek`/`ext4_rw`/`tmpfs_write`；补齐 LA64 `arch_pgtbl_switch_mm`、8 项全零跳扫、`pmm_ref_{inc,dec}_fast` 与懒 FPU `fpu_used` 追踪。
     - **`ext4` 512 槽直连块缓存指针与 Socket O(1) 单对端直切**：`ext4` 新增基于 `g_bcache_evict_gen` 的 512 槽直连块缓存指针、`bcache_mark_dirty_fast()`、1-iovec `preadv`/`pwritev` 与纯汇编 `_rv/_la_leaf_{lseek,ext4_rw}`，绕过 ~78% `bcache_get()` 哈希查表；网络层新增 `fast_wait_slot` / `sched_{sleep,wake}_slot_fast` 单对端直切、放宽 `ITIMER_REAL` 快路径检查并内联非零拷贝 `recvfrom`/`sendto`。
-    - **线程/内存快路径与实测收益**：`proc_alloc_raw(for_clone)` 跳过克隆期冗余栈清零与 `rlimits`/`cwd` 复制，配合 `arch_uaccess_copy` TID 回填、退出 `fast_sys_futex`、`SYS_mremap` 快路径与单 VMA `MADV_DONTNEED`/`mprotect`。同口径 `-icount shift=3` 下净增 **`+9.40`** 至 **`2750.58`**；官方云端新脚本 `-icount shift=1`（[err/12goodres.html](err/12goodres.html)）实测总分达 **`2791.42`**（`libctest-musl` 云端双架构 **`217/217` 满分**）。
+    - **线程/内存快路径与实测收益**：`proc_alloc_raw(for_clone)` 跳过克隆期冗余栈清零与 `rlimits`/`cwd` 复制，配合 `arch_uaccess_copy` TID 回填、退出 `fast_sys_futex`、`SYS_mremap` 快路径与单 VMA `MADV_DONTNEED`/`mprotect`。同口径 `-icount shift=3` 下净增 **`+9.40`** 至 **`2750.58`**；官方云端 `-icount shift=1`（`err/12goodres.html`）实测总分达 **`2791.42`**（`libctest-musl` 云端双架构 **`217/217` 满分**）。
+14. **VirtIO-blk `iowait` 隔离通用看门狗、EXT4 区间感知批量预读（`bcache_get_ra`）与单核微架构精细调优**
+    - **零硬编码三界通用看门狗 + `iowait` 精准隔离（`2e63caa` + `cc7b2f3`）**：彻底移除早期 79 项 LTP 用例名硬编码，改为通用三界看门狗（`idle_ns=2.5 s`、`max_ns=12 s`、`cpu_ns=400 ms`），并在 `virtio_mmio.c`/`virtio_pci.c` 实时统计 `g_blk_iowait_ns` 从上述三界扣除（保留 `60 s` 绝对墙钟兜底）；同时修复 `has_rt_timer` 仅限用户线程（`p->mm != NULL`）及 `_leaf_ext4_rw` 嵌套缺页 CSR 保护，根治 `13badres` 云端慢盘误判问题（**`40 IOPS` 拷机验证零误杀**，LTP 由 `15,608` 恢复至 **`21,191`**）。
+    - **EXT4 冷文件区间感知批量预读（`bcache_get_ra`）**：按 Extent 连续区段以单次 64 KiB DMA 批量预读 8/16 块，物理盘缺失量骤降 **`-68.8%`（RV64）/ `-67.1%`（LA64）**（`105.7K→33.0K` / `116.9K→38.4K`），块缓存命中率跃升至 **`96%`**，官方云端评测总耗时由 `42m 53s` / `73m 11s` 缩短至 **`33m 45s`**。
+    - **单核微架构精细调优**：开启 `-O3`、RV64 `-march=rv64gc_zba_zbb_zbs` + `cbo.zero` 快清零、LA64 `-march=la464` + LASX 内联 `ext4` 读写 + 选择性 `invtlb`、管道快写槽、UDP 缓存命中 + `u32` `uaccess`、`proc_alloc_raw` 选择性清零 + `sig_dirty` + 直写 PA `CLONE_CHILD_SETTID` + 阻塞 `FUTEX_WAIT` 快路径。定版官方云端实测总分达 **`2791.61`**。
 
 ---
 
 ## 快速构建（离线可复现）
 
-使用大赛官方评测镜像在完全断网环境下约 **2 秒**即可零警告完成双架构构建，根目录生成 ELF64 内核 `kernel-rv`（`2.75 MiB`）与 `kernel-la`（`3.04 MiB`）：
+使用大赛官方评测镜像在完全断网环境下约 **2 秒**即可零警告完成双架构构建，根目录生成 ELF64 内核 `kernel-rv`（`3.2 MiB`）与 `kernel-la`（`3.5 MiB`）：
 
 ```sh
 docker run --rm --network none \
@@ -80,23 +84,23 @@ python3 scripts/eval-results.py logs/la.log --judges /path/to/judge
 
 ## 双架构全 10 大评测套件官方云端实测成绩总览
 
-以下为 **官方线上评测平台真实实测成绩**（提交 `0526965` / `contest/main` `c917c32`，QEMU 9.2.1 `-icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm` 确定性虚拟时钟，未修改官方 `sdcard-rv.img` / `sdcard-la.img`，零警告、零泄漏、零 panic，退出码 `0`）：
+以下为 **定版提交官方线上评测平台真实实测成绩**（提交 `cc7b2f3` / `contest/main` `e99ec0b`，`2026-12-26 05:17:19 – 05:51:04`，总耗时 **`33m 45s`**，QEMU 9.2.1 `-icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm` 确定性虚拟时钟，未修改官方 `sdcard-rv.img` / `sdcard-la.img`，零警告、零泄漏、零 panic，退出码 `0`）：
 
 | 评测套件 | Linux 基线 / 理论上限 | RV64 (musl / glibc) | LA64 (musl / glibc) | **官方云端实测合计** | 相对基线 / 达成度 |
 | --- | ---: | :---: | :---: | ---: | ---: |
 | **固定基础项**（`basic` `408` + `busybox` `216` + `lua` `36`） | `— / 664.00（常规 660）` | `330.00`（满） | `330.00`（满） | **`660.00`** | `basic / lua 满分` |
 | **`libctest-musl`**（静 107 + 动 110 全通过） | `— / 434.00` | **`217`** | **`217`** | **`434.00`** | **`云端双架构 100% 满分`** |
-| **`lmbench`**（36 项全通过，纯汇编叶子集群 + 字键 `tmpfs` + 管道直切） | `144.00 / 288.00` | `68.50` / `68.52` | `68.56` / `68.14` | **`273.73`** | **`+129.73`（95.0%）** |
-| **`iozone`**（20/20 项全通过，`ext4` 直连块缓存指针 + 24 ms 切片 + `LASX`） | `80.00 / 160.00` | `39.68` / `39.70` | `39.75` / `39.79` | **`158.92`** | **`+78.92`（99.3%）** |
-| **`libcbench`**（27/27 项全通过，线程/内存快路径 + `Zicboz` + `LASX`） | `108.00 / 216.00` | `34.82` / `37.17` | `36.16` / `37.50` | **`145.64`** | **`+37.64`（67.4%）** |
-| **`iperf`**（6/6 项全通过，CoW 借页零拷贝 + Socket 直切） | `24.00 / 48.00` | `11.87` / `11.87` | `11.88` / `11.88` | **`47.49`** | **`+23.49`（98.9%）** |
-| **`netperf`**（5/5 项全通过，放宽 `ITIMER_REAL` + 内联非 ZC 收发） | `20.00 / 40.00` | `9.91` / `9.91` | `9.92` / `9.92` | **`39.66`** | **`+19.66`（99.1%）** |
+| **`lmbench`**（36 项全通过，纯汇编叶子集群 + 字键 `tmpfs` + 管道直切） | `144.00 / 288.00` | `68.51` / `68.54` | `68.57` / `68.14` | **`273.76`** | **`+129.76`（95.1%）** |
+| **`iozone`**（20/20 项全通过，`bcache_get_ra` + `ext4` 直连 + `LASX`） | `80.00 / 160.00` | `39.69` / `39.73` | `39.76` / `39.80` | **`158.98`** | **`+78.98`（99.4%）** |
+| **`libcbench`**（27/27 项全通过，`sig_dirty` + `CLONE_CHILD_SETTID` + `Zicboz`/`LASX`） | `108.00 / 216.00` | `34.85` / `37.19` | `36.18` / `37.51` | **`145.72`** | **`+37.72`（67.5%）** |
+| **`iperf`**（6/6 项全通过，CoW 借页零拷贝 + UDP 缓存命中） | `24.00 / 48.00` | `11.87` / `11.87` | `11.88` / `11.88` | **`47.50`** | **`+23.50`（98.9%）** |
+| **`netperf`**（5/5 项全通过，放宽 `ITIMER_REAL` + 内联非 ZC 收发） | `20.00 / 40.00` | `9.91` / `9.91` | `9.92` / `9.93` | **`39.67`** | **`+19.67`（99.2%）** |
 | **`cyclictest`**（4/4 项全通过，混合 Halt-Poll） | `16.00 / 32.00` | `7.99` / `7.99` | `7.99` / `7.99` | **`31.97`** | **`+15.97`（99.9%）** |
-| **6 项性能评测小计 / 非 LTP 总分** | `392.00 / 784.00`（性能） | `347.94`（性能） | `349.49`（性能） | **`697.42 / 1791.42`** | **`+305.42`（89.0%）** |
-| **`ltp`**（云端 musl `10,545` / glibc `10,323`，总计 `20,868`） | `— / 1000.00（封顶）` | `5271` / `4987` | `5274` / `5336` | **`1000.00`** | `满分封顶` |
-| **官方云端综合总分（Rank Score）** | `—` | ✅ `exit=0` | ✅ `exit=0` | **`2791.42`** | **`较前版 53531f9 +50.24（同口径 shift=3 +9.40）`** |
+| **6 项性能评测小计 / 非 LTP 总分** | `392.00 / 784.00`（性能） | `348.06`（性能） | `349.54`（性能） | **`697.61 / 1791.61`** | **`+305.61`（89.0%）** |
+| **`ltp`**（云端 musl `10,539` / glibc `10,652`，总计 `21,191`） | `— / 1000.00（封顶）` | `5272` / `5315` | `5267` / `5337` | **`1000.00`** | `满分封顶（零误杀）` |
+| **官方云端综合总分（定版）** | `—` | ✅ `exit=0` | ✅ `exit=0` | **`2791.61`** | **`耗时 33m 45s（较 12goodres 快 9m）`** |
 
-> **说明**：官方评测脚本于 `2026-12-25` 由 `-icount shift=3` 调整为 `-icount shift=1`（`2 ns/指令`），本表以 [err/12goodres.html](err/12goodres.html) 官方线上真实实测（`2791.42`）为准；在同口径 `-icount shift=3` 下，当前版本较前版 `53531f9`（`2741.18`）净增 **`+9.40`** 至 **`2750.58`**。官方性能计分口径：单项达标（持平官方 Linux 基线）计 `1.00` 分，优于基线按 `2 - ratio` 逼近理论渐近上限 `2.00` 分（6 项合计 392 项，基线 `392.00`，数学极限 `784.00`）。
+> **说明**：本表以终赛官方线上真实实测记录 `err/14final.html`（`2791.61`，详情已汇总至 [docs/results/README.md](docs/results/README.md)）为准；四组 LTP 通过数与本地全量镜像回归逐位完全一致。官方性能计分口径：单项达标（持平官方 Linux 基线）计 `1.00` 分，优于基线按 `2 - ratio` 逼近理论渐近上限 `2.00` 分（6 项合计 392 项，基线 `392.00`，数学极限 `784.00`）。
 
 ---
 
@@ -106,24 +110,26 @@ python3 scripts/eval-results.py logs/la.log --judges /path/to/judge
 ├── Makefile                # 双架构一键离线构建入口 (make -j8 all -> kernel-rv, kernel-la)
 ├── include/                # 统一 HAL、内存、块缓存、VFS、EXT4、进程与系统调用头文件
 ├── arch/
-│   ├── riscv64/            # Sv39/ASID、单趟 CoW、原子 SMP、叶子快路径、常驻 SUM uaccess、64KiB VirtIO-MMIO
-│   └── loongarch64/        # DMW/PGDL/ASID、invtlb 0x5 纠偏、单趟 CoW、叶子快路径、64KiB VirtIO-PCI
+│   ├── riscv64/            # Sv39/ASID、单趟 CoW、原子 SMP、叶子快路径、zba/zbb/zbs、VirtIO-MMIO iowait
+│   └── loongarch64/        # DMW/PGDL/ASID、invtlb 0x5 纠偏、la464/LASX、叶子快路径、VirtIO-PCI iowait
 ├── kernel/
-│   ├── main.c              # 内核初始化、活性感知看门狗与双架构全套评测串行调度器
-│   ├── mm/                 # TCG 代码帧隔离 + LIFO 热栈 PMM、Slab 堆、单趟 CoW/RO 缓存/32 页预缺页 VMM
-│   ├── blk/                # 64 MiB 双层 LRU-2 块缓存（惰性 L1 LRU + 单槽快路径 + 64 KiB 暂存）
-│   ├── fs/                 # 直达用户态 EXT4（2 MiB 步幅分配）、VFS（代次 dcache/对象池）、devfs、procfs、tmpfs、runtimefs
+│   ├── main.c              # 内核初始化、通用三界 iowait 看门狗与双架构全套评测串行调度器
+│   ├── mm/                 # TCG 代码帧隔离 + LIFO 热栈 PMM、Slab 堆、单趟 CoW/RO 缓存/128 页预缺页 VMM
+│   ├── blk/                # 64 MiB 双层 LRU-2 块缓存（bcache_get_ra 区间批量预读 + 64 KiB 暂存）
+│   ├── fs/                 # 直达用户态 EXT4（512 槽直连 + 2 MiB 步幅）、VFS（256 槽 dcache）、tmpfs、runtimefs
 │   ├── proc/               # 按需只读 ELF64、kstack Slab、双级位图 EEVDF+512 桶 WQ+混合 Halt-Poll 调度器
 │   └── syscall/            # 242 Linux/POSIX 系统调用、热点快路由、SysV IPC、事件驱动双栈环回网络栈
 ├── scripts/                # QEMU 启动脚本、运行时嵌入生成脚本与评分汇总脚本
 └── docs/
-    ├── design.md           # 详细内核设计文档（架构、十三大底层优化技法、调试攻关、演进验证）
-    ├── progress.pptx       # 16 页进展汇报与答辩演示幻灯片（含 7 张高分辨率数据可视化图）
-    ├── demo.mp4            # 双架构离线构建与真机(QEMU)运行演示视频
+    ├── design.md           # 详细内核设计文档（架构、十四大底层优化技法、调试攻关、演进验证）
+    ├── ai-interaction.md   # 人机协作与 AI 交互实录（含真实攻关、否决回滚与原创合规声明）
+    ├── progress.pptx       # 16 页答辩汇报演示幻灯片（含 7 张高分辨率数据可视化图）
+    ├── demo.mp4            # 双架构离线构建与真机 (QEMU) 全量运行演示视频
     └── results/            # 双架构全量测试结果与遥测报告
 ```
 
-- [详细内核设计与实现文档（含十三大底层性能技法详解）](docs/design.md)
+- [详细内核设计与实现文档（含十四大底层性能技法详解）](docs/design.md)
 - [双架构全 10 大套件测试与遥测报告](docs/results/README.md)
+- [人机协作与 AI 交互文档（含合规与原创声明）](docs/ai-interaction.md)
 - [16 页进展汇报与答辩演示幻灯片](docs/progress.pptx)
 - [作品演示视频](docs/demo.mp4)

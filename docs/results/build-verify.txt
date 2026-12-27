@@ -10,7 +10,7 @@ ELF 头：
   版本:                              0x1
   入口点地址：               0x80200000
   程序头起点：          64 (bytes into file)
-  Start of section headers:          2882696 (bytes into file)
+  Start of section headers:          3272320 (bytes into file)
   标志：             0x5, RVC, double-float ABI
   Size of this header:               64 (bytes)
   Size of program headers:           56 (bytes)
@@ -31,7 +31,7 @@ ELF 头：
   版本:                              0x1
   入口点地址：               0x200000
   程序头起点：          64 (bytes into file)
-  Start of section headers:          3182304 (bytes into file)
+  Start of section headers:          3665512 (bytes into file)
   标志：             0x41, SOFT-FLOAT, OBJ-v1
   Size of this header:               64 (bytes)
   Size of program headers:           56 (bytes)
